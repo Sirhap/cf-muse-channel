@@ -1,4 +1,5 @@
 import { MAX_COOKIE_LENGTH } from "./admin-input";
+import { MAX_GADGET_BODY_BYTES } from "./gadget";
 import { adminScript } from "./admin-script";
 import { adminStyles } from "./admin-styles";
 
@@ -225,12 +226,9 @@ export function adminPage(local = false, signedIn = false): Response {
       </div>
       <p class="muted" id="gadget-status">验证设备令牌能否发现 Muse VM。</p>
       <form id="gadget-editor" method="post" autocomplete="off" aria-describedby="gadget-status">
-        <label for="gadget-pairing">pairing.json</label>
-        <textarea id="gadget-pairing" required maxlength="24576" placeholder="粘贴 pairing.json 内容" spellcheck="false" autocapitalize="off"></textarea>
-        <label for="gadget-identity">identity.json</label>
-        <textarea id="gadget-identity" required maxlength="2048" placeholder="粘贴 identity.json 内容" spellcheck="false" autocapitalize="off"></textarea>
-        <label for="gadget-sdk-token">SDK Token</label>
-        <input id="gadget-sdk-token" required type="password" maxlength="64" placeholder="粘贴 sdk_token 文件内容" autocomplete="off" spellcheck="false" autocapitalize="off">
+        <label for="gadget-file">Gadget 凭证文件</label>
+        <input id="gadget-file" type="file" accept=".json,application/json" required data-max-bytes="${MAX_GADGET_BODY_BYTES}" aria-describedby="gadget-file-hint">
+        <small id="gadget-file-hint">选择本地导出的 <code>gadget-credentials.json</code>。</small>
         <output class="status-banner" id="gadget-feedback" role="status" aria-live="polite" hidden></output>
         <div class="modal-footer">
           <button class="secondary" id="gadget-cancel" type="button">取消</button>

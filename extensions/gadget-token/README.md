@@ -28,3 +28,7 @@ bun install --cwd extensions/gadget-token --frozen-lockfile
 默认的配对目录是 `~/.config/cf-muse-channel/gadget`，可以用 `--credentials <目录>` 指定已有目录。`status` 仅检查本地文件。测试配对需要演练轮换时，先运行 `refresh`，再运行 `verify`；`refresh` 会替换已保存的设备凭证，因此需要所有使用方共用同一份存储。
 
 `pairing.json`、`identity.json` 和 `sdk_token` 保存在凭证目录中。请把该目录放在仓库外，凭证值只输入控制台、隐藏终端提示或私有文件。
+
+## 导入 Worker 管理台
+
+在项目根目录运行 `bun extensions/gadget-token/cli.ts export`。命令将三个凭证文件合并成同目录的 `gadget-credentials.json`，文件权限为 `0600`，终端只显示文件路径。到管理台对应账号下点「添加 Gadget」，选择该文件并验证保存。每次刷新凭证后重新导出即可。

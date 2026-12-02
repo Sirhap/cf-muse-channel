@@ -1,13 +1,34 @@
 import { execFileSync } from 'node:child_process';
-import { open, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { open, readFile, rename, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { readGadgetInput } from '../../src/gadget';
 
 const sdkRoot = fileURLToPath(new URL('../../.local/reference/wong2-muse-client/', import.meta.url));
 const sdkRevision = '1043c1687234593d1308245c62afcfe23be37b91';
 const defaultDirectory = join(homedir(), '.config', 'cf-muse-channel', 'gadget');
+
+async function exportCredentials(directory: string) {
+  const [pairing, identity, sdkToken] = await Promise.all(
+    ['pairing.json', 'identity.json', 'sdk_token'].map((name) => readFile(join(directory, name), 'utf8')),
+  );
+  const body = JSON.stringify({ pairing: JSON.parse(pairing), identity: JSON.parse(identity), sdk_token: sdkToken.trim() }, null, 2) + '\n';
+  await readGadgetInput(new Request('https://local.test/admin/gadget', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+  }));
+  const path = join(directory, 'gadget-credentials.json');
+  const temporary = path + '.' + randomUUID() + '.tmp';
+  const file = await open(temporary, 'wx', 0o600);
+  try {
+    try { await file.writeFile(body); await file.sync(); }
+    finally { await file.close(); }
+    await rename(temporary, path);
+  } finally { await unlink(temporary).catch(() => {}); }
+  return path;
+}
 
 // The SDK can also surface upstream text. Only report known local errors.
 const pairingErrors = new Map([
@@ -31,9 +52,9 @@ async function main() {
     },
   });
   const [command] = positionals;
-  if (positionals.length !== 1 || !['pair', 'status', 'verify', 'refresh'].includes(command)
+  if (positionals.length !== 1 || !['pair', 'status', 'verify', 'refresh', 'export'].includes(command)
       || (values['sdk-token-file'] && command !== 'pair')) {
-    console.error('Usage: bun extensions/gadget-token/cli.ts <pair|status|verify|refresh> [--credentials <directory>] [--sdk-token-file <path> (pair only)]');
+    console.error('Usage: bun extensions/gadget-token/cli.ts <pair|status|verify|refresh|export> [--credentials <directory>] [--sdk-token-file <path> (pair only)]');
     process.exitCode = 2;
     return;
   }
@@ -41,6 +62,12 @@ async function main() {
   const directory = values.credentials ?? defaultDirectory;
   let stage = 'load_sdk';
   try {
+    if (command === 'export') {
+      stage = 'export';
+      const path = await exportCredentials(directory);
+      console.log(JSON.stringify({ ok: true, file: path }));
+      return;
+    }
     const revision = execFileSync('git', ['-C', sdkRoot, 'rev-parse', 'HEAD'], {
       encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
