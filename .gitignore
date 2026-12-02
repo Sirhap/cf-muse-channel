@@ -28,6 +28,7 @@ muse-credentials*.zip
 pairing.json
 identity.json
 sdk_token
+gadget-credentials.json
 *.pem
 *.key
 
