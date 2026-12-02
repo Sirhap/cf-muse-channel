@@ -86,20 +86,30 @@ async function main() {
       return;
     }
 
-    stage = 'connect';
+    stage = 'load_verifier';
+    const { ProxyAgent } = await import('proxy-agent');
     const { MuseClient } = await import(join(sdkRoot, 'src/client.ts'));
-    // Disable SDK auto-refresh so this probe never rotates a shared pairing.
-    const client = await MuseClient.connect({ credentials: { ...credentials, refreshToken: '' } });
+    const agent = new ProxyAgent();
     try {
-      stage = 'subscribe';
-      const subscription = await client.subscribe({ signal: AbortSignal.timeout(15000) });
-      subscription.close();
+      stage = 'connect';
+      // Disable SDK auto-refresh so this probe never rotates a shared pairing.
+      const client = await MuseClient.connect({
+        credentials: { ...credentials, refreshToken: '' }, noiseAgent: agent,
+      });
+      try {
+        stage = 'subscribe';
+        const subscription = await client.subscribe({ signal: AbortSignal.timeout(15000) });
+        subscription.close();
+      } finally {
+        client.close();
+      }
       console.log(JSON.stringify({ ok: true, vm_discovered: true, noise_connected: true, subscription_accepted: true }));
     } finally {
-      client.close();
+      agent.destroy();
     }
   } catch (error) {
     if (stage === 'load_sdk') console.error('Install the pinned SDK as described in extensions/gadget-token/README.md.');
+    if (stage === 'load_verifier') console.error('Install the local verifier dependencies as described in extensions/gadget-token/README.md.');
     if (stage === 'save_rotation') console.error('Muse rotated the token, but the local save failed. Re-pair if the previous refresh token was invalidated.');
     const status = (error as { status?: unknown })?.status;
     const code = (error as { code?: unknown })?.code;

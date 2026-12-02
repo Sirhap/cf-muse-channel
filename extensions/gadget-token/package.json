@@ -1,0 +1,8 @@
+{
+  "name": "cf-muse-gadget-token",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "proxy-agent": "8.0.3"
+  }
+}
