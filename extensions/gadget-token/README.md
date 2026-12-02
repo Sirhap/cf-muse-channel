@@ -31,4 +31,4 @@ bun install --cwd extensions/gadget-token --frozen-lockfile
 
 ## 导入 Worker 管理台
 
-在项目根目录运行 `bun extensions/gadget-token/cli.ts export`。命令将三个凭证文件合并成同目录的 `gadget-credentials.json`，文件权限为 `0600`，终端只显示文件路径。到管理台对应账号下点「添加 Gadget」，选择该文件并验证保存。每次刷新凭证后重新导出即可。
+配对或刷新成功后会自动生成同目录下的 `gadget-credentials.json`。也可在项目根目录运行 `bun extensions/gadget-token/cli.ts export` 重新导出。这份文件权限为 `0600`，终端只显示文件路径。到管理台对应账号下点「添加 Gadget」，选择该文件并验证保存。也可以使用 [Muse Gadget 浏览器扩展](../../muse-gadget-extension/README.md)配对和导出。

@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Muse Gadget Credential Exporter",
+  "version": "1.0.0",
+  "description": "在 Mac 上配对 Muse Gadget、验证连接并导出单个 Worker 凭证文件。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5ItOldB2ibxDKfmshQ7ZwAP7Io5dsDFBBOLWTOP1G03Q0N2v44+6Rw5IgtI1QYzkrBz4LWruxJQPCZI6uLxyYugVJKXwQTtFGzP/TrKpgL4k3eKuQTaRJfr4k8wnBXLOfDzmYBzmQIuKNdy6e/WP6p2DP0ZOLgS4TCHzAQhaV3HwXhY4ZadCQJmLUJ+Kkqiq5+ggewkQfRNy03atFlOxNiOo5UcoYPtchLkUuI7Xv/kjcFRo5R+d3RFZxfLdmuMp7GlZsc+6gQFsRKS5UlktRVVQgXTCiK8rSEIFdfeXRzgWEl7oulD5G0WidrBPezs+9RTwngB/W8BxAcCsOIijZQIDAQAB",
+  "permissions": ["nativeMessaging"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Muse Gadget 凭证" }
+}

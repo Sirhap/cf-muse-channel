@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { open, readFile, rename, unlink } from 'node:fs/promises';
+import { access, open, readFile, rename, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -10,16 +10,18 @@ import { readGadgetInput } from '../../src/gadget';
 const sdkRoot = fileURLToPath(new URL('../../.local/reference/wong2-muse-client/', import.meta.url));
 const sdkRevision = '1043c1687234593d1308245c62afcfe23be37b91';
 const defaultDirectory = join(homedir(), '.config', 'cf-muse-channel', 'gadget');
+const exportName = 'gadget-credentials.json';
 
 async function exportCredentials(directory: string) {
   const [pairing, identity, sdkToken] = await Promise.all(
     ['pairing.json', 'identity.json', 'sdk_token'].map((name) => readFile(join(directory, name), 'utf8')),
   );
-  const body = JSON.stringify({ pairing: JSON.parse(pairing), identity: JSON.parse(identity), sdk_token: sdkToken.trim() }, null, 2) + '\n';
+  const pairingData = JSON.parse(pairing);
+  const body = JSON.stringify({ pairing: pairingData, identity: JSON.parse(identity), sdk_token: sdkToken.trim() }, null, 2) + '\n';
   await readGadgetInput(new Request('https://local.test/admin/gadget', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
   }));
-  const path = join(directory, 'gadget-credentials.json');
+  const path = join(directory, exportName);
   const temporary = path + '.' + randomUUID() + '.tmp';
   const file = await open(temporary, 'wx', 0o600);
   try {
@@ -27,7 +29,7 @@ async function exportCredentials(directory: string) {
     finally { await file.close(); }
     await rename(temporary, path);
   } finally { await unlink(temporary).catch(() => {}); }
-  return path;
+  return { file: path, access_token_saved_at: typeof pairingData.access_token_saved_at === 'number' ? pairingData.access_token_saved_at : null };
 }
 
 // The SDK can also surface upstream text. Only report known local errors.
@@ -64,8 +66,7 @@ async function main() {
   try {
     if (command === 'export') {
       stage = 'export';
-      const path = await exportCredentials(directory);
-      console.log(JSON.stringify({ ok: true, file: path }));
+      console.log(JSON.stringify({ ok: true, ...await exportCredentials(directory) }));
       return;
     }
     const revision = execFileSync('git', ['-C', sdkRoot, 'rev-parse', 'HEAD'], {
@@ -77,6 +78,8 @@ async function main() {
       stage = 'pair';
       const { runPairCommand } = await import(join(sdkRoot, 'examples/pair-command.ts'));
       await runPairCommand(directory, values['sdk-token-file']);
+      stage = 'export';
+      console.log(JSON.stringify({ ok: true, paired: true, ...await exportCredentials(directory) }));
       return;
     }
 
@@ -99,7 +102,8 @@ async function main() {
         await lock.close();
         await unlink(lockPath);
       }
-      console.log(JSON.stringify({ ok: true, refreshed: true }));
+      stage = 'export';
+      console.log(JSON.stringify({ ok: true, refreshed: true, ...await exportCredentials(directory) }));
       return;
     }
 
@@ -109,6 +113,7 @@ async function main() {
       console.log(JSON.stringify({
         ok: true, paired: true, sdk_token_present: Boolean(credentials.sdkToken),
         access_token_saved_at: credentials.savedAt ?? null,
+        exported: await access(join(directory, exportName)).then(() => true, () => false),
       }));
       return;
     }
