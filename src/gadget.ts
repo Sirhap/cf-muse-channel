@@ -1,0 +1,89 @@
+import { AdminInputError, mediaType, readBoundedBody } from "./admin-input";
+
+const GADGET_API = "https://api.muse.ai";
+const GADGET_NOISE_HOST = "hatch.metaaivm.com";
+const SDK_TOKEN = /^mgst_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+const BEARER_TOKEN = /^[A-Za-z0-9._~+/:=-]{1,8192}$/;
+const MAC = /^[\da-f]{2}(:[\da-f]{2}){5}$/i;
+export const MAX_GADGET_BODY_BYTES = 32_768;
+
+export type GadgetCredentials = {
+  accessToken: string;
+  refreshToken: string;
+  sdkToken: string;
+  deviceId: string;
+};
+
+function object(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function token(value: unknown, pattern: RegExp): string | undefined {
+  const candidate = typeof value === "string" ? value.trim() : "";
+  return pattern.test(candidate) ? candidate : undefined;
+}
+
+/** Read the files produced by the local Gadget pairing tool. Network hosts are pinned. */
+export async function readGadgetInput(request: Request): Promise<GadgetCredentials> {
+  if (mediaType(request) !== "application/json") throw new AdminInputError("json_required", 415);
+  let payload: Record<string, unknown> | undefined;
+  try {
+    payload = object(JSON.parse(await readBoundedBody(request, MAX_GADGET_BODY_BYTES, "gadget_payload_too_large")));
+  } catch (error) {
+    if (error instanceof AdminInputError) throw error;
+    throw new AdminInputError("invalid_gadget_credentials", 400);
+  }
+  const pairing = object(payload?.pairing);
+  const identity = object(payload?.identity);
+  const accessToken = token(pairing?.access_token, BEARER_TOKEN);
+  const refreshToken = token(pairing?.refresh_token, BEARER_TOKEN);
+  const sdkToken = token(payload?.sdk_token, SDK_TOKEN);
+  const mac = token(identity?.mac, MAC);
+  if (!pairing || !accessToken || !refreshToken || !sdkToken || !mac || pairing.token_type !== "device") {
+    throw new AdminInputError("invalid_gadget_credentials", 400);
+  }
+  if (pairing.sdk_token_hint && pairing.sdk_token_hint !== sdkToken.slice(0, 12)) {
+    throw new AdminInputError("gadget_sdk_token_mismatch", 400);
+  }
+  if (!(pairing.api_url_v2 === undefined || pairing.api_url_v2 === "" || pairing.api_url_v2 === GADGET_API || pairing.api_url_v2 === GADGET_API + "/")
+      || !(pairing.noise_host === undefined || pairing.noise_host === "" || pairing.noise_host === GADGET_NOISE_HOST)) {
+    throw new AdminInputError("unsupported_gadget_host", 400);
+  }
+  return { accessToken, refreshToken, sdkToken, deviceId: "homelink-" + mac.replaceAll(":", "").slice(-6).toLowerCase() };
+}
+
+type GadgetVerification = { ok: true } | {
+  ok: false;
+  error: "gadget_token_rejected" | "gadget_api_unavailable" | "gadget_vm_unavailable";
+  upstream_status?: number;
+};
+
+/** Verify the supplied access token through read-only VM discovery, with no token rotation. */
+export async function verifyGadget(credentials: GadgetCredentials): Promise<GadgetVerification> {
+  try {
+    const response = await fetch(GADGET_API + "/fetch_vms", {
+      headers: {
+        Authorization: `Bearer ${credentials.accessToken}`,
+        "X-API-Version": "1.0.0",
+        "User-Agent": "muse-client/0.1.0",
+      },
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return { ok: false, error: response.status === 401 ? "gadget_token_rejected" : "gadget_api_unavailable",
+        upstream_status: response.status };
+    }
+    const data = object(JSON.parse(await readBoundedBody(response, 128 * 1024, "gadget_response_too_large")));
+    const vms = data?.vm_list;
+    if (!Array.isArray(vms)) return { ok: false, error: "gadget_api_unavailable" };
+    return vms.some((value) => {
+      const id = object(value)?.vm_id;
+      return typeof id === "string" && id.trim().length > 0;
+    })
+      ? { ok: true } : { ok: false, error: "gadget_vm_unavailable" };
+  } catch {
+    return { ok: false, error: "gadget_api_unavailable" };
+  }
+}

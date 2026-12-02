@@ -717,6 +717,75 @@ export const adminScript = String.raw`
     if (modal) modal.hidden = true;
   }
 
+  function openGadgetDialog(account) {
+    const dialog = byId("gadget-dialog");
+    const editor = byId("gadget-editor");
+    if (!signedIn || !dialog || !editor) return;
+    editor.reset();
+    editor.dataset.account = account.id;
+    label("gadget-account", account.label);
+    byId("gadget-feedback").hidden = true;
+    label("gadget-status", hasTime(account.gadget_verified_at)
+      ? "设备凭证已保存，上次验证于 " + stamp(account.gadget_verified_at)
+      : "验证设备令牌能否发现 Muse VM。");
+    dialog.showModal();
+  }
+
+  function initGadgetDialog() {
+    const dialog = byId("gadget-dialog");
+    if (!dialog) return;
+    const editor = byId("gadget-editor");
+    const submit = byId("gadget-submit");
+    const cancel = byId("gadget-cancel");
+    const feedback = byId("gadget-feedback");
+    const showFeedback = (text, tone = "") => {
+      feedback.hidden = false;
+      label("gadget-feedback", text, tone);
+    };
+    cancel.addEventListener("click", () => dialog.close());
+    dialog.addEventListener("cancel", (event) => { if (submit.disabled) event.preventDefault(); });
+    dialog.addEventListener("close", () => editor.reset());
+    editor.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      let pairing, identity;
+      try {
+        pairing = JSON.parse(byId("gadget-pairing").value);
+        identity = JSON.parse(byId("gadget-identity").value);
+      } catch { showFeedback("请检查两个 JSON 文件的内容是否完整。", "warning"); return; }
+      const account = editor.dataset.account;
+      submit.disabled = cancel.disabled = true;
+      showFeedback("正在验证 Gadget 凭证…");
+      try {
+        const response = await fetch("/admin/gadget", {
+          method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error",
+          headers: { "Content-Type": "application/json", "X-Muse-Account": account },
+          body: JSON.stringify({ pairing, identity, sdk_token: byId("gadget-sdk-token").value.trim() }),
+        });
+        if (response.status === 401) { editor.reset(); location.assign("/admin/login"); return; }
+        const result = await response.json();
+        if (!response.ok) {
+          const messages = {
+            invalid_gadget_credentials: "凭证格式不正确，请填入同一次配对生成的三个文件。",
+            gadget_sdk_token_mismatch: "SDK Token 与这份配对记录不匹配。",
+            unsupported_gadget_host: "该凭证使用了管理台未支持的 Muse 服务地址。",
+            gadget_token_rejected: "Muse 拒绝了设备访问令牌。请用本地工具刷新凭证，再粘贴新的 pairing.json。",
+            gadget_api_unavailable: "暂时无法向 Muse 验证设备凭证，请稍后重试。",
+            gadget_vm_unavailable: "Muse 没有返回可用 VM。",
+            gadget_payload_too_large: "凭证内容过大，请只粘贴所需的文件内容。",
+            account_not_found: "该账号已不存在。",
+          };
+          showFeedback(messages[result.error] || "Gadget 凭证保存失败。", "warning");
+          return;
+        }
+        dialog.close();
+        label("feedback", "Gadget 凭证已验证并保存。", "good");
+        void loadAccounts();
+      } catch { showFeedback("连接管理台失败，请稍后重试。", "warning"); }
+      finally { submit.disabled = cancel.disabled = false; }
+    });
+  }
+
   function initModalAndPreview() {
     if (cookie) {
       cookie.addEventListener("input", () => renderLivePreview());
@@ -1172,6 +1241,13 @@ export const adminScript = String.raw`
       replaceBtn.addEventListener("click", () => openCookieModal("replace", acc.id));
       actionWrap.appendChild(replaceBtn);
 
+      const gadgetBtn = document.createElement("button");
+      gadgetBtn.type = "button";
+      gadgetBtn.className = "secondary btn-sm";
+      gadgetBtn.textContent = hasTime(acc.gadget_verified_at) ? "更换 Gadget" : "添加 Gadget";
+      gadgetBtn.addEventListener("click", () => openGadgetDialog(acc));
+      actionWrap.appendChild(gadgetBtn);
+
       if (acc.configured) {
         const probeBtn = document.createElement("button");
         probeBtn.type = "button";
@@ -1303,6 +1379,7 @@ export const adminScript = String.raw`
   }
 
   initModalAndPreview();
+  initGadgetDialog();
   void loadPublicChannels();
   void loadPublicCookie();
   if (signedIn) { void loadAccounts(); void run(false); }

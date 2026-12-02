@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { readGadgetInput, verifyGadget } from "./gadget";
 import { AdminInputError, readCookieInput } from "./admin-input";
 import { ADMIN_SESSION_SECONDS } from "./admin-session";
 import { APPROVAL_EVENTS_HEADER, parsePolicy, pollApprovals, type HeldApproval } from "./approval-policy";
@@ -40,6 +41,7 @@ export class MuseCredentials extends DurableObject<Env> {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS service_events (kind TEXT PRIMARY KEY, value TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS admin_sessions (hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS muse_accounts (id TEXT PRIMARY KEY, label TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, last_used_at INTEGER NOT NULL DEFAULT 0, cooldown_until INTEGER NOT NULL DEFAULT 0, success_count INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS gadget_credentials (account_id TEXT PRIMARY KEY REFERENCES muse_accounts(id) ON DELETE CASCADE, value TEXT NOT NULL, verified_at INTEGER NOT NULL)");
     const store: CredentialStore = {
       load: () => {
         const row = ctx.storage.sql.exec<{ value: string }>("SELECT value FROM credential_state WHERE id=1").toArray()[0];
@@ -346,6 +348,7 @@ export class MuseCredentials extends DurableObject<Env> {
     }
 
     const requestedAccount = request.headers.get("X-Muse-Account")?.trim() || "";
+    if (path === "/admin/gadget") return this.manageGadget(request, requestedAccount);
     if (path === MANAGED_MUSE_SOCKET) {
       if (!requestedAccount) return this.dispatchPooledRequest(request, path);
       this.ensurePrimaryAccountRow();
@@ -389,6 +392,36 @@ export class MuseCredentials extends DurableObject<Env> {
     return this.handleAccountLocal(request, path);
   }
 
+  private async manageGadget(request: Request, requestedAccount: string): Promise<Response> {
+    if (request.method !== "GET" && request.method !== "POST") return json({ error: "not_found" }, 404);
+    this.ensurePrimaryAccountRow();
+    const id = requestedAccount || this.defaultAccountId();
+    const sql = this.ctx.storage.sql;
+    const account = sql.exec<{ created_at: number }>("SELECT created_at FROM muse_accounts WHERE id=?", id).toArray()[0];
+    if (!account) return json({ error: "account_not_found" }, 404);
+
+    if (request.method === "GET") {
+      const saved = sql.exec<{ verified_at: number }>("SELECT verified_at FROM gadget_credentials WHERE account_id=?", id).toArray()[0];
+      return json({ ok: true, configured: Boolean(saved), last_verified_at: saved?.verified_at ?? null });
+    }
+
+    try {
+      const credentials = await readGadgetInput(request);
+      const result = await verifyGadget(credentials);
+      if (!result.ok) return json(result, 502);
+      const now = Date.now();
+      const saved = sql.exec<{ verified_at: number }>(`INSERT INTO gadget_credentials (account_id, value, verified_at)
+        SELECT id, ?, ? FROM muse_accounts WHERE id=? AND created_at=?
+        ON CONFLICT(account_id) DO UPDATE SET value=excluded.value, verified_at=excluded.verified_at
+        RETURNING verified_at`, JSON.stringify(credentials), now, id, account.created_at).toArray()[0];
+      if (!saved) return json({ error: "account_not_found" }, 404);
+      return json({ ok: true, configured: true, last_verified_at: saved.verified_at });
+    } catch (error) {
+      if (error instanceof AdminInputError) return json({ error: error.code }, error.status);
+      throw error;
+    }
+  }
+
   private async accountStatusSnapshot(accountId: string): Promise<Record<string, unknown>> {
     if (accountId === PRIMARY_ACCOUNT_ID) {
       const res = await this.dashboard(await this.controller.adminStatus());
@@ -401,8 +434,9 @@ export class MuseCredentials extends DurableObject<Env> {
   private async listAccounts(): Promise<Response> {
     this.ensurePrimaryAccountRow();
     const now = Date.now();
-    const rows = this.ctx.storage.sql.exec<AccountRow>(
-      "SELECT id, label, is_default, enabled, last_used_at, cooldown_until, success_count, fail_count, created_at FROM muse_accounts ORDER BY created_at ASC, id ASC",
+    const rows = this.ctx.storage.sql.exec<AccountRow & { gadget_verified_at: number | null }>(
+      `SELECT accounts.*, gadget.verified_at AS gadget_verified_at FROM muse_accounts accounts
+       LEFT JOIN gadget_credentials gadget ON gadget.account_id=accounts.id ORDER BY accounts.created_at ASC, accounts.id ASC`,
     ).toArray();
     const accounts = await Promise.all(rows.map(async (row) => {
       const snap = await this.accountStatusSnapshot(row.id);
@@ -422,6 +456,7 @@ export class MuseCredentials extends DurableObject<Env> {
         vm_id: snap.vm_id ?? null,
         last_verified_at: snap.last_verified_at ?? null,
         last_imported_at: snap.last_imported_at ?? null,
+        gadget_verified_at: row.gadget_verified_at,
         last_error: snap.last_error ?? null,
         renewal: snap.renewal ?? null,
       };

@@ -116,6 +116,8 @@ Worker 使用候选 Cookie 换证、建立 Noise 连接并调用只读 `sessions
 
 项目提供 [Muse Gadget 取证与验活工具](extensions/gadget-token/README.md)。配对后可以在本机验证设备凭证、Noise 连接和订阅。Worker 继续使用上面的 Cookie 配置。
 
+登录管理台，找到对应账号，点「添加 Gadget」，粘贴本地 `pairing.json`、`identity.json` 和 `sdk_token` 文件内容，点「验证并保存」。Worker 会用设备访问令牌查询 Muse VM，成功后将凭证保存到所选账号。若 Muse 拒绝访问令牌，先用本地 Gadget 工具刷新，再导入新的 `pairing.json`。
+
 ## 部署独立 Worker
 
 先确认 CF 账号和 Worker 名称。默认名称为 `cf-muse-cookie`，与旧的 `cf-muse-channel` Worker 区分，避免误修改旧 Durable Object 服务。

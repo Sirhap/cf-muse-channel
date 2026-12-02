@@ -65,12 +65,13 @@ export async function handleAdminRoute(request: Request, env: Env, dispatch: (re
     || (["GET", "POST"].includes(request.method) && path === "/admin/accounts")
     || request.method === "GET" && path === "/admin/channels"
     || request.method === "POST" && path === "/admin/current-cookie"
-    || ["GET", "POST"].includes(request.method) && path === "/admin/cookie";
+    || ["GET", "POST"].includes(request.method) && ["/admin/cookie", "/admin/gadget"].includes(path);
   if (!allowed) return json({ error: "not_found" }, 404);
   if (!(await authorized(request, key, 12)) && !(await signedIn())) return json({ error: "unauthorized" }, 401);
   if (request.method === "POST" && request.headers.get("Origin") !== url.origin) return json({ error: "origin_not_allowed" }, 403);
   const forwarded = new Request(request);
   forwarded.headers.delete("Authorization");
   forwarded.headers.delete("Cookie");
+  forwarded.headers.delete("X-Muse-Internal-Isolated");
   return dispatch(forwarded);
 }
