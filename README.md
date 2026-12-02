@@ -112,6 +112,10 @@ Worker 使用候选 Cookie 换证、建立 Noise 连接并调用只读 `sessions
 
 首页自动显示最近一次 Cookie 验证结果。登录后，点「当前 Cookie」旁的「显示」可查看并复制当前供新连接使用的 Cookie 请求头。60 秒后或切换页面时自动隐藏。状态接口只返回状态，页面不会回显管理密钥或网关令牌，登录会话通过 Secure、HttpOnly、SameSite=Strict Cookie 保存，8 小时后过期。服务端只保存随机会话令牌与管理密钥绑定的哈希，退出登录会立即注销当前会话，更换管理密钥会使原会话失效。无须让 Worker 持有 Cloudflare 管理令牌。停用管理入口时移除 `MUSE_ADMIN_KEY`，已保存的 Cookie 和原有续期不受影响。
 
+## 本地 Gadget 配对
+
+项目提供 [Muse Gadget 取证与验活工具](extensions/gadget-token/README.md)。配对后可以在本机验证设备凭证、Noise 连接和订阅。Worker 继续使用上面的 Cookie 配置。
+
 ## 部署独立 Worker
 
 先确认 CF 账号和 Worker 名称。默认名称为 `cf-muse-cookie`，与旧的 `cf-muse-channel` Worker 区分，避免误修改旧 Durable Object 服务。
