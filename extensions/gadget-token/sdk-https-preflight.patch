@@ -1,0 +1,31 @@
+diff --git a/src/pairing.ts b/src/pairing.ts
+--- a/src/pairing.ts
++++ b/src/pairing.ts
+@@ -6,7 +6,6 @@ import { join, resolve } from 'node:path';
+ import { homedir } from 'node:os';
+ import { fileURLToPath } from 'node:url';
+ import { promisify } from 'node:util';
+-import { connect as connectTCP } from 'node:net';
+ import { MuseAccount, object, requiredString } from './api.js';
+ import type { DeviceCredentials } from './api.js';
+ import { MuseError } from './errors.js';
+@@ -74,12 +73,13 @@ function writePrivate(path: string, data: string): void {
+ }
+
+ async function online(): Promise<boolean> {
+-  return new Promise((resolve) => {
+-    const socket = connectTCP({ host: 'api.muse.ai', port: 443 });
+-    const finish = (ok: boolean) => { socket.destroy(); resolve(ok); };
+-    socket.setTimeout(5000, () => finish(false));
+-    socket.once('connect', () => finish(true)); socket.once('error', () => finish(false));
+-  });
++  try {
++    // Use the same proxy-aware HTTPS transport as device credential validation.
++    await fetch('https://api.muse.ai/', { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(8000) });
++    return true;
++  } catch {
++    return false;
++  }
+ }
+
+ /** Pair a software gadget through the official phone app. Existing pairings are preserved. */
