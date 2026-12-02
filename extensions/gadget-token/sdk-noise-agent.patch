@@ -1,0 +1,53 @@
+diff --git a/src/client.ts b/src/client.ts
+index 273e354..818cad3 100644
+--- a/src/client.ts
++++ b/src/client.ts
+@@ -1,4 +1,5 @@
+ import { MuseAccount, object, requiredString } from './api.js';
++import type { Agent } from 'node:http';
+ import type { AccountOptions, MuseVM } from './api.js';
+ import { NoiseConnection } from './connection.js';
+ import { MuseError, MuseHttpError, MuseProtocolError } from './errors.js';
+@@ -18,7 +19,7 @@ export interface ChatAcknowledgement {
+   replyToMessageId?: string;
+   raw: Record<string, unknown>;
+ }
+-export interface ConnectOptions extends AccountOptions { vmId?: string }
++export interface ConnectOptions extends AccountOptions { vmId?: string; noiseAgent?: Agent }
+ export interface SendOptions extends MessageOptions { signal?: AbortSignal }
+ export interface SubscribeOptions { sessionId?: string; signal?: AbortSignal }
+
+@@ -42,7 +43,7 @@ export class MuseClient {
+       if (/[\s/@?#\\]/.test(host)) throw new MuseError('Invalid Noise host');
+       const url = `wss://${host}/v1/noise?vm_id=${encodeURIComponent(vm.id)}`;
+       try {
+-        const connection = await NoiseConnection.connect(url, vm.authToken);
++        const connection = await NoiseConnection.connect(url, vm.authToken, options.noiseAgent);
+         const { authToken: _, ...publicVM } = vm;
+         return new MuseClient(connection, publicVM);
+       } catch (error) {
+diff --git a/src/connection.ts b/src/connection.ts
+index 1d31f83..d2ca8f3 100644
+--- a/src/connection.ts
++++ b/src/connection.ts
+@@ -1,4 +1,5 @@
+ import { randomUUID } from 'node:crypto';
++import type { Agent } from 'node:http';
+ import WebSocket from 'ws';
+ import { MuseError, MuseHttpError, MuseProtocolError } from './errors.js';
+ import { CipherState, NoiseInitiator } from './noise/crypto.js';
+@@ -66,12 +67,12 @@ export class NoiseConnection {
+   private pong = true;
+   private constructor(private readonly socket: WebSocket) {}
+
+-  static connect(url: string, token: string): Promise<NoiseConnection> {
++  static connect(url: string, token: string, agent?: Agent): Promise<NoiseConnection> {
+     return new Promise((resolve, reject) => {
+       const socket = new WebSocket(url, {
+         headers: { Authorization: `Bearer ${token}`, 'User-Agent': 'muse-client/0.1.0' },
+         handshakeTimeout: 20000, maxPayload: 4 * 1024 * 1024,
+-        perMessageDeflate: false, followRedirects: false,
++        perMessageDeflate: false, followRedirects: false, agent,
+       });
+       const connection = new NoiseConnection(socket);
+       const handshake = new NoiseInitiator();

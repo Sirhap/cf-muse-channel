@@ -11,10 +11,12 @@ mkdir -p .local/reference
 git clone https://github.com/wong2/muse-client.git .local/reference/wong2-muse-client
 git -C .local/reference/wong2-muse-client checkout --detach 1043c1687234593d1308245c62afcfe23be37b91
 git -C .local/reference/wong2-muse-client apply ../../../extensions/gadget-token/sdk-https-preflight.patch
+git -C .local/reference/wong2-muse-client apply ../../../extensions/gadget-token/sdk-noise-agent.patch
 bun install --cwd .local/reference/wong2-muse-client --frozen-lockfile
+bun install --cwd extensions/gadget-token --frozen-lockfile
 ```
 
-补丁让 Mac 上的配对预检与设备凭证验证共用 HTTPS 请求路径，可使用当前 Bun 进程已有的 HTTPS 代理。
+补丁让配对预检和 Noise 验活使用当前进程配置的代理。更新已安装的 SDK 时，只应用尚未应用的补丁。WebSocket 遵循 `WSS_PROXY`、`ALL_PROXY` 和 `NO_PROXY`。
 
 ## 配对与测试
 
