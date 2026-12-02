@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Muse Gadget 凭证</title>
+  <link rel="stylesheet" href="gadget.css">
+  <script defer src="gadget.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Muse Gadget 凭证</h1>
+      <p id="status" role="status" aria-live="polite">正在检查本机助手…</p>
+    </header>
+    <section aria-labelledby="pair-title" id="pair-panel" hidden>
+      <h2 id="pair-title">配对设备</h2>
+      <p>打开 <a href="https://gadgets.muse.ai/settings/sdk-tokens" target="_blank" rel="noreferrer">Muse SDK Token 控制台</a>。开始配对后，在 Muse 手机 App 中选择显示的蓝牙设备，Wi-Fi 选「使用当前连接」。</p>
+      <form id="pair-form" autocomplete="off">
+        <label for="sdk-token">SDK Token</label>
+        <input id="sdk-token" type="password" autocomplete="off" spellcheck="false" maxlength="64" placeholder="已有本地 Token 时可留空">
+        <div class="actions"><button class="primary" type="submit">开始配对</button><button type="button" id="cancel" hidden>取消</button></div>
+      </form>
+    </section>
+    <section aria-labelledby="file-title" id="file-panel" hidden>
+      <h2 id="file-title">Worker 导入文件</h2>
+      <code>gadget-credentials.json</code>
+      <p>在 <a href="https://muse-demo.sirhao.top/admin" target="_blank" rel="noreferrer">Worker 管理台</a> 选择对应账号，再手动上传凭证文件。</p>
+      <div class="actions">
+        <button class="primary" data-action="export">导出 JSON</button>
+        <button data-action="reveal">在 Finder 中显示</button>
+        <button data-action="verify">验证连接</button>
+        <button data-action="refresh">刷新并重新导出</button>
+        <button id="replace-pairing" type="button">重新配对</button>
+      </div>
+    </section>
+    <section id="setup-panel" hidden>
+      <h2>安装本机助手</h2>
+      <p>在项目目录运行以下命令，再重新检查。</p>
+      <code>python3 muse-gadget-extension/install.py</code>
+      <div class="actions"><button data-action="status">重新检查</button></div>
+    </section>
+    <p id="feedback" role="status" aria-live="polite" hidden></p>
+  </main>
+</body>
+</html>
