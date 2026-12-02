@@ -9,6 +9,18 @@ const sdkRoot = fileURLToPath(new URL('../../.local/reference/wong2-muse-client/
 const sdkRevision = '1043c1687234593d1308245c62afcfe23be37b91';
 const defaultDirectory = join(homedir(), '.config', 'cf-muse-channel', 'gadget');
 
+// The SDK can also surface upstream text. Only report known local errors.
+const pairingErrors = new Map([
+  ['Invalid SDK token format', 'invalid_sdk_token_format'],
+  ['Phone disconnected. Run cli pair to retry.', 'phone_disconnected'],
+  ['Muse rejected the provisioned credentials or could not be reached', 'device_verification_failed'],
+  ['Could not save pairing credentials', 'pairing_save_failed'],
+  ['Pairing timed out after ten minutes', 'pairing_timeout'],
+  ['Bluetooth helper closed before pairing completed', 'bluetooth_helper_closed'],
+  ['Cannot reach Muse. Connect this Mac to the internet and retry.', 'muse_unreachable'],
+  ['Pairing cancelled', 'pairing_cancelled'],
+]);
+
 async function main() {
   const { positionals, values } = parseArgs({
     args: process.argv.slice(2),
@@ -88,11 +100,12 @@ async function main() {
     }
   } catch (error) {
     if (stage === 'load_sdk') console.error('Install the pinned SDK as described in extensions/gadget-token/README.md.');
-    if (stage === 'pair') console.error('Check the SDK token, Bluetooth permission, and confirmation in the Muse mobile app.');
     if (stage === 'save_rotation') console.error('Muse rotated the token, but the local save failed. Re-pair if the previous refresh token was invalidated.');
     const status = (error as { status?: unknown })?.status;
     const code = (error as { code?: unknown })?.code;
+    const reason = stage === 'pair' && error instanceof Error ? pairingErrors.get(error.message) : undefined;
     console.error(JSON.stringify({ ok: false, stage,
+      ...(reason ? { reason } : {}),
       ...(typeof status === 'number' ? { upstream_status: status } : {}),
       ...(code === 'ENOENT' || code === 'EEXIST' || code === 'EACCES' ? { code } : {}),
     }));

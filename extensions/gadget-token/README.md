@@ -10,14 +10,17 @@
 mkdir -p .local/reference
 git clone https://github.com/wong2/muse-client.git .local/reference/wong2-muse-client
 git -C .local/reference/wong2-muse-client checkout --detach 1043c1687234593d1308245c62afcfe23be37b91
+git -C .local/reference/wong2-muse-client apply ../../../extensions/gadget-token/sdk-https-preflight.patch
 bun install --cwd .local/reference/wong2-muse-client --frozen-lockfile
 ```
+
+补丁让 Mac 上的配对预检与设备凭证验证共用 HTTPS 请求路径，可使用当前 Bun 进程已有的 HTTPS 代理。
 
 ## 配对与测试
 
 1. 登录 [Muse Gadget 控制台](https://gadgets.muse.ai/settings/sdk-tokens)，为这次配对创建 SDK Token。
 2. 执行 `bun extensions/gadget-token/cli.ts pair`，在隐藏输入提示里粘贴 SDK Token。也可通过 `--sdk-token-file` 指向权限为 `0600` 的本地文件。
-3. 在 Muse 手机 App 开启开发者模式，进入 **Settings → Devices → Add Device**，选择终端显示的设备名称并确认。macOS 若弹出蓝牙权限提示，点允许。
+3. 在 Muse 手机 App 开启开发者模式，进入 **Settings → Devices → Add Device**，选择终端显示的设备名称并确认。Wi-Fi 选 **Use current connection**。macOS 若弹出蓝牙权限提示，点允许。手机需要能访问 `hatch-api.meta.ai` 才能取得设备凭证。
 4. 执行 `bun extensions/gadget-token/cli.ts verify`。它用已配对的设备凭证发现 VM、连接 Noise 并打开后立即关闭订阅。它不会发送消息或刷新令牌。
 
 默认的配对目录是 `~/.config/cf-muse-channel/gadget`，可以用 `--credentials <目录>` 指定已有目录。`status` 仅检查本地文件。测试配对需要演练轮换时，先运行 `refresh`，再运行 `verify`；`refresh` 会替换已保存的设备凭证，因此需要所有使用方共用同一份存储。
