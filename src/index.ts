@@ -81,10 +81,12 @@ export default {
       ? restoreAlarm(() => env.MOBILE.getByName("channels").ensureAlarm(), "channel_alarm_watchdog_failed")
       : Promise.resolve();
     if (event.cron === ALARM_WATCHDOG_CRON) {
+      const credentials = env.CREDENTIALS.getByName("primary-account");
       await Promise.all([
         restoreChannelAlarm(),
+        restoreAlarm(() => credentials.renewDueGadgets(), "gadget_renewal_job_failed"),
         env.AUTO_APPROVAL_ENABLED === "true"
-          ? restoreAlarm(() => env.CREDENTIALS.getByName("primary-account").ensureAlarm(), "approval_alarm_watchdog_failed")
+          ? restoreAlarm(() => credentials.ensureAlarm(), "approval_alarm_watchdog_failed")
           : Promise.resolve(),
       ]);
       return;

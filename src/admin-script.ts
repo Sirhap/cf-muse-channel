@@ -725,9 +725,15 @@ export const adminScript = String.raw`
     editor.dataset.account = account.id;
     label("gadget-account", account.label);
     byId("gadget-feedback").hidden = true;
-    label("gadget-status", hasTime(account.gadget_verified_at)
-      ? "设备凭证已保存，上次验证于 " + stamp(account.gadget_verified_at)
-      : "验证设备令牌能否发现 Muse VM。");
+    const states = {
+      refresh_token_rejected: "Muse 拒绝了刷新令牌，自动续期已暂停。请重新配对并导入。",
+      duplicate_gadget_device: "此 Gadget 已分配给另一个账号。请为此账号配对独立设备。",
+    };
+    let status = "验证设备令牌能否发现 Muse VM。";
+    if (hasTime(account.gadget_verified_at)) status = "设备凭证已保存，等待首次自动续期。";
+    if (hasTime(account.gadget_refreshed_at)) status = "最近自动续期于 " + stamp(account.gadget_refreshed_at);
+    if (account.gadget_refresh_error) status = states[account.gadget_refresh_error] || "最近一次自动续期失败，Worker 会重试。";
+    label("gadget-status", status, account.gadget_refresh_error ? "warning" : "");
     dialog.showModal();
   }
 
@@ -784,6 +790,9 @@ export const adminScript = String.raw`
             gadget_vm_unavailable: "Muse 没有返回可用 VM。",
             gadget_payload_too_large: "凭证内容过大，请只粘贴所需的文件内容。",
             account_not_found: "该账号已不存在。",
+            gadget_credentials_busy: "该账号正在处理 Gadget 凭证，请稍后重试。",
+            duplicate_gadget_device: "此 Gadget 已分配给另一个账号。请为此账号配对独立设备。",
+            gadget_already_managed: "Worker 已经续期了这个设备，请保留线上凭证。若要换设备，请重新配对后导入。",
           };
           showFeedback(messages[result.error] || "Gadget 凭证保存失败。", "warning");
           return;
@@ -1186,6 +1195,8 @@ export const adminScript = String.raw`
 
       const subParts = [];
       if (acc.vm_id) subParts.push("VM " + acc.vm_id.slice(0, 8) + "…");
+      if (hasTime(acc.gadget_verified_at)) subParts.push(acc.gadget_refresh_error === "refresh_token_rejected"
+        ? "Gadget 需重新配对" : acc.gadget_refresh_error ? "Gadget 续期异常" : "Gadget 已配置");
       if (acc.last_error && !isVmSleeping) subParts.push("异常: " + acc.last_error.stage + "/" + acc.last_error.error);
       if (subParts.length > 0) {
         const subRow = document.createElement("div");
