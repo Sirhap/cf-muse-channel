@@ -225,10 +225,12 @@ export function adminPage(local = false, signedIn = false): Response {
         <div class="heading-with-badge"><h2 id="gadget-title">添加 Gadget 凭证</h2><span class="tag" id="gadget-account"></span></div>
       </div>
       <p class="muted" id="gadget-status">验证设备令牌能否发现 Muse VM。</p>
-      <form id="gadget-editor" method="post" autocomplete="off" aria-describedby="gadget-status">
+      <form id="gadget-editor" method="post" autocomplete="off" data-max-bytes="${MAX_GADGET_BODY_BYTES}" aria-describedby="gadget-status">
+        <label for="gadget-json">粘贴 Gadget 凭证 JSON</label>
+        <textarea id="gadget-json" maxlength="${MAX_GADGET_BODY_BYTES}" placeholder="粘贴 gadget-credentials.json 的完整内容" spellcheck="false" autocapitalize="off"></textarea>
         <label for="gadget-file">Gadget 凭证文件</label>
-        <input id="gadget-file" type="file" accept=".json,application/json" required data-max-bytes="${MAX_GADGET_BODY_BYTES}" aria-describedby="gadget-file-hint">
-        <small id="gadget-file-hint">选择本地导出的 <code>gadget-credentials.json</code>。</small>
+        <input id="gadget-file" type="file" accept=".json,application/json" aria-describedby="gadget-file-hint">
+        <small id="gadget-file-hint">也可以直接选择导出的 <code>gadget-credentials.json</code>。</small>
         <output class="status-banner" id="gadget-feedback" role="status" aria-live="polite" hidden></output>
         <div class="modal-footer">
           <button class="secondary" id="gadget-cancel" type="button">取消</button>
