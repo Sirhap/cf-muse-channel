@@ -116,7 +116,7 @@ Worker 使用候选 Cookie 换证、建立 Noise 连接并调用只读 `sessions
 
 项目提供 [Muse Gadget 浏览器扩展](muse-gadget-extension/README.md)和[命令行工具](extensions/gadget-token/README.md)。配对后可以在本机验证设备凭证、Noise 连接和订阅。Worker 继续使用上面的 Cookie 配置。
 
-执行 `bun extensions/gadget-token/cli.ts export`，然后在管理台对应账号下点「添加 Gadget」，选择导出的 `gadget-credentials.json`，点「验证并保存」。Worker 会验证设备访问令牌能否发现 Muse VM。若 Muse 拒绝令牌，先用本地工具刷新、重新导出，再上传。
+执行 `bun extensions/gadget-token/cli.ts export`，然后在管理台对应账号下点「添加 Gadget」。粘贴导出的 `gadget-credentials.json` 全文，或选择该文件，再点「验证并保存」。Worker 会验证设备访问令牌能否发现 Muse VM。若 Muse 拒绝令牌，先用本地工具刷新、重新导出，再导入。
 
 ## 部署独立 Worker
 

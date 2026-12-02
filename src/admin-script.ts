@@ -738,6 +738,7 @@ export const adminScript = String.raw`
     const submit = byId("gadget-submit");
     const cancel = byId("gadget-cancel");
     const fileInput = byId("gadget-file");
+    const jsonInput = byId("gadget-json");
     const feedback = byId("gadget-feedback");
     const showFeedback = (text, tone = "") => {
       feedback.hidden = false;
@@ -746,32 +747,39 @@ export const adminScript = String.raw`
     cancel.addEventListener("click", () => dialog.close());
     dialog.addEventListener("cancel", (event) => { if (submit.disabled) event.preventDefault(); });
     dialog.addEventListener("close", () => editor.reset());
+    jsonInput.addEventListener("input", () => { if (jsonInput.value.trim()) fileInput.value = ""; });
+    fileInput.addEventListener("change", () => { if (fileInput.files.length) jsonInput.value = ""; });
     editor.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (submit.disabled) return;
-      const file = fileInput.files[0];
-      if (!file) return;
-      if (file.size > Number(fileInput.dataset.maxBytes)) {
-        showFeedback("凭证文件过大，请选择本地工具导出的 JSON。", "warning");
+      const json = jsonInput.value.trim();
+      const body = json ? new Blob([json], { type: "application/json" }) : fileInput.files[0];
+      if (!body) {
+        showFeedback("请粘贴完整的 Gadget 凭证 JSON，或选择 JSON 文件。", "warning");
+        jsonInput.focus();
+        return;
+      }
+      if (body.size > Number(editor.dataset.maxBytes)) {
+        showFeedback("凭证内容过大，请使用本地工具导出的 JSON。", "warning");
         return;
       }
       const account = editor.dataset.account;
-      submit.disabled = cancel.disabled = fileInput.disabled = true;
+      submit.disabled = cancel.disabled = fileInput.disabled = jsonInput.disabled = true;
       showFeedback("正在验证 Gadget 凭证…");
       try {
         const response = await fetch("/admin/gadget", {
           method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error",
           headers: { "Content-Type": "application/json", "X-Muse-Account": account },
-          body: file,
+          body,
         });
         if (response.status === 401) { editor.reset(); location.assign("/admin/login"); return; }
         const result = await response.json();
         if (!response.ok) {
           const messages = {
-            invalid_gadget_credentials: "凭证文件格式不正确，请选择本地工具导出的 gadget-credentials.json。",
+            invalid_gadget_credentials: "凭证格式不正确，请粘贴完整内容或选择本地工具导出的 gadget-credentials.json。",
             gadget_sdk_token_mismatch: "SDK Token 与这份配对记录不匹配。",
             unsupported_gadget_host: "该凭证使用了管理台未支持的 Muse 服务地址。",
-            gadget_token_rejected: "Muse 拒绝了设备访问令牌。请用本地工具刷新、重新导出，再上传凭证文件。",
+            gadget_token_rejected: "Muse 拒绝了设备访问令牌。请用本地工具刷新、重新导出，再导入。",
             gadget_api_unavailable: "暂时无法向 Muse 验证设备凭证，请稍后重试。",
             gadget_vm_unavailable: "Muse 没有返回可用 VM。",
             gadget_payload_too_large: "凭证内容过大，请只粘贴所需的文件内容。",
@@ -784,7 +792,7 @@ export const adminScript = String.raw`
         label("feedback", "Gadget 凭证已验证并保存。", "good");
         void loadAccounts();
       } catch { showFeedback("连接管理台失败，请稍后重试。", "warning"); }
-      finally { submit.disabled = cancel.disabled = fileInput.disabled = false; }
+      finally { submit.disabled = cancel.disabled = fileInput.disabled = jsonInput.disabled = false; }
     });
   }
 
