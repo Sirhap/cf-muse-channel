@@ -219,6 +219,26 @@ export function adminPage(local = false, signedIn = false): Response {
       </div>
     </div>
 
+    ${signedIn ? `<dialog class="modal-dialog panel gadget-dialog" id="gadget-dialog" aria-labelledby="gadget-title">
+      <div class="modal-header">
+        <div class="heading-with-badge"><h2 id="gadget-title">添加 Gadget 凭证</h2><span class="tag" id="gadget-account"></span></div>
+      </div>
+      <p class="muted" id="gadget-status">验证设备令牌能否发现 Muse VM。</p>
+      <form id="gadget-editor" method="post" autocomplete="off" aria-describedby="gadget-status">
+        <label for="gadget-pairing">pairing.json</label>
+        <textarea id="gadget-pairing" required maxlength="24576" placeholder="粘贴 pairing.json 内容" spellcheck="false" autocapitalize="off"></textarea>
+        <label for="gadget-identity">identity.json</label>
+        <textarea id="gadget-identity" required maxlength="2048" placeholder="粘贴 identity.json 内容" spellcheck="false" autocapitalize="off"></textarea>
+        <label for="gadget-sdk-token">SDK Token</label>
+        <input id="gadget-sdk-token" required type="password" maxlength="64" placeholder="粘贴 sdk_token 文件内容" autocomplete="off" spellcheck="false" autocapitalize="off">
+        <output class="status-banner" id="gadget-feedback" role="status" aria-live="polite" hidden></output>
+        <div class="modal-footer">
+          <button class="secondary" id="gadget-cancel" type="button">取消</button>
+          <button class="primary" id="gadget-submit" type="submit">验证并保存</button>
+        </div>
+      </form>
+    </dialog>` : ""}
+
     <footer class="footer"><span>${icon("lock")}凭证仅用于 Muse 验证与连接</span><span>所有时间均为北京时间</span></footer>
   </main>
 </div>

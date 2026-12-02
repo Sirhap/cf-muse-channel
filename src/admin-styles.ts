@@ -218,6 +218,9 @@ export const adminStyles = `
     padding-bottom: 14px; border-bottom: 1px solid var(--line);
   }
   .modal-close { font-size: 13px; }
+  .gadget-dialog { margin: auto; width: min(560px, calc(100% - 24px)); }
+  .gadget-dialog::backdrop { background: rgb(32 26 28 / 45%); }
+  .gadget-dialog textarea { min-height: 64px; margin-bottom: 10px; }
   .modal-account-fields {
     padding: 12px 14px; margin-bottom: 12px; border-radius: 10px;
     background: #f3ece4; border: 1px solid #dfd3c8;

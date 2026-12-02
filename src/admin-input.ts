@@ -8,11 +8,11 @@ export class AdminInputError extends Error {
   constructor(readonly code: string, readonly status: number) { super(code); }
 }
 
-function mediaType(request: Request) {
+export function mediaType(request: Request) {
   return request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
 }
 
-async function readBoundedBody(request: Request, maximum: number, tooLarge: string): Promise<string> {
+export async function readBoundedBody(request: Request | Response, maximum: number, tooLarge: string): Promise<string> {
   if (Number(request.headers.get("Content-Length")) > maximum) throw new AdminInputError(tooLarge, 413);
   const reader = request.body?.getReader();
   if (!reader) return "";
