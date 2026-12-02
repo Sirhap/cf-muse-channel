@@ -118,6 +118,8 @@ Worker 使用候选 Cookie 换证、建立 Noise 连接并调用只读 `sessions
 
 执行 `bun extensions/gadget-token/cli.ts export`，然后在管理台对应账号下点「添加 Gadget」。粘贴导出的 `gadget-credentials.json` 全文，或选择该文件，再点「验证并保存」。Worker 会验证设备访问令牌能否发现 Muse VM。若 Muse 拒绝令牌，先用本地工具刷新、重新导出，再导入。
 
+导入成功后，由 Worker 负责轮换这一份 Gadget 凭证。每五分钟检查到期记录，成功续期后约两小时再续期。网络或服务异常会重试，Muse 明确返回 401 时暂停这一账号的续期。管理台在「更换 Gadget」中显示最近续期结果。同一个 Gadget 的刷新令牌会在续期时轮换，导入后请让 Worker 独占续期，避免同时从 Mac 扩展刷新同一份凭证。
+
 ## 部署独立 Worker
 
 先确认 CF 账号和 Worker 名称。默认名称为 `cf-muse-cookie`，与旧的 `cf-muse-channel` Worker 区分，避免误修改旧 Durable Object 服务。

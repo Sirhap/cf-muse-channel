@@ -1,6 +1,6 @@
-import { env, runInDurableObject } from "cloudflare:test";
+import { createScheduledController, env, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { handleRequest } from "../src/index";
+import worker, { handleRequest } from "../src/index";
 
 const origin = "https://gadget-admin.test";
 const adminKey = "synthetic-gadget-admin-key";
@@ -58,14 +58,19 @@ describe("Worker Gadget credential import", () => {
       const success = await call(request("/admin/gadget", fixture, account));
       expect(success.status).toBe(200);
       const body = await success.json();
-      expect(body).toEqual({ ok: true, configured: true, last_verified_at: expect.any(Number) });
+      expect(body).toEqual({ ok: true, configured: true, last_verified_at: expect.any(Number),
+        next_refresh_at: expect.any(Number), last_refreshed_at: null, refresh_error: null });
       expect(fetcher).toHaveBeenCalledExactlyOnceWith("https://api.muse.ai/fetch_vms", expect.objectContaining({
         redirect: "manual", headers: expect.objectContaining({ Authorization: "Bearer synthetic-device-access" }),
       }));
       expect(JSON.parse(saved() ?? "null")).toMatchObject({ deviceId: "homelink-abcdef", refreshToken: fixture.pairing.refresh_token });
       const before = saved();
       expect(await (await call(request("/admin/gadget", undefined, account))).json()).toEqual(body);
-      expect(await (await call(request("/admin/gadget"))).json()).toEqual({ ok: true, configured: false, last_verified_at: null });
+      expect(await (await call(request("/admin/gadget"))).json()).toEqual({ ok: true, configured: false, last_verified_at: null,
+        next_refresh_at: null, last_refreshed_at: null, refresh_error: null });
+      const duplicate = await call(request("/admin/gadget", fixture));
+      expect(duplicate.status).toBe(409);
+      expect(await duplicate.json()).toEqual({ error: "duplicate_gadget_device" });
 
       fetcher.mockResolvedValueOnce(Response.json({ upstream: "synthetic-private-response" }, { status: 401 }));
       const invalid = await call(request("/admin/gadget", { ...fixture, pairing: { ...fixture.pairing, access_token: "expired" } }, account));
@@ -76,5 +81,92 @@ describe("Worker Gadget credential import", () => {
       expect(saved()).toBeUndefined();
       expect((await call(request("/admin/gadget", undefined, account))).status).toBe(404);
     });
+  });
+
+  it("rotates the pair once, retries temporary failures, and pauses on a rejected refresh token", async () => {
+    const stub = env.CREDENTIALS.getByName("gadget-auto-refresh-test");
+    await runInDurableObject(stub, async (instance, state) => {
+      const sql = state.storage.sql;
+      const due = () => sql.exec("UPDATE gadget_credentials SET next_refresh_at=0");
+      const status = async () => (await instance.fetch(request("/admin/gadget"))).json();
+      const saved = () => sql.exec<{ value: string }>("SELECT value FROM gadget_credentials").one().value;
+      const fetcher = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => Response.json({ vm_list: [{ vm_id: "fixture" }] }));
+      vi.stubGlobal("fetch", fetcher);
+      const input = { ...fixture, pairing: { ...fixture.pairing, refresh_token: "hatch_refresh:synthetic-original" } };
+      expect((await instance.fetch(request("/admin/gadget", input))).status).toBe(200);
+      await instance.renewDueGadgets();
+      expect(fetcher).toHaveBeenCalledTimes(1);
+
+      // Existing rows have no scheduled timestamp. They enter renewal on the next tick.
+      sql.exec("UPDATE gadget_credentials SET next_refresh_at=NULL");
+      let release!: (response: Response) => void;
+      let started!: () => void;
+      const upstreamStarted = new Promise<void>((resolve) => { started = resolve; });
+      fetcher.mockImplementationOnce(() => { started(); return new Promise((resolve) => { release = resolve; }); });
+      const pending = instance.renewDueGadgets();
+      await upstreamStarted;
+      const secondTick = instance.renewDueGadgets();
+      const busy = await instance.fetch(request("/admin/gadget", fixture));
+      expect(busy.status).toBe(409);
+      expect(await busy.json()).toEqual({ error: "gadget_credentials_busy" });
+      release(Response.json({ payload: { access_token: "rotated-access", refresh_token: "rotated-refresh" } }));
+      await Promise.all([pending, secondTick]);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(fetcher).toHaveBeenLastCalledWith("https://api.muse.ai/device_token/refresh", expect.objectContaining({
+        method: "POST", redirect: "manual", headers: expect.objectContaining({ Authorization: "Bearer hatch_refresh:synthetic-original" }),
+        body: JSON.stringify({ device_id: "homelink-abcdef", sdk_token: fixture.sdk_token }),
+      }));
+      const rotated = saved();
+      expect(JSON.parse(rotated)).toMatchObject({ accessToken: "rotated-access", refreshToken: "rotated-refresh" });
+      const refreshed = await status();
+      expect(refreshed.next_refresh_at - refreshed.last_refreshed_at).toBe(2 * 60 * 60_000);
+      expect(JSON.stringify(refreshed)).not.toContain("rotated-");
+
+      const staleImport = await instance.fetch(request("/admin/gadget", input));
+      expect(staleImport.status).toBe(409);
+      expect(await staleImport.json()).toEqual({ error: "gadget_already_managed" });
+      expect(saved()).toBe(rotated);
+
+      due();
+      fetcher.mockResolvedValueOnce(Response.json({ access_token: "incomplete-response" }));
+      await instance.renewDueGadgets();
+      expect(await status()).toMatchObject({ refresh_error: "invalid_refresh_response", next_refresh_at: expect.any(Number) });
+      expect(saved()).toBe(rotated);
+      await instance.renewDueGadgets();
+      expect(fetcher).toHaveBeenCalledTimes(4);
+
+      due();
+      fetcher.mockResolvedValueOnce(new Response(null, { status: 403 }));
+      await instance.renewDueGadgets();
+      expect(await status()).toMatchObject({ refresh_error: "gadget_api_unavailable", next_refresh_at: expect.any(Number) });
+      expect(saved()).toBe(rotated);
+
+      due();
+      fetcher.mockResolvedValueOnce(new Response(null, { status: 401 }));
+      await instance.renewDueGadgets();
+      expect(await status()).toMatchObject({ refresh_error: "refresh_token_rejected", next_refresh_at: null });
+      expect(saved()).toBe(rotated);
+      await instance.renewDueGadgets();
+      expect(fetcher).toHaveBeenCalledTimes(6);
+      expect((await instance.fetch(request("/admin/gadget", fixture))).status).toBe(200);
+      expect(await status()).toMatchObject({ refresh_error: null, next_refresh_at: expect.any(Number) });
+    });
+  });
+
+  it("runs Gadget renewal from the scheduled Worker entry point with approvals disabled", async () => {
+    const stub = env.CREDENTIALS.getByName("primary-account");
+    const upstream = vi.fn(async (input: string) => input.endsWith("/fetch_vms")
+      ? Response.json({ vm_list: [{ vm_id: "cron-fixture" }] })
+      : Response.json({ access_token: "cron-next-access", refresh_token: "cron-next-refresh" }));
+    vi.stubGlobal("fetch", upstream);
+    await runInDurableObject(stub, async (instance, state) => {
+      expect((await instance.fetch(request("/admin/gadget", fixture))).status).toBe(200);
+      state.storage.sql.exec("UPDATE gadget_credentials SET next_refresh_at=0 WHERE account_id='primary-account'");
+    });
+    await worker.scheduled(createScheduledController({ cron: "*/5 * * * *" }), bindings);
+    expect(upstream.mock.calls.map(([url]) => url)).toEqual([
+      "https://api.muse.ai/fetch_vms", "https://api.muse.ai/device_token/refresh",
+    ]);
+    expect(await (await stub.fetch(request("/admin/gadget"))).json()).toMatchObject({ last_refreshed_at: expect.any(Number) });
   });
 });
