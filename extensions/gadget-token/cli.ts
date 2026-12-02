@@ -1,0 +1,106 @@
+import { execFileSync } from 'node:child_process';
+import { open, unlink } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { fileURLToPath } from 'node:url';
+
+const sdkRoot = fileURLToPath(new URL('../../.local/reference/wong2-muse-client/', import.meta.url));
+const sdkRevision = '1043c1687234593d1308245c62afcfe23be37b91';
+const defaultDirectory = join(homedir(), '.config', 'cf-muse-channel', 'gadget');
+
+async function main() {
+  const { positionals, values } = parseArgs({
+    args: process.argv.slice(2),
+    allowPositionals: true,
+    options: {
+      credentials: { type: 'string' },
+      'sdk-token-file': { type: 'string' },
+    },
+  });
+  const [command] = positionals;
+  if (positionals.length !== 1 || !['pair', 'status', 'verify', 'refresh'].includes(command)
+      || (values['sdk-token-file'] && command !== 'pair')) {
+    console.error('Usage: bun extensions/gadget-token/cli.ts <pair|status|verify|refresh> [--credentials <directory>] [--sdk-token-file <path> (pair only)]');
+    process.exitCode = 2;
+    return;
+  }
+
+  const directory = values.credentials ?? defaultDirectory;
+  let stage = 'load_sdk';
+  try {
+    const revision = execFileSync('git', ['-C', sdkRoot, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (revision !== sdkRevision) throw new Error('Unexpected SDK revision');
+
+    if (command === 'pair') {
+      stage = 'pair';
+      const { runPairCommand } = await import(join(sdkRoot, 'examples/pair-command.ts'));
+      await runPairCommand(directory, values['sdk-token-file']);
+      return;
+    }
+
+    const { loadCredentials, saveCredentials } = await import(join(sdkRoot, 'src/credentials.ts'));
+    const { MuseAccount } = await import(join(sdkRoot, 'src/api.ts'));
+    if (command === 'refresh') {
+      stage = 'acquire_refresh_lock';
+      const lockPath = join(directory, 'pair.lock');
+      const lock = await open(lockPath, 'wx', 0o600);
+      try {
+        stage = 'load_pairing';
+        await lock.writeFile(String(process.pid));
+        const credentials = await loadCredentials(directory);
+        stage = 'refresh';
+        await new MuseAccount({ credentials, onCredentials: async (next: typeof credentials) => {
+          stage = 'save_rotation';
+          await saveCredentials(next, directory);
+        } }).refresh();
+      } finally {
+        await lock.close();
+        await unlink(lockPath);
+      }
+      console.log(JSON.stringify({ ok: true, refreshed: true }));
+      return;
+    }
+
+    stage = 'load_pairing';
+    const credentials = await loadCredentials(directory);
+    if (command === 'status') {
+      console.log(JSON.stringify({
+        ok: true, paired: true, sdk_token_present: Boolean(credentials.sdkToken),
+        access_token_saved_at: credentials.savedAt ?? null,
+      }));
+      return;
+    }
+
+    stage = 'connect';
+    const { MuseClient } = await import(join(sdkRoot, 'src/client.ts'));
+    // Disable SDK auto-refresh so this probe never rotates a shared pairing.
+    const client = await MuseClient.connect({ credentials: { ...credentials, refreshToken: '' } });
+    try {
+      stage = 'subscribe';
+      const subscription = await client.subscribe({ signal: AbortSignal.timeout(15000) });
+      subscription.close();
+      console.log(JSON.stringify({ ok: true, vm_discovered: true, noise_connected: true, subscription_accepted: true }));
+    } finally {
+      client.close();
+    }
+  } catch (error) {
+    if (stage === 'load_sdk') console.error('Install the pinned SDK as described in extensions/gadget-token/README.md.');
+    if (stage === 'pair') console.error('Check the SDK token, Bluetooth permission, and confirmation in the Muse mobile app.');
+    if (stage === 'save_rotation') console.error('Muse rotated the token, but the local save failed. Re-pair if the previous refresh token was invalidated.');
+    const status = (error as { status?: unknown })?.status;
+    const code = (error as { code?: unknown })?.code;
+    console.error(JSON.stringify({ ok: false, stage,
+      ...(typeof status === 'number' ? { upstream_status: status } : {}),
+      ...(code === 'ENOENT' || code === 'EEXIST' || code === 'EACCES' ? { code } : {}),
+    }));
+    process.exitCode = 1;
+  }
+}
+
+main().catch(() => {
+  console.error('Invalid command arguments. Run without arguments for usage.');
+  process.exitCode = 2;
+});

@@ -25,6 +25,9 @@ worker-secrets.json
 user-token.txt
 muse-connection.json
 muse-credentials*.zip
+pairing.json
+identity.json
+sdk_token
 *.pem
 *.key
 
