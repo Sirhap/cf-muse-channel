@@ -3,7 +3,9 @@ import { readGadgetInput, verifyGadget } from "./gadget";
 import { GadgetStore } from "./gadget-store";
 import { AdminInputError, readCookieInput } from "./admin-input";
 import { ADMIN_SESSION_SECONDS } from "./admin-session";
-import { APPROVAL_EVENTS_HEADER, parsePolicy, pollApprovals, type HeldApproval } from "./approval-policy";
+import { APPROVAL_EVENTS_HEADER, MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST, approveOnce, parsePolicy,
+  pendingApproval, pendingApprovalRows, pollApprovals, unwrapRecord, validApprovalId,
+  type ApprovalDecisionState, type DecisionAudit, type HeldApproval } from "./approval-policy";
 import { inspectChannels, publishedChannelStates, unknownChannels, type ChannelHealthReport } from "./channel-health";
 import { json } from "./http";
 import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, PRIMARY_ACCOUNT_ID } from "./managed/muse-owner";
@@ -154,6 +156,9 @@ export class MuseCredentials extends DurableObject<Env> {
     }
     if (path === "/admin/current-cookie" && request.method === "POST") return this.controller.showCurrentCookie();
     await this.ensureAlarm();
+    if (request.method === "GET" && path === MANUAL_APPROVAL_LIST) return this.manualPendingApprovals();
+    const approvalId = MANUAL_APPROVAL_ALLOW.exec(path)?.[1];
+    if (request.method === "POST" && approvalId) return this.manuallyApprove(approvalId);
     if (path === "/admin/channels" && request.method === "GET") return json(await this.channels());
     if (path === "/admin/cookie") {
       if (request.method === "GET") return this.dashboard(await this.controller.adminStatus());
@@ -335,10 +340,10 @@ export class MuseCredentials extends DurableObject<Env> {
         return json(await this.scheduledRenewal(body.scheduledTime ?? Date.now(), body.cron ?? "54 20 * * *", body.accountLabel));
       }
       if (path === "/admin/internal-poll-approvals" && request.method === "POST") {
-        const body = await request.json<{ source?: string; accountLabel?: string }>().catch(
-          (): { source?: string; accountLabel?: string } => ({}),
+        const body = await request.json<{ source?: string; accountLabel?: string; accountId?: string }>().catch(
+          (): { source?: string; accountLabel?: string; accountId?: string } => ({}),
         );
-        return json(await this.pollLocal(body.source ?? "durable_object_alarm", body.accountLabel));
+        return json(await this.pollLocal(body.source ?? "durable_object_alarm", body.accountLabel, body.accountId));
       }
       return this.handleAccountLocal(request, path);
     }
@@ -351,6 +356,13 @@ export class MuseCredentials extends DurableObject<Env> {
 
     const requestedAccount = request.headers.get("X-Muse-Account")?.trim() || "";
     if (path === "/admin/gadget") return this.manageGadget(request, requestedAccount);
+    if (path === MANUAL_APPROVAL_LIST || MANUAL_APPROVAL_ALLOW.test(path)) {
+      // A manual decision must stay on the account that owns the approval ID.
+      const accountId = requestedAccount || PRIMARY_ACCOUNT_ID;
+      this.ensurePrimaryAccountRow();
+      if (!this.hasAccount(accountId)) return json({ error: "account_not_found" }, 404);
+      return this.dispatchAccount(accountId, request, path);
+    }
     if (path === MANAGED_MUSE_SOCKET) {
       if (!requestedAccount) return this.dispatchPooledRequest(request, path);
       this.ensurePrimaryAccountRow();
@@ -803,6 +815,10 @@ export class MuseCredentials extends DurableObject<Env> {
   private async pushAlert(id: string, text: string) {
     if (this.env.MANAGED_CHANNELS_ENABLED !== "true" || !this.env.MOBILE) return;
     try {
+      if (id.length > 128) {
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id));
+        id = "alert-" + Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      }
       await this.env.MOBILE.getByName("channels").fetch(new Request("https://internal/managed/push", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -915,6 +931,77 @@ export class MuseCredentials extends DurableObject<Env> {
     return row?.count ?? 0;
   }
 
+  private approvalDecision(id: string): ApprovalDecisionState | null {
+    return this.ctx.storage.sql.exec<{ state: ApprovalDecisionState }>(
+      "SELECT state FROM approval_decisions WHERE id=?", id,
+    ).toArray()[0]?.state ?? null;
+  }
+
+  private decisionAudit(): DecisionAudit {
+    const sql = this.ctx.storage.sql;
+    return {
+      claim: (id, host, port) => sql.exec(
+        "INSERT OR IGNORE INTO approval_decisions VALUES (?,'decision_unknown',?,?,?,NULL) RETURNING id", id, host, port, Date.now(),
+      ).toArray().length === 1,
+      accepted: (id) => { sql.exec("UPDATE approval_decisions SET state='rpc_accepted',finished=? WHERE id=?", Date.now(), id); },
+    };
+  }
+
+  private async manualPendingApprovals(): Promise<Response> {
+    try {
+      const result = await this.controller.useRpc(async (rpc) => {
+        const rows = await pendingApprovalRows(rpc);
+        const records = new Map<string, Record<string, unknown>>();
+        for (const row of rows) {
+          const record = unwrapRecord(row);
+          const id = record.approval_id;
+          if (validApprovalId(id)) records.set(id, record);
+        }
+        const details = await Promise.allSettled(Array.from(records).slice(0, 20).map(async ([id, record]) => {
+          const known = pendingApproval(record);
+          if (known) return known;
+          const detail = unwrapRecord(await rpc.call(`/approvals/${encodeURIComponent(id)}`, 1));
+          return detail.approval_id === id ? pendingApproval(detail) : null;
+        }));
+        const approvals = details.flatMap((entry) => entry.status === "fulfilled" && entry.value
+          ? [{ ...entry.value, decision: this.approvalDecision(entry.value.id) }]
+          : []);
+        return { approvals, partial: records.size > details.length || details.some((entry) => entry.status === "rejected") };
+      });
+      return json(result);
+    } catch {
+      return json({ error: "approval_list_unavailable" }, 502);
+    }
+  }
+
+  private async manuallyApprove(id: string): Promise<Response> {
+    const previous = this.approvalDecision(id);
+    if (previous) return json({ state: previous }, previous === "rpc_accepted" ? 200 : 409);
+    try {
+      const state = await this.controller.useRpc(async (rpc) => {
+        const response = await rpc.call(`/approvals/${encodeURIComponent(id)}`, 1).catch((error: unknown) => {
+          if (error instanceof Error && ["rpc_http_404", "rpc_http_410"].includes(error.message)) return null;
+          throw error;
+        });
+        const detail = unwrapRecord(response);
+        const approval = pendingApproval(detail);
+        if (approval?.id !== id) return "not_pending";
+        if (detail.status === undefined) {
+          const rows = await pendingApprovalRows(rpc);
+          if (!rows.some((row) => unwrapRecord(row).approval_id === id) || approval.expiresAt <= Date.now()) return "not_pending";
+        }
+        const result = await approveOnce(rpc, approval, this.decisionAudit());
+        return result === "already_attempted" ? this.approvalDecision(id) ?? "decision_unknown" : result;
+      });
+      return json({ state }, state === "rpc_accepted" ? 200 : 409);
+    } catch {
+      // A failure during transport teardown can occur after the decision has been attempted.
+      const state = this.approvalDecision(id);
+      if (state) return json({ state }, state === "rpc_accepted" ? 200 : 409);
+      return json({ error: "approval_unavailable" }, 502);
+    }
+  }
+
   private approvalEventsEnabled(): boolean {
     return this.env.AUTO_APPROVAL_ENABLED === "true" && this.env.AUTO_APPROVAL_EVENTS_ENABLED === "true"
       && this.env.MANAGED_CHANNELS_ENABLED === "true";
@@ -943,7 +1030,9 @@ export class MuseCredentials extends DurableObject<Env> {
     if (!result.ok) throw new Error("approval_event_poll_failed");
   }
 
-  private async pollLocal(source = "manual", accountLabel?: string) {
+  private async pollLocal(source = "manual",
+                          accountLabel?: string,
+                          accountId?: string) {
     if (this.env.AUTO_APPROVAL_ENABLED !== "true") {
       return { ok: true, enabled: false, source, pending: 0, approved: 0, held: 0, unknown: 0, accepted_total: this.localAcceptedCount() };
     }
@@ -956,10 +1045,7 @@ export class MuseCredentials extends DurableObject<Env> {
       if (!rules.length) throw new Error("empty_approval_policy");
       const result = await this.controller.useRpc(async (rpc) => {
         const result = await pollApprovals(rpc, rules, {
-          claim: (id, host, port) => {
-            return this.ctx.storage.sql.exec("INSERT OR IGNORE INTO approval_decisions VALUES (?,'decision_unknown',?,?,?,NULL) RETURNING id", id, host, port, Date.now()).toArray().length === 1;
-          },
-          accepted: (id) => { this.ctx.storage.sql.exec("UPDATE approval_decisions SET state='rpc_accepted',finished=? WHERE id=?", Date.now(), id); },
+          ...this.decisionAudit(),
           held: (item) => { heldItems.push(item); },
         });
         // Piggyback on the existing scheduled session. Anonymous reads can never start one.
@@ -973,16 +1059,17 @@ export class MuseCredentials extends DurableObject<Env> {
         const now = Date.now();
         this.ctx.storage.sql.exec("DELETE FROM approval_notifications WHERE notified_at < ?", now - 7 * 24 * 3600 * 1000);
         const labelSuffix = accountLabel ? `\n账号：${accountLabel}` : "";
+        const commandAccount = isolated ? accountId : PRIMARY_ACCOUNT_ID;
         for (const item of heldItems) {
           const inserted = this.ctx.storage.sql.exec(
             "INSERT OR IGNORE INTO approval_notifications VALUES (?,?) RETURNING id", item.id, now,
           ).toArray().length === 1;
           if (!inserted) continue;
           const remainMin = Math.max(1, Math.round((item.expiresAt - now) / 60_000));
-          await this.pushAlert(
-            "approval-" + item.id,
-            `⚠️ Muse 有待人工确认的外网访问审批${labelSuffix}\n目标：${item.method} ${item.host}:${item.port} (${item.scheme})\n剩余约 ${remainMin} 分钟过期，未在自动放行白名单内，请到 Muse 确认。`,
-          );
+          const command = commandAccount ? `\n授权成员可在私聊发送：/approve ${commandAccount} ${item.id}` : "";
+          const pushId = isolated && commandAccount ? `approval:${commandAccount}:${item.id}` : `approval-${item.id}`;
+          await this.pushAlert(pushId,
+            `⚠️ Muse 有待人工确认的外网访问审批${labelSuffix}\n目标：${item.method} ${item.host}:${item.port} (${item.scheme})\n剩余约 ${remainMin} 分钟过期，未在自动放行白名单内。可在管理界面放行一次。${command}`);
         }
       }
       await this.checkCookieExpiryAlert(accountLabel);
@@ -1049,7 +1136,7 @@ export class MuseCredentials extends DurableObject<Env> {
             const resp = await this.forwardToAccount(row.id, new Request("https://internal/admin/internal-poll-approvals", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ source, accountLabel: row.label }),
+              body: JSON.stringify({ source, accountLabel: row.label, accountId: row.id }),
             }));
             payload = await resp.json<Record<string, unknown>>().catch(() => ({ ok: false, error: "invalid_internal_poll_response" }));
           }

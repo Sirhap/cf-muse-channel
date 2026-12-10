@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { json } from "../http";
-import { APPROVAL_EVENTS_HEADER, unwrapRecord } from "../approval-policy";
+import { APPROVAL_COMMAND, APPROVAL_EVENTS_HEADER, MANUAL_APPROVAL_LIST, unwrapRecord, validApprovalId, type HeldApproval } from "../approval-policy";
 import { MuseRpc } from "../noise";
 import { ManagedStore, type Task, type Outbound } from "./store";
 import { NativeConversations } from "./native";
@@ -289,6 +289,7 @@ export class ManagedChannels extends DurableObject<Env> {
           enabled: this.config("weixin")!.enabled,
           account: this.config("weixin")!.account,
           allowedSenders: this.config("weixin")!.allowedSenders,
+          approvalSenders: this.config("weixin")!.approvalSenders,
           hasSecret: Boolean(this.config("weixin")!.secret),
         } : null,
         wecom: this.config("wecom") ? {
@@ -296,6 +297,7 @@ export class ManagedChannels extends DurableObject<Env> {
           enabled: this.config("wecom")!.enabled,
           account: this.config("wecom")!.account,
           allowedSenders: this.config("wecom")!.allowedSenders,
+          approvalSenders: this.config("wecom")!.approvalSenders,
           hasSecret: Boolean(this.config("wecom")!.secret),
         } : null,
       });
@@ -353,7 +355,12 @@ export class ManagedChannels extends DurableObject<Env> {
         raw.secret = previous.secret;
       }
     }
-    return validConfig(raw);
+    const config = validConfig(raw);
+    // Existing clients may omit the field. Retain only operators still allowed on the same bot.
+    if (config.approvalSenders === undefined && previous?.account === config.account && previous.approvalSenders) {
+      config.approvalSenders = previous.approvalSenders.filter((sender) => config.allowedSenders.includes(sender));
+    }
+    return config;
   }
 
   private async handlePush(request: Request): Promise<Response> {
@@ -774,6 +781,43 @@ export class ManagedChannels extends DurableObject<Env> {
     if (reply !== null) this.store.complete(task, reply);
   }
 
+  private async handleApprovalCommand(task: Task): Promise<void> {
+    const route = JSON.parse(task.route) as Incoming;
+    const config = this.config(route.channel);
+    if (!route.typedApprovalCommand || route.group || route.chat !== route.sender || !config?.enabled
+      || config.account !== route.account || !config.approvalSenders?.includes(route.sender)) {
+      this.store.complete(task, "审批命令仅限管理员指定的审批人员在私聊中输入。", "failed");
+      return;
+    }
+    const [command, account = PRIMARY_ACCOUNT_ID, id, ...extra] = task.text.trim().split(/\s+/);
+    if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(account) || extra.length
+      || (command === "/approvals" ? id !== undefined : !validApprovalId(id))) {
+      this.store.complete(task, "用法：/approvals [账号ID] 或 /approve <账号ID> <审批ID>", "failed");
+      return;
+    }
+    const url = command === "/approvals" ? MANUAL_APPROVAL_LIST : `/admin/approvals/${id}/allow`;
+    const response = await this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).fetch(new Request("https://internal" + url, {
+      method: command === "/approvals" ? "GET" : "POST",
+      headers: { [MUSE_ACCOUNT_HEADER]: account },
+    })).catch(() => null);
+    const data = await response?.json<{
+      approvals?: (HeldApproval & { decision: string | null })[]; partial?: boolean; state?: string; error?: string;
+    }>().catch(() => null);
+    let reply: string;
+    if (data?.error === "account_not_found") reply = "找不到 Muse 账号 " + account + "。";
+    else if (response?.ok && command === "/approvals" && data?.approvals) {
+      const items = data.approvals.filter((item) => !item.decision);
+      const lines = items.slice(0, 5).map((item) => `${item.method} ${item.host}:${item.port} (${item.scheme})\n/approve ${account} ${item.id}`);
+      if (data.partial || items.length > lines.length) lines.push("还有待核对的请求，可在管理界面查看。");
+      reply = lines.length ? lines.join("\n\n") : "该账号当前没有可放行的待审批请求。";
+    } else if (data?.state === "rpc_accepted") reply = "Muse 已接受本次放行。";
+    else if (data?.state === "decision_unknown") reply = "放行结果待确认，请到 Muse 查看这条请求的状态。";
+    else if (data?.state === "not_pending") reply = "该请求已处理、已过期或不存在。";
+    else if (command === "/approve") reply = "暂时无法确认放行结果，请到管理界面或 Muse 核对。";
+    else reply = "暂时无法读取待审批请求，请稍后再试。";
+    this.store.complete(task, reply, response?.ok ? "succeeded" : "failed");
+  }
+
   private async watch(session: string, owner: MuseOwner) {
     if (this.watching.has(session)) return;
     const attempt = Symbol(session);
@@ -847,7 +891,8 @@ export class ManagedChannels extends DurableObject<Env> {
         const task = this.store.candidate();
         if (!task) break;
         try {
-          await this.native.forward(task);
+          if (APPROVAL_COMMAND.test(task.text.trim())) await this.handleApprovalCommand(task);
+          else await this.native.forward(task);
           this.ctx.storage.sql.exec("DELETE FROM metadata WHERE key=?", "task-error:" + task.id);
         }
         catch (error) {

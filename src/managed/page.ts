@@ -100,6 +100,7 @@ export function managedPage(local = false) {
               </div>
             </label>
             <label>允许的发送者 ID<textarea name="senders" required placeholder="每行一个发送者 ID（保存后默认回显）"></textarea></label>
+            <label>手动审批人员 ID<textarea name="approvers" placeholder="填写上方名单中的发送者 ID，每行一个"></textarea><span class="muted">这些人员可在私聊中发送 /approvals 和 /approve。</span></label>
             <label class="toggle"><input name="enabled" type="checkbox" checked>保存后立即启用此渠道</label>
             <div class="actions">
               <button class="primary" type="submit">保存配置</button>
@@ -225,6 +226,7 @@ function applyChannelFormDefaults(ch, cfg, configured) {
   if (!cfg || dirtyForms[ch]) return;
   if (typeof cfg.account === "string") form.elements.account.value = cfg.account;
   if (Array.isArray(cfg.allowedSenders)) form.elements.senders.value = cfg.allowedSenders.join("\\n");
+  form.elements.approvers.value = Array.isArray(cfg.approvalSenders) ? cfg.approvalSenders.join("\\n") : "";
   if (typeof cfg.enabled === "boolean") form.elements.enabled.checked = cfg.enabled;
 }
 
@@ -516,6 +518,7 @@ for (const form of document.querySelectorAll("form[data-channel]")) {
         account: ch === "weixin" && !accountVal ? "weixin-bot" : accountVal,
         secret: rawSecret,
         allowedSenders: form.elements.senders.value.split(/\\s+/).filter(Boolean),
+        approvalSenders: form.elements.approvers.value.split(/\\s+/).filter(Boolean),
         enabled: form.elements.enabled.checked
       };
       const r = await fetch("/admin/managed/" + ch, {
@@ -526,7 +529,7 @@ for (const form of document.querySelectorAll("form[data-channel]")) {
       if (r.status === 401) { location.assign("/admin/login"); return; }
       const msg = r.ok ? "配置已保存并生效。"
         : r.status === 409 ? "存在正在处理的任务或当前实例未开放托管，请等任务完成后再替换密钥。"
-        : "配置保存失败，请检查输入格式。";
+        : "配置保存失败，请检查输入格式，并确认审批人员都在允许的发送者名单内。";
       showBanner(output, msg, r.ok ? "good" : "warning");
       if (r.ok) {
         dirtyForms[ch] = false;

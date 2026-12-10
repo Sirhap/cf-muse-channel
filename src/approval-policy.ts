@@ -1,4 +1,13 @@
 export const APPROVAL_EVENTS_HEADER = "X-Muse-Approval-Events";
+export const MANUAL_APPROVAL_LIST = "/admin/approvals/pending";
+const APPROVAL_ID_PATTERN = '[A-Za-z0-9_.:-]{1,160}';
+const APPROVAL_ID = new RegExp(`^${APPROVAL_ID_PATTERN}$`);
+export const MANUAL_APPROVAL_ALLOW = new RegExp(`^/admin/approvals/(${APPROVAL_ID_PATTERN})/allow$`);
+export const APPROVAL_COMMAND = /^\/(?:approve|approvals)(?:\s|$)/;
+
+export function validApprovalId(id: unknown): id is string {
+  return typeof id === 'string' && APPROVAL_ID.test(id) && id !== '.' && id !== '..';
+}
 
 export interface ApprovalRule { host: string; port: 443; methods: string[]; thread_ids?: string[] }
 export function parsePolicy(value: string | undefined): ApprovalRule[] {
@@ -25,7 +34,7 @@ export function unwrapRecord(value: unknown): Record<string, unknown> {
   return inner && typeof inner === 'object' && !Array.isArray(inner) ? inner as Record<string, unknown> : record;
 }
 export function approvalMatch(record: Record<string, unknown>, rules: ApprovalRule[], now = Date.now()): boolean {
-  if (typeof record.approval_id !== 'string' || !/^[A-Za-z0-9_.:-]{1,160}$/.test(record.approval_id)
+  if (!validApprovalId(record.approval_id)
     || (record.status !== undefined && !['pending', 'awaiting_approval'].includes(String(record.status)))
     || typeof record.request_expires_at_ms !== 'number' || !Number.isFinite(record.request_expires_at_ms) || record.request_expires_at_ms <= now
     || typeof record.host !== 'string' || record.host !== record.host.trim() || /[/@%?#:]/.test(record.host)) return false;
@@ -53,44 +62,66 @@ export interface DecisionAudit {
   accepted(id: string): void;
   held?(approval: HeldApproval): void;
 }
-/** Fresh detail, exact rule, durable unknown-before-send. There is deliberately no replay branch. */
-export async function pollApprovals(rpc: ApprovalRpc, rules: ApprovalRule[], audit: DecisionAudit) {
+export type ApprovalDecisionState = 'rpc_accepted' | 'decision_unknown';
+
+/** Display only bounded fields from the Sentinel record, including targets outside the auto-allow policy. */
+export function pendingApproval(record: Record<string, unknown>): HeldApproval | null {
+  const id = record.approval_id;
+  const host = record.host;
+  const port = typeof record.port === 'string' && /^\d+$/.test(record.port) ? Number(record.port) : record.port;
+  const expiresAt = record.request_expires_at_ms;
+  if (!validApprovalId(id)
+    || (record.status !== undefined && record.status !== 'pending' && record.status !== 'awaiting_approval')
+    || typeof host !== 'string' || !/^[A-Za-z0-9.:[\]-]{1,253}$/.test(host)
+    || typeof port !== 'number' || !Number.isSafeInteger(port) || port < 1 || port > 65535
+    || typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() || expiresAt > 8.64e15) return null;
+  const method = typeof record.method === 'string' && /^[A-Za-z]{1,24}$/.test(record.method) ? record.method.toUpperCase() : 'UNKNOWN';
+  const scheme = typeof record.scheme === 'string' && /^[a-z][a-z0-9+.-]{0,23}$/i.test(record.scheme) ? record.scheme.toLowerCase() : 'unknown';
+  return { id, host, port, method, scheme, expiresAt };
+}
+
+/** Reuse the same per-account, durable claim for automated and manual decisions. */
+export async function approveOnce(rpc: ApprovalRpc,
+                                  approval: Pick<HeldApproval, 'id' | 'host' | 'port'>,
+                                  audit: DecisionAudit): Promise<ApprovalDecisionState | 'already_attempted'> {
+  if (!audit.claim(approval.id, approval.host, approval.port)) return 'already_attempted';
+  try {
+    const result = await rpc.call(`/approvals/${encodeURIComponent(approval.id)}/decide`, 1, 'POST', { decision: 'allow_once' });
+    if (!result || typeof result !== 'object' || Array.isArray(result) || (result as { ok?: boolean }).ok === false) throw new Error('unconfirmed_approval');
+    audit.accepted(approval.id);
+    return 'rpc_accepted';
+  } catch {
+    return 'decision_unknown';
+  }
+}
+
+export async function pendingApprovalRows(rpc: ApprovalRpc): Promise<unknown[]> {
   const response = unwrapRecord(await rpc.call('/approvals', 1));
   const rows = response.pending_approvals ?? response.pending ?? [];
   if (!Array.isArray(rows)) throw new Error('invalid_approval_response');
+  return rows;
+}
+/** Fresh detail, exact rule, durable unknown-before-send. There is deliberately no replay branch. */
+export async function pollApprovals(rpc: ApprovalRpc, rules: ApprovalRule[], audit: DecisionAudit) {
+  const rows = await pendingApprovalRows(rpc);
   const outcome = { pending: rows.length, approved: 0, held: 0, unknown: 0 };
   const deadline = Date.now() + 40000;
   for (const row of rows.slice(0, 10)) {
     if (Date.now() > deadline) break;
     const id = unwrapRecord(row).approval_id;
-    if (typeof id !== 'string' || !/^[A-Za-z0-9_.:-]{1,160}$/.test(id)) { outcome.held++; continue; }
+    if (!validApprovalId(id)) { outcome.held++; continue; }
     const detail = unwrapRecord(await rpc.call(`/approvals/${encodeURIComponent(id)}`, 1));
     if (detail.approval_id !== id || !approvalMatch(detail, rules)) {
       outcome.held++;
-      // 仅对格式合法且未过期的非白名单待审批记录发出一次手机提醒，避免脏数据触发噪音。
-      const host = typeof detail.host === 'string' ? detail.host.trim() : '';
-      const port = Number(detail.port);
-      const expiresAt = typeof detail.request_expires_at_ms === 'number' ? detail.request_expires_at_ms : 0;
-      const statusOk = detail.status === undefined || ['pending', 'awaiting_approval'].includes(String(detail.status));
-      if (detail.approval_id === id && statusOk && host && !/[/@%?#:\s]/.test(host)
-        && Number.isSafeInteger(port) && port > 0 && port <= 65535 && expiresAt > Date.now()) {
-        audit.held?.({
-          id,
-          host,
-          port,
-          method: typeof detail.method === 'string' ? detail.method.toUpperCase() : 'UNKNOWN',
-          scheme: typeof detail.scheme === 'string' ? detail.scheme.toLowerCase() : 'unknown',
-          expiresAt,
-        });
-      }
+      // The notification may be used for manual approval, so display the same validated target as the admin page.
+      const held = pendingApproval(detail);
+      if (held?.id === id) audit.held?.(held);
       continue;
     }
-    if (!audit.claim(id, String(detail.host), Number(detail.port))) { outcome.held++; continue; }
-    try {
-      const result = await rpc.call(`/approvals/${encodeURIComponent(id)}/decide`, 1, 'POST', { decision: 'allow_once' });
-      if (!result || typeof result !== 'object' || Array.isArray(result) || (result as { ok?: boolean }).ok === false) throw new Error('unconfirmed_approval');
-      audit.accepted(id); outcome.approved++;
-    } catch { outcome.unknown++; }
+    const state = await approveOnce(rpc, { id, host: String(detail.host), port: Number(detail.port) }, audit);
+    if (state === 'rpc_accepted') outcome.approved++;
+    else if (state === 'decision_unknown') outcome.unknown++;
+    else outcome.held++;
   }
   return outcome;
 }

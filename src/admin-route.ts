@@ -1,6 +1,7 @@
 import { AdminInputError, readAdminLogin } from "./admin-input";
 import { adminLoginPage, adminPage } from "./admin-page";
 import { adminSessionHash, adminSessionRedirect, adminSessionToken, newAdminSessionToken, type AdminSessions } from "./admin-session";
+import { MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST } from "./approval-policy";
 import { managedPage } from "./managed/page";
 import { authorized, json, matchesKey, validAdminKey } from "./http";
 
@@ -54,6 +55,8 @@ export async function handleAdminRoute(request: Request, env: Env, dispatch: (re
   }
 
   const allowed = (request.method === "GET" && ["/admin/managed/status", "/admin/managed/probe", "/admin/managed/probe-native"].includes(path))
+    || (request.method === "GET" && path === MANUAL_APPROVAL_LIST)
+    || (request.method === "POST" && MANUAL_APPROVAL_ALLOW.test(path))
     || (request.method === "POST" && ["/admin/managed/probe", "/admin/managed/probe-native"].includes(path))
     || (request.method === "POST" && path === "/admin/managed/connectivity")
     || (request.method === "POST" && path === "/admin/managed/confirm-delivery")
