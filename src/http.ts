@@ -9,6 +9,19 @@ export function validAdminKey(key: string): boolean {
   return /^[!-~]{12,512}$/.test(key);
 }
 
+export interface RelayKeyBindings {
+  DEMO_KEY?: string;
+  MANAGED_PUBLIC_HOST?: string;
+  MANAGED_DEMO_KEY?: string;
+}
+
+/** Keep each public hostname on its existing client credential after consolidating Workers. */
+export function relayKeyForHost(env: RelayKeyBindings,
+                                hostname: string): string {
+  if (hostname === env.MANAGED_PUBLIC_HOST) return env.MANAGED_DEMO_KEY ?? "";
+  return env.DEMO_KEY ?? "";
+}
+
 export async function authorized(request: Request, key: string, minimumLength = 32): Promise<boolean> {
   const header = request.headers.get("Authorization") ?? "";
   if (!header.startsWith("Bearer ")) return false;

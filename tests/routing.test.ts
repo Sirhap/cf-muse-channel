@@ -52,6 +52,22 @@ describe("public routing and failure boundaries", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it("preserves separate client keys on the two hostnames served by one Worker", async () => {
+    const managed = "managed.test";
+    const managedKey = "managed-test-key-distinct-and-longer-than-32";
+    const config = { ...bindings, MANAGED_PUBLIC_HOST: managed, MANAGED_DEMO_KEY: managedKey };
+    const dispatch = vi.fn(async () => Response.json({ ok: true }));
+    const status = (hostname: string, token: string) => new Request(`https://${hostname}/credentials/status`, {
+      headers: { Authorization: `Bearer ${token}`, "X-Forwarded-Host": managed },
+    });
+    expect((await handleRequest(status("demo.test", key), config, dispatch)).status).toBe(200);
+    expect((await handleRequest(status(managed, managedKey), config, dispatch)).status).toBe(200);
+    expect((await handleRequest(status("demo.test", managedKey), config, dispatch)).status).toBe(401);
+    expect((await handleRequest(status(managed, key), config, dispatch)).status).toBe(401);
+    expect((await handleRequest(status(managed, key), { ...config, MANAGED_DEMO_KEY: "" }, dispatch)).status).toBe(401);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
   it("sanitizes a failed credential service instead of echoing exception data", async () => {
     const dispatch = vi.fn(async () => { throw new Error("hatch_sess=private; auth_token=private"); });
     const response = await handleRequest(request("/credentials/status", "GET"), bindings, dispatch);

@@ -3,18 +3,18 @@ import { adminLoginPage, adminPage } from "./admin-page";
 import { adminSessionHash, adminSessionRedirect, adminSessionToken, newAdminSessionToken, type AdminSessions } from "./admin-session";
 import { MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST } from "./approval-policy";
 import { managedPage } from "./managed/page";
-import { authorized, json, matchesKey, validAdminKey } from "./http";
+import { authorized, json, matchesKey, validAdminKey, type RelayKeyBindings } from "./http";
 
 export function isAdminRoute(path: string) {
   return path === "/admin" || path.startsWith("/admin/") || path === "/channel-health" || path === "/cookie-health";
 }
 
-export async function handleAdminRoute(request: Request, env: Env, dispatch: (request: Request) => Promise<Response>, sessions?: AdminSessions) {
+export async function handleAdminRoute(request: Request, env: Env & RelayKeyBindings, dispatch: (request: Request) => Promise<Response>, sessions?: AdminSessions) {
   const url = new URL(request.url);
   const path = url.pathname;
   const key = env.MUSE_ADMIN_KEY ?? "";
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if ((!local && url.protocol !== "https:") || !validAdminKey(key) || key === env.DEMO_KEY) {
+  if ((!local && url.protocol !== "https:") || !validAdminKey(key) || key === env.DEMO_KEY || key === env.MANAGED_DEMO_KEY) {
     return json({ error: "not_found" }, 404);
   }
   if (path === "/channel-health" || path === "/cookie-health") {

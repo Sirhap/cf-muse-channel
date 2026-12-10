@@ -1,6 +1,6 @@
 import { handleAdminRoute, isAdminRoute } from "./admin-route";
 import type { AdminSessions } from "./admin-session";
-import { authorized, json } from "./http";
+import { authorized, json, relayKeyForHost, type RelayKeyBindings } from "./http";
 export { ManagedChannels } from "./managed/runtime";
 export { MuseCredentials } from "./credentials";
 
@@ -29,7 +29,7 @@ async function networkProbe(): Promise<Response> {
 }
 
 /** Require credentials for account operations; the public view only reads a sanitized snapshot. */
-export async function handleRequest(request: Request, env: Env,
+export async function handleRequest(request: Request, env: Env & RelayKeyBindings,
   dispatch: (request: Request) => Promise<Response>, sessions?: AdminSessions): Promise<Response> {
   const url = new URL(request.url);
   if (url.pathname === "/health" && request.method === "GET") {
@@ -40,7 +40,7 @@ export async function handleRequest(request: Request, env: Env,
     try { return await handleAdminRoute(request, env, dispatch, sessions); }
     catch { return json({ error: "credential_service_unavailable" }, 503); }
   }
-  if (!(await authorized(request, env.DEMO_KEY ?? ""))) return json({ error: "unauthorized" }, 401);
+  if (!(await authorized(request, relayKeyForHost(env, url.hostname)))) return json({ error: "unauthorized" }, 401);
   if (url.pathname === "/probe/network" && request.method === "POST") return networkProbe();
   if (url.pathname === "/ws" && request.method === "GET"
       && request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
