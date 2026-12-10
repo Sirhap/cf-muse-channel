@@ -1232,7 +1232,9 @@ export const adminScript = String.raw`
       const swInput = document.createElement("input");
       swInput.type = "checkbox";
       swInput.checked = Boolean(acc.enabled);
-      swInput.disabled = !acc.configured && !acc.enabled;
+      const hasGadget = hasTime(acc.gadget_verified_at);
+      const hasTransportCredential = acc.configured || hasGadget;
+      swInput.disabled = !hasTransportCredential && !acc.enabled;
       swInput.addEventListener("change", () => {
         const targetState = swInput.checked;
         void mutateAccount(
@@ -1284,7 +1286,7 @@ export const adminScript = String.raw`
 
       const subParts = [];
       if (acc.vm_id) subParts.push("VM " + acc.vm_id.slice(0, 8) + "…");
-      if (hasTime(acc.gadget_verified_at)) subParts.push(acc.gadget_refresh_error === "refresh_token_rejected"
+      if (hasGadget) subParts.push(acc.gadget_refresh_error === "refresh_token_rejected"
         ? "Gadget 需重新配对" : acc.gadget_refresh_error ? "Gadget 续期异常" : "Gadget 已配置");
       if (acc.last_error && !isVmSleeping) subParts.push("异常: " + acc.last_error.stage + "/" + acc.last_error.error);
       if (subParts.length > 0) {
@@ -1309,13 +1311,15 @@ export const adminScript = String.raw`
       } else {
         const stateTag = document.createElement("span");
         stateTag.className = "tag";
-        if (!acc.configured) {
+        if (!acc.enabled && hasTransportCredential) {
+          stateTag.textContent = "⏸ 已停用";
+        } else if (!acc.configured && hasGadget) {
+          stateTag.textContent = "仅 Gadget";
+        } else if (!acc.configured) {
           stateTag.textContent = "未配置 Cookie";
         } else if (acc.needs_login) {
           stateTag.dataset.tone = "warning";
-          stateTag.textContent = "⚠ 需重新登录";
-        } else if (!acc.enabled) {
-          stateTag.textContent = "⏸ 已停用";
+          stateTag.textContent = "⚠ Cookie 需重新登录";
         } else if (acc.ok) {
           stateTag.dataset.tone = "good";
           stateTag.textContent = "✓ 正常可用";
@@ -1393,7 +1397,7 @@ export const adminScript = String.raw`
         actionWrap.appendChild(renewBtn);
       }
 
-      if (!acc.is_default && acc.configured) {
+      if (!acc.is_default && hasTransportCredential) {
         const actBtn = document.createElement("button");
         actBtn.type = "button";
         actBtn.className = "quiet btn-sm";
@@ -1457,7 +1461,7 @@ export const adminScript = String.raw`
           : "";
         const msg = data.error === "cookie_not_saved" ? "新账号 Cookie 未通过 Muse 认证验证，账号未创建。" + errDetail
           : data.error === "account_already_exists" ? "该账号标识 ID 已存在，请换一个 ID。"
-          : data.error === "account_cookie_not_configured" ? "请先为该账号导入有效 Cookie，再开启或设为首选。"
+          : data.error === "account_cookie_not_configured" ? "请先为该账号导入有效 Cookie 或 Gadget，再开启或设为首选。"
           : "账号池操作未成功（" + (data.error ?? response.status) + "）。" + errDetail;
         if (out) { out.hidden = false; out.textContent = msg; out.dataset.tone = "warning"; }
         setModalFeedback(msg, "warning");

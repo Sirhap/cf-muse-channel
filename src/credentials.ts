@@ -8,7 +8,7 @@ import { APPROVAL_EVENTS_HEADER, MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST, ap
   type ApprovalDecisionState, type DecisionAudit, type HeldApproval } from "./approval-policy";
 import { inspectChannels, publishedChannelStates, unknownChannels, type ChannelHealthReport } from "./channel-health";
 import { json } from "./http";
-import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, PRIMARY_ACCOUNT_ID } from "./managed/muse-owner";
+import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_GADGET_HEADER, MUSE_VM_HEADER, PRIMARY_ACCOUNT_ID } from "./managed/muse-owner";
 import { CookieController, type CredentialState, type CredentialStore } from "./muse";
 
 const MAX_ACCOUNTS = 20;
@@ -204,11 +204,27 @@ export class MuseCredentials extends DurableObject<Env> {
     return this.controller.fetch(request);
   }
 
-  private async dispatchAccount(accountId: string, request: Request, path: string): Promise<Response> {
-    if (accountId === PRIMARY_ACCOUNT_ID) {
-      return this.handleAccountLocal(request, path);
+  private async dispatchAccount(accountId: string,
+                                request: Request,
+                                path: string,
+                                knownVm?: string): Promise<Response> {
+    const cookie = accountId === PRIMARY_ACCOUNT_ID ? this.handleAccountLocal(request, path) : this.forwardToAccount(accountId, request);
+    if (path !== MANAGED_MUSE_SOCKET) return cookie;
+    const response = await cookie.catch(() => json({ error: "managed_cookie_unavailable" }, 502));
+    const requestedVm = request.headers.get(MUSE_VM_HEADER);
+    if (response.status === 101 && response.webSocket && (!requestedVm || response.headers.get(MUSE_VM_HEADER) === requestedVm)) {
+      return response;
     }
-    return this.forwardToAccount(accountId, request);
+    if (!this.gadgets.status(accountId).configured) return response;
+
+    // A fallback connection must never substitute the VM of an existing session.
+    const vm = requestedVm || knownVm || (await this.accountStatusSnapshot(accountId).catch(() => null))?.vm_id;
+    const gadget = await this.gadgets.connect(accountId, typeof vm === "string" ? vm : undefined).catch(() => undefined);
+    if (gadget && response.webSocket) {
+      response.webSocket.accept();
+      response.webSocket.close(1000, "Pinned VM mismatch");
+    }
+    return gadget ?? response;
   }
 
   private markPoolOutcome(accountId: string, ok: boolean) {
@@ -249,10 +265,14 @@ export class MuseCredentials extends DurableObject<Env> {
     const snapshots = await Promise.all(
       enabledRows.map(async (row) => ({
         row,
-        snap: await this.accountStatusSnapshot(row.id),
+        snap: await this.accountStatusSnapshot(row.id).catch((error: unknown) => {
+          if (path !== MANAGED_MUSE_SOCKET) throw error;
+          return {} as Record<string, unknown>;
+        }),
       })),
     );
-    let candidates = snapshots.filter(({ snap }) => Boolean(snap.configured) && !snap.needs_login);
+    let candidates = snapshots.filter(({ row, snap }) => (Boolean(snap.configured) && !snap.needs_login)
+      || (path === MANAGED_MUSE_SOCKET && this.gadgets.status(row.id).configured));
     if (!candidates.length) {
       // 保留冷启动时从 env.MUSE_COOKIE 自动初始化的能力
       candidates = snapshots.filter(({ row }) => row.id === PRIMARY_ACCOUNT_ID);
@@ -283,7 +303,8 @@ export class MuseCredentials extends DurableObject<Env> {
       const candidate = sequence[i];
       const attemptReq = i === sequence.length - 1 ? request : request.clone();
       try {
-        const res = await this.dispatchAccount(candidate.row.id, attemptReq, path);
+        const res = await this.dispatchAccount(candidate.row.id, attemptReq, path,
+          typeof candidate.snap.vm_id === "string" ? candidate.snap.vm_id : undefined);
         const ok = res.status === 101 || res.ok;
         this.markPoolOutcome(candidate.row.id, ok);
         if (ok) return this.markManagedSocket(request, path, candidate.row.id, res);
@@ -298,7 +319,7 @@ export class MuseCredentials extends DurableObject<Env> {
   private markManagedSocket(request: Request, path: string, id: string, response: Response) {
     if (response.status !== 101 || !response.webSocket || new URL(request.url).hostname !== "internal") return response;
     const managed = path === MANAGED_MUSE_SOCKET;
-    const events = (path === "/ws" || managed) && id === PRIMARY_ACCOUNT_ID
+    const events = (path === "/ws" || managed) && id === PRIMARY_ACCOUNT_ID && !response.headers.has(MUSE_GADGET_HEADER)
       && request.headers.get(APPROVAL_EVENTS_HEADER) === "1" && this.approvalEventsEnabled();
     if (!managed && !events) return response;
     const headers = new Headers(response.headers);
@@ -624,7 +645,7 @@ export class MuseCredentials extends DurableObject<Env> {
       const nextEnabled = body.enabled === true ? 1 : 0;
       if (nextEnabled === 1) {
         const snap = await this.accountStatusSnapshot(id);
-        if (!snap.configured) return json({ error: "account_cookie_not_configured" }, 409);
+        if (!snap.configured && !this.gadgets.status(id).configured) return json({ error: "account_cookie_not_configured" }, 409);
       }
       this.ctx.storage.sql.exec("UPDATE muse_accounts SET enabled=?, cooldown_until=0 WHERE id=?", nextEnabled, id);
       await this.notifyManagedReconnect();
@@ -693,7 +714,7 @@ export class MuseCredentials extends DurableObject<Env> {
       const id = typeof body.id === "string" ? body.id.trim() : "";
       if (!id || !this.hasAccount(id)) return json({ error: "account_not_found" }, 404);
       const snap = await this.accountStatusSnapshot(id);
-      if (!snap.configured) return json({ error: "account_cookie_not_configured" }, 409);
+      if (!snap.configured && !this.gadgets.status(id).configured) return json({ error: "account_cookie_not_configured" }, 409);
       this.ctx.storage.sql.exec("UPDATE muse_accounts SET is_default = CASE WHEN id=? THEN 1 ELSE 0 END, enabled = CASE WHEN id=? THEN 1 ELSE enabled END", id, id);
       await this.notifyManagedReconnect();
       return this.listAccounts();

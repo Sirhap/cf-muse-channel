@@ -480,14 +480,20 @@ export class ManagedChannels extends DurableObject<Env> {
     const headers = new Headers({ Upgrade: "websocket" });
     if (warm) headers.set(APPROVAL_EVENTS_HEADER, "1");
     if (target) headers.set(MUSE_ACCOUNT_HEADER, target.account);
+    if (target && "vm" in target) headers.set(MUSE_VM_HEADER, target.vm);
     const response = await this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).fetch(new Request("https://internal" + MANAGED_MUSE_SOCKET, {
       headers,
     }));
     if (response.status !== 101 || !response.webSocket) {
       if (response.status === 409) throw new MuseOwnerUnavailable("muse_account_unavailable");
-      if (response.status === 503) {
-        const detail = await boundedJson(response, 2048).catch(() => ({}));
-        if (object(detail).error === "cookie_not_configured") throw new MuseOwnerUnavailable("muse_account_unconfigured");
+      if (response.status === 502 || response.status === 503) {
+        const detail = await boundedJson(new Response(response.body), 2048).catch(() => ({}));
+        const unavailable = object(detail);
+        if (unavailable.error === "cookie_not_configured") throw new MuseOwnerUnavailable("muse_account_unconfigured");
+        if (target && "vm" in target && (unavailable.error === "cookie_requires_login"
+          || (unavailable.stage === "/api/auth/check" && unavailable.upstream_status === 401))) {
+          throw new MuseOwnerUnavailable("muse_account_auth_expired");
+        }
       }
       throw new MuseOwnerUnavailable("muse_connect_failed");
     }
@@ -578,13 +584,15 @@ export class ManagedChannels extends DurableObject<Env> {
       this.muse.delete(conn.owner.account);
       conn = undefined;
     }
+    if (conn && target && "vm" in target && conn.owner.vm !== target.vm) conn = undefined;
     if (!conn && target) {
-      let pending = this.museConnecting.get(target.account);
+      const key = "vm" in target ? `${target.account}:${target.vm}` : target.account;
+      let pending = this.museConnecting.get(key);
       if (!pending) {
-        pending = this.connectMuse({ account: target.account }).finally(() => {
-          if (this.museConnecting.get(target.account) === pending) this.museConnecting.delete(target.account);
+        pending = this.connectMuse(target).finally(() => {
+          if (this.museConnecting.get(key) === pending) this.museConnecting.delete(key);
         });
-        this.museConnecting.set(target.account, pending);
+        this.museConnecting.set(key, pending);
       }
       conn = await pending;
     }
@@ -896,6 +904,11 @@ export class ManagedChannels extends DurableObject<Env> {
           this.ctx.storage.sql.exec("DELETE FROM metadata WHERE key=?", "task-error:" + task.id);
         }
         catch (error) {
+          if (error instanceof MuseOwnerUnavailable && error.message === "muse_account_auth_expired" && this.store.task(task.id).state === "queued") {
+            this.ctx.storage.transactionSync(() => this.store.complete(task,
+              "当前 Muse 会话的账号凭证已失效，暂时无法接续。这条消息未提交。请先发 /new，再发消息，由账号池选择可用账号。", "failed"));
+            continue;
+          }
           const at = Date.now();
           this.store.set("task-error:" + task.id, { code: failureCode(error), at, retry_after: at + 15000 });
         }
