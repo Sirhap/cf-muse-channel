@@ -23,6 +23,8 @@
 
 独立托管 Worker 需要自己的 `DEMO_KEY` 和 `MUSE_ADMIN_KEY`，均通过 Secret 上传。已有凭证 Worker 的 Cookie、VM ID 和 Secret 保持原样。不要将渠道 Token、Secret 或发送者列表提交到 Git。
 
+现有两个自定义域名可以指向同一个 Worker。两域名已有不同的客户端密钥时，在合并后的 Worker 设置 `MANAGED_PUBLIC_HOST` 为渠道域名，并把渠道原 `DEMO_KEY` 保存到 `MANAGED_DEMO_KEY` Secret。迁移存量部署时，通过 Cloudflare 的转移迁移保留 `ManagedChannels` 原有命名空间，再切换域名。 [Durable Object 转移迁移](https://developers.cloudflare.com/durable-objects/reference/durable-object-class-migrations-legacy/#transfer-migration)
+
 登录 `/admin/login` 后进入 `/admin/managed`，配置机器人账号、Token/Secret、允许的发送者 ID 和启用开关。配置保存在 SQLite DO，不在页面回显 Secret。`/admin/managed/status` 显示连接回包、任务与投递状态；这里只显示连接情况，手机收到正式回复才算端到端成功。
 
 隔离的 `POST /admin/managed/probe-native` 使用单独的 DO 实例，连续提交三条输入到同一个 Muse 会话，不接收腾讯消息；GET 返回原生输入回执与输出记录。重复 POST 返回同一记录，不重提。它验证输入到达先后和回复同步，不校验回答内容质量，也不要求恰好回复三次。
