@@ -3,13 +3,15 @@ import { readGadgetInput, verifyGadget } from "./gadget";
 import { GadgetStore } from "./gadget-store";
 import { AdminInputError, readCookieInput } from "./admin-input";
 import { ADMIN_SESSION_SECONDS } from "./admin-session";
-import { APPROVAL_EVENTS_HEADER, MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST, approveOnce, parsePolicy,
+import { APPROVAL_AFTER_HEADER, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST, approveOnce, parsePolicy,
   pendingApproval, pendingApprovalRows, pollApprovals, unwrapRecord, validApprovalId,
   type ApprovalDecisionState, type DecisionAudit, type HeldApproval } from "./approval-policy";
 import { inspectChannels, publishedChannelStates, unknownChannels, type ChannelHealthReport } from "./channel-health";
 import { json } from "./http";
-import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_GADGET_HEADER, MUSE_VM_HEADER, PRIMARY_ACCOUNT_ID } from "./managed/muse-owner";
+import { APPROVAL_GADGET_SOCKET, MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER,
+  MUSE_EXCLUDED_ACCOUNTS_HEADER, MUSE_GADGET_HEADER, MUSE_VM_HEADER, PRIMARY_ACCOUNT_ID } from "./managed/muse-owner";
 import { CookieController, type CredentialState, type CredentialStore } from "./muse";
+import { MuseRpc } from "./noise";
 
 const MAX_ACCOUNTS = 20;
 const COOLDOWN_MS = 60_000;
@@ -97,10 +99,9 @@ export class MuseCredentials extends DurableObject<Env> {
     return Boolean(this.event<{ isolated?: boolean }>("isolated_account")?.isolated);
   }
 
-  private markIsolated() {
-    if (!this.isIsolated()) {
-      this.record("isolated_account", { isolated: true });
-    }
+  private markIsolated(account?: string) {
+    const saved = this.event<{ isolated: boolean; account?: string }>("isolated_account");
+    if (!saved?.isolated || (account && !saved.account)) this.record("isolated_account", { isolated: true, account });
   }
 
   private ensurePrimaryAccountRow() {
@@ -143,8 +144,13 @@ export class MuseCredentials extends DurableObject<Env> {
   private forwardToAccount(accountId: string, request: Request): Promise<Response> {
     const headers = new Headers(request.headers);
     headers.set("X-Muse-Internal-Isolated", "1");
+    headers.set("X-Muse-Internal-Account", accountId);
     headers.delete("X-Muse-Account");
-    return this.env.CREDENTIALS.getByName(accountId).fetch(new Request(request, { headers }));
+    const url = new URL(request.url);
+    url.protocol = "https:";
+    url.host = "internal";
+    url.port = "";
+    return this.env.CREDENTIALS.getByName(accountId).fetch(new Request(url, new Request(request, { headers })));
   }
 
   private async handleAccountLocal(request: Request, path: string): Promise<Response> {
@@ -156,7 +162,7 @@ export class MuseCredentials extends DurableObject<Env> {
     }
     if (path === "/admin/current-cookie" && request.method === "POST") return this.controller.showCurrentCookie();
     await this.ensureAlarm();
-    if (request.method === "GET" && path === MANUAL_APPROVAL_LIST) return this.manualPendingApprovals();
+    if (request.method === "GET" && path === MANUAL_APPROVAL_LIST) return this.manualPendingApprovals(request);
     const approvalId = MANUAL_APPROVAL_ALLOW.exec(path)?.[1];
     if (request.method === "POST" && approvalId) return this.manuallyApprove(approvalId);
     if (path === "/admin/channels" && request.method === "GET") return json(await this.channels());
@@ -208,6 +214,9 @@ export class MuseCredentials extends DurableObject<Env> {
                                 request: Request,
                                 path: string,
                                 knownVm?: string): Promise<Response> {
+    if (path === MANAGED_MUSE_SOCKET && request.headers.get(MUSE_GADGET_HEADER) === "1") {
+      return this.gadgetSocket(accountId, request.headers.get(MUSE_VM_HEADER) || undefined);
+    }
     const cookie = accountId === PRIMARY_ACCOUNT_ID ? this.handleAccountLocal(request, path) : this.forwardToAccount(accountId, request);
     if (path !== MANAGED_MUSE_SOCKET) return cookie;
     const response = await cookie.catch(() => json({ error: "managed_cookie_unavailable" }, 502));
@@ -218,13 +227,42 @@ export class MuseCredentials extends DurableObject<Env> {
     if (!this.gadgets.status(accountId).configured) return response;
 
     // A fallback connection must never substitute the VM of an existing session.
-    const vm = requestedVm || knownVm || (await this.accountStatusSnapshot(accountId).catch(() => null))?.vm_id;
-    const gadget = await this.gadgets.connect(accountId, typeof vm === "string" ? vm : undefined).catch(() => undefined);
-    if (gadget && response.webSocket) {
+    const configuredVm = accountId === PRIMARY_ACCOUNT_ID ? this.env.MUSE_VM_ID : undefined;
+    const vm = requestedVm || configuredVm || knownVm || (await this.accountStatusSnapshot(accountId).catch(() => null))?.vm_id;
+    const gadget = await this.gadgetSocket(accountId, typeof vm === "string" ? vm : undefined);
+    if (gadget.webSocket && response.webSocket) {
       response.webSocket.accept();
       response.webSocket.close(1000, "Pinned VM mismatch");
     }
-    return gadget ?? response;
+    const failure = response.status === 502 || response.status === 503
+      ? await response.clone().json<{ error?: string; stage?: string; upstream_status?: number }>().catch(() => null) : null;
+    const expired = failure?.error === "cookie_requires_login"
+      || (failure?.stage === "/api/auth/check" && failure.upstream_status === 401);
+    if (gadget.webSocket) {
+      await response.body?.cancel().catch(() => {});
+      if (expired) gadget.headers.set(MUSE_COOKIE_EXPIRED_HEADER, "1");
+      return gadget;
+    }
+    if (expired && gadget.status === 503) {
+      await response.body?.cancel().catch(() => {});
+      return gadget;
+    }
+    await gadget.body?.cancel().catch(() => {});
+    return response;
+  }
+
+  private async gadgetSocket(accountId: string,
+                             vm?: string): Promise<Response> {
+    const result = await this.gadgets.connect(accountId, vm).catch(() => null);
+    if (result?.kind === "ready") return result.socket;
+    if (result?.kind === "unavailable") return json({ error: "managed_gadget_unavailable" }, 404);
+    return json({ error: "managed_gadget_temporary" }, 503);
+  }
+
+  /** Only managed-channel Noise handshakes can confirm a successful pooled connection. */
+  reportManagedHandshake(accountId: string,
+                         ok: boolean): void {
+    if (!this.isIsolated()) this.markPoolOutcome(accountId, ok);
   }
 
   private markPoolOutcome(accountId: string, ok: boolean) {
@@ -246,9 +284,11 @@ export class MuseCredentials extends DurableObject<Env> {
 
   private async dispatchPooledRequest(request: Request, path: string): Promise<Response> {
     this.ensurePrimaryAccountRow();
+    const managed = path === MANAGED_MUSE_SOCKET;
+    const excluded = new Set(managed ? request.headers.get(MUSE_EXCLUDED_ACCOUNTS_HEADER)?.split(",") : []);
     const enabledRows = this.ctx.storage.sql.exec<AccountRow>(
       "SELECT * FROM muse_accounts WHERE enabled=1 ORDER BY created_at ASC, id ASC",
-    ).toArray();
+    ).toArray().filter((account) => !excluded.has(account.id));
 
     if (enabledRows.length === 0) {
       return json({ ok: false, error: "no_enabled_accounts_in_pool" }, 503);
@@ -257,7 +297,7 @@ export class MuseCredentials extends DurableObject<Env> {
       const only = enabledRows[0];
       const res = await this.dispatchAccount(only.id, request, path);
       const ok = res.status === 101 || res.ok;
-      this.markPoolOutcome(only.id, ok);
+      if (!managed || !ok) this.markPoolOutcome(only.id, ok);
       return this.markManagedSocket(request, path, only.id, res);
     }
 
@@ -306,7 +346,7 @@ export class MuseCredentials extends DurableObject<Env> {
         const res = await this.dispatchAccount(candidate.row.id, attemptReq, path,
           typeof candidate.snap.vm_id === "string" ? candidate.snap.vm_id : undefined);
         const ok = res.status === 101 || res.ok;
-        this.markPoolOutcome(candidate.row.id, ok);
+        if (!managed || !ok) this.markPoolOutcome(candidate.row.id, ok);
         if (ok) return this.markManagedSocket(request, path, candidate.row.id, res);
         lastResponse = res;
       } catch {
@@ -343,7 +383,7 @@ export class MuseCredentials extends DurableObject<Env> {
     }
     const isInternalIsolated = request.headers.get("X-Muse-Internal-Isolated") === "1";
     if (isInternalIsolated) {
-      this.markIsolated();
+      this.markIsolated(url.hostname === "internal" ? request.headers.get("X-Muse-Internal-Account") ?? undefined : undefined);
       if (path === "/admin/internal-init" && request.method === "POST") {
         return json({ ok: true });
       }
@@ -376,6 +416,12 @@ export class MuseCredentials extends DurableObject<Env> {
     }
 
     const requestedAccount = request.headers.get("X-Muse-Account")?.trim() || "";
+    if (path === APPROVAL_GADGET_SOCKET) {
+      if (url.hostname !== "internal" || request.method !== "GET" || !requestedAccount || !this.hasAccount(requestedAccount)) {
+        return json({ error: "not_found" }, 404);
+      }
+      return this.gadgetSocket(requestedAccount, request.headers.get(MUSE_VM_HEADER) || undefined);
+    }
     if (path === "/admin/gadget") return this.manageGadget(request, requestedAccount);
     if (path === MANUAL_APPROVAL_LIST || MANUAL_APPROVAL_ALLOW.test(path)) {
       // A manual decision must stay on the account that owns the approval ID.
@@ -968,9 +1014,44 @@ export class MuseCredentials extends DurableObject<Env> {
     };
   }
 
-  private async manualPendingApprovals(): Promise<Response> {
+  /** Changing transport is safe only before the approval operation starts. Keep the audit on its own account DO. */
+  private async useApprovalRpc<T>(operation: (rpc: MuseRpc) => Promise<T>): Promise<T> {
+    let started = false;
     try {
-      const result = await this.controller.useRpc(async (rpc) => {
+      return await this.controller.useRpc((rpc) => {
+        started = true;
+        return operation(rpc);
+      });
+    } catch (error) {
+      if (started) throw error;
+      const isolated = this.isIsolated();
+      const account = isolated ? this.event<{ account?: string }>("isolated_account")?.account : PRIMARY_ACCOUNT_ID;
+      if (!account) throw error;
+      const status = await (await this.controller.adminStatus()).json<{ vm_id?: string }>();
+      const vm = (isolated ? undefined : this.env.MUSE_VM_ID) || status.vm_id;
+      const headers = new Headers({ Upgrade: "websocket", [MUSE_ACCOUNT_HEADER]: account });
+      if (vm) headers.set(MUSE_VM_HEADER, vm);
+      const response = isolated ? await this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).fetch(
+        new Request("https://internal" + APPROVAL_GADGET_SOCKET, { headers }),
+      ) : await this.gadgetSocket(account, vm);
+      if (!response.webSocket) throw error;
+      if (vm && response.headers.get(MUSE_VM_HEADER) !== vm) {
+        response.webSocket.accept();
+        response.webSocket.close(1000, "Approval VM mismatch");
+        throw error;
+      }
+      const rpc = await MuseRpc.connect(response.webSocket);
+      try { return await operation(rpc); }
+      finally { rpc.close(); }
+    }
+  }
+
+  private async manualPendingApprovals(request: Request): Promise<Response> {
+    const after = request.headers.get(APPROVAL_AFTER_HEADER);
+    if (after !== null && !validApprovalId(after)) return json({ error: "invalid_approval_cursor" }, 400);
+    const limit = request.headers.get(APPROVAL_LIMIT_HEADER) === "5" ? 5 : 20;
+    try {
+      const result = await this.useApprovalRpc(async (rpc) => {
         const rows = await pendingApprovalRows(rpc);
         const records = new Map<string, Record<string, unknown>>();
         for (const row of rows) {
@@ -978,8 +1059,11 @@ export class MuseCredentials extends DurableObject<Env> {
           const id = record.approval_id;
           if (validApprovalId(id)) records.set(id, record);
         }
-        const details = await Promise.allSettled(Array.from(records).slice(0, 20).map(async ([id, record]) => {
-          const known = pendingApproval(record);
+        // IDs give the cursor a stable boundary when earlier rows are resolved between pages.
+        const candidates = [...records.keys()].filter((id) => after === null || id > after).sort();
+        const page = candidates.slice(0, limit);
+        const details = await Promise.allSettled(page.map(async (id) => {
+          const known = pendingApproval(records.get(id)!);
           if (known) return known;
           const detail = unwrapRecord(await rpc.call(`/approvals/${encodeURIComponent(id)}`, 1));
           return detail.approval_id === id ? pendingApproval(detail) : null;
@@ -987,7 +1071,11 @@ export class MuseCredentials extends DurableObject<Env> {
         const approvals = details.flatMap((entry) => entry.status === "fulfilled" && entry.value
           ? [{ ...entry.value, decision: this.approvalDecision(entry.value.id) }]
           : []);
-        return { approvals, partial: records.size > details.length || details.some((entry) => entry.status === "rejected") };
+        return {
+          approvals,
+          partial: details.some((entry) => entry.status === "rejected"),
+          next_cursor: candidates.length > page.length ? page.at(-1) : null,
+        };
       });
       return json(result);
     } catch {
@@ -999,7 +1087,7 @@ export class MuseCredentials extends DurableObject<Env> {
     const previous = this.approvalDecision(id);
     if (previous) return json({ state: previous }, previous === "rpc_accepted" ? 200 : 409);
     try {
-      const state = await this.controller.useRpc(async (rpc) => {
+      const state = await this.useApprovalRpc(async (rpc) => {
         const response = await rpc.call(`/approvals/${encodeURIComponent(id)}`, 1).catch((error: unknown) => {
           if (error instanceof Error && ["rpc_http_404", "rpc_http_410"].includes(error.message)) return null;
           throw error;
@@ -1064,7 +1152,7 @@ export class MuseCredentials extends DurableObject<Env> {
     try {
       const rules = parsePolicy(this.env.AUTO_APPROVAL_POLICY_JSON);
       if (!rules.length) throw new Error("empty_approval_policy");
-      const result = await this.controller.useRpc(async (rpc) => {
+      const result = await this.useApprovalRpc(async (rpc) => {
         const result = await pollApprovals(rpc, rules, {
           ...this.decisionAudit(),
           held: (item) => { heldItems.push(item); },

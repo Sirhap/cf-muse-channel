@@ -1,5 +1,6 @@
 import { AdminInputError, mediaType, readBoundedBody } from "./admin-input";
 import { MUSE_GADGET_HEADER, MUSE_VM_HEADER } from "./managed/muse-owner";
+import { openNoiseWebSocket, ProbeError } from "./muse";
 
 const GADGET_API = "https://api.muse.ai";
 const GADGET_NOISE_HOST = "hatch.metaaivm.com";
@@ -92,12 +93,15 @@ export async function verifyGadget(credentials: GadgetCredentials): Promise<Gadg
     ? { ok: true } : { ok: false, error: "gadget_vm_unavailable" };
 }
 
+export type GadgetSocket = { kind: "ready"; socket: Response }
+  | { kind: "temporary" | "unavailable" | "access_rejected" };
+
 /** Use the VM token for the gateway upgrade. A pinned session requires that exact VM. */
 export async function openGadgetSocket(accessToken: string,
-                                      expectedVm?: string): Promise<{ socket?: Response; accessRejected?: true }> {
+                                       expectedVm?: string): Promise<GadgetSocket> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = await discoverGadgetVms(accessToken);
-    if (!result.ok) return result.error === "gadget_token_rejected" ? { accessRejected: true } : {};
+    if (!result.ok) return { kind: result.error === "gadget_token_rejected" ? "access_rejected" : "temporary" };
     const vms = result.vms.flatMap((value) => {
       const entry = object(value);
       const id = token(entry?.vm_id, BEARER_TOKEN);
@@ -105,25 +109,24 @@ export async function openGadgetSocket(accessToken: string,
       return id && vmToken ? [{ id, vmToken, isDefault: entry?.default === true }] : [];
     });
     const vm = expectedVm ? vms.find((entry) => entry.id === expectedVm) : vms.find((entry) => entry.isDefault) ?? vms[0];
-    if (!vm) return {};
+    if (!vm) {
+      const listed = expectedVm ? result.vms.some((value) => object(value)?.vm_id === expectedVm) : result.vms.length > 0;
+      return { kind: listed ? "temporary" : "unavailable" };
+    }
     const url = new URL(`https://${GADGET_NOISE_HOST}/v1/noise`);
     url.searchParams.set("vm_id", vm.id);
     try {
-      const upstream = await fetch(url, {
-        headers: { Upgrade: "websocket", Authorization: `Bearer ${vm.vmToken}`, "User-Agent": GADGET_HEADERS["User-Agent"] },
-        redirect: "manual",
-        signal: AbortSignal.timeout(20_000),
+      const upstream = await openNoiseWebSocket(url, {
+        Authorization: `Bearer ${vm.vmToken}`, "User-Agent": GADGET_HEADERS["User-Agent"],
       });
-      if (upstream.status === 101 && upstream.webSocket) {
-        return { socket: new Response(null, { status: 101, webSocket: upstream.webSocket,
-          headers: { [MUSE_VM_HEADER]: vm.id, [MUSE_GADGET_HEADER]: "1" } }) };
-      }
-      await upstream.body?.cancel();
+      return { kind: "ready", socket: new Response(null, { status: 101, webSocket: upstream.webSocket,
+        headers: { [MUSE_VM_HEADER]: vm.id, [MUSE_GADGET_HEADER]: "1" } }) };
+    } catch (error) {
       // Refresh the edge's VM token once. This is independent of rotating the device credential.
-      if (![401, 403].includes(upstream.status)) return {};
-    } catch { return {}; }
+      if (!(error instanceof ProbeError) || ![401, 403].includes(error.upstreamStatus ?? 0)) return { kind: "temporary" };
+    }
   }
-  return {};
+  return { kind: "temporary" };
 }
 
 export type GadgetRefreshError = "refresh_token_rejected" | "gadget_api_unavailable" | "invalid_refresh_response" | "duplicate_gadget_device";

@@ -1,11 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import { json } from "../http";
-import { APPROVAL_COMMAND, APPROVAL_EVENTS_HEADER, MANUAL_APPROVAL_LIST, unwrapRecord, validApprovalId, type HeldApproval } from "../approval-policy";
+import { APPROVAL_AFTER_HEADER, APPROVAL_COMMAND, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_LIST,
+  unwrapRecord, validApprovalId, type HeldApproval } from "../approval-policy";
 import { MuseRpc } from "../noise";
 import { ManagedStore, type Task, type Outbound } from "./store";
 import { NativeConversations } from "./native";
 import { OutboxRelay } from "./outbox";
-import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_VM_HEADER, MuseOwnerUnavailable, PRIMARY_ACCOUNT_ID,
+import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER, MUSE_EXCLUDED_ACCOUNTS_HEADER, MUSE_GADGET_HEADER,
+  MUSE_VM_HEADER, MuseOwnerUnavailable, PRIMARY_ACCOUNT_ID, museOwnerKey,
   type MuseOwner, type MuseTarget } from "./muse-owner";
 import { readSandboxFile, uploadWecomMedia, uploadWeixinMedia } from "./media";
 import { channelReply } from "./reply";
@@ -62,7 +64,7 @@ export class ManagedChannels extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.store = new ManagedStore(ctx.storage.sql);
-    this.native = new NativeConversations(this.store, (operation, target) => this.rpc(operation, target),
+    this.native = new NativeConversations(this.store, (operation, target, excluded) => this.rpc(operation, target, excluded),
       (operation) => ctx.storage.transactionSync(operation),
       (session, owner) => ctx.waitUntil(this.watch(session, owner).catch(() => {})),
       () => this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).managedAccountIds());
@@ -476,38 +478,86 @@ export class ManagedChannels extends DurableObject<Env> {
     return lastError;
   }
 
-  private async socket(warm: boolean, target?: MuseTarget): Promise<MuseConnection> {
+  private requestMuseSocket(warm: boolean,
+                            target: MuseTarget | undefined,
+                            excluded: Set<string>,
+                            gadgetOnly: boolean): Promise<Response> {
     const headers = new Headers({ Upgrade: "websocket" });
     if (warm) headers.set(APPROVAL_EVENTS_HEADER, "1");
     if (target) headers.set(MUSE_ACCOUNT_HEADER, target.account);
     if (target && "vm" in target) headers.set(MUSE_VM_HEADER, target.vm);
-    const response = await this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).fetch(new Request("https://internal" + MANAGED_MUSE_SOCKET, {
-      headers,
-    }));
-    if (response.status !== 101 || !response.webSocket) {
-      if (response.status === 409) throw new MuseOwnerUnavailable("muse_account_unavailable");
-      if (response.status === 502 || response.status === 503) {
-        const detail = await boundedJson(new Response(response.body), 2048).catch(() => ({}));
-        const unavailable = object(detail);
-        if (unavailable.error === "cookie_not_configured") throw new MuseOwnerUnavailable("muse_account_unconfigured");
-        if (target && "vm" in target && (unavailable.error === "cookie_requires_login"
-          || (unavailable.stage === "/api/auth/check" && unavailable.upstream_status === 401))) {
-          throw new MuseOwnerUnavailable("muse_account_auth_expired");
-        }
+    if (excluded.size) headers.set(MUSE_EXCLUDED_ACCOUNTS_HEADER, [...excluded].join(","));
+    if (gadgetOnly) headers.set(MUSE_GADGET_HEADER, "1");
+    return this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).fetch(new Request("https://internal" + MANAGED_MUSE_SOCKET, { headers }));
+  }
+
+  private async connectionError(response: Response,
+                                target?: MuseTarget): Promise<MuseOwnerUnavailable> {
+    if (response.status === 409) return new MuseOwnerUnavailable("muse_account_unavailable", target?.account);
+    const detail = await boundedJson(new Response(response.body), 2048).catch(() => ({}));
+    const failure = object(detail);
+    if (failure.error === "cookie_not_configured") return new MuseOwnerUnavailable("muse_account_unconfigured", target?.account);
+    if (target && "vm" in target) {
+      if (failure.error === "managed_gadget_temporary") return new MuseOwnerUnavailable("muse_gadget_retryable", target.account);
+      if (failure.error === "cookie_requires_login" || (failure.stage === "/api/auth/check" && failure.upstream_status === 401)) {
+        return new MuseOwnerUnavailable("muse_account_auth_expired", target.account);
       }
-      throw new MuseOwnerUnavailable("muse_connect_failed");
     }
-    const account = response.headers.get(MUSE_ACCOUNT_HEADER);
-    const vm = response.headers.get(MUSE_VM_HEADER);
-    if (!account || !vm || (target && (target.account !== account || ("vm" in target && target.vm !== vm)))) {
-      response.webSocket.accept();
-      response.webSocket.close(1000, "Muse owner mismatch");
-      throw new MuseOwnerUnavailable("muse_owner_mismatch");
+    return new MuseOwnerUnavailable("muse_connect_failed", target?.account);
+  }
+
+  private reportHandshake(account: string,
+                          ok: boolean): void {
+    const report = this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).reportManagedHandshake?.(account, ok);
+    if (report) this.ctx.waitUntil(report.catch(() => {}));
+  }
+
+  /** Exhaust transports for one owner before moving to another pooled account. No RPC is submitted here. */
+  private async socket(warm: boolean,
+                       target?: MuseTarget,
+                       excludeAccount?: string): Promise<MuseConnection> {
+    const excluded = new Set(excludeAccount ? [excludeAccount] : []);
+    let gadgetTarget: MuseOwner | undefined;
+    for (;;) {
+      const candidate = gadgetTarget ?? target;
+      const response = await this.requestMuseSocket(warm, candidate, excluded, Boolean(gadgetTarget)).catch(() =>
+        new Response(null, { status: 502 }));
+      if (response.status !== 101 || !response.webSocket) {
+        const error = await this.connectionError(response, candidate);
+        if (!gadgetTarget) throw error;
+        if (target) throw new MuseOwnerUnavailable("muse_gadget_retryable", target.account);
+        this.reportHandshake(gadgetTarget.account, false);
+        excluded.add(gadgetTarget.account);
+        gadgetTarget = undefined;
+        continue;
+      }
+      const account = response.headers.get(MUSE_ACCOUNT_HEADER);
+      const vm = response.headers.get(MUSE_VM_HEADER);
+      if (!account || !vm || (candidate && (candidate.account !== account || ("vm" in candidate && candidate.vm !== vm))) || excluded.has(account)) {
+        response.webSocket.accept();
+        response.webSocket.close(1000, "Muse owner mismatch");
+        throw new MuseOwnerUnavailable("muse_owner_mismatch");
+      }
+      const owner = { account, vm };
+      let client: MuseRpc;
+      try { client = await MuseRpc.connect(response.webSocket); }
+      catch {
+        if (!gadgetTarget && !response.headers.has(MUSE_GADGET_HEADER)) {
+          gadgetTarget = owner;
+          continue;
+        }
+        if (target) {
+          const code = response.headers.has(MUSE_COOKIE_EXPIRED_HEADER) || "vm" in target ? "muse_gadget_retryable" : "muse_connect_failed";
+          throw new MuseOwnerUnavailable(code, target.account);
+        }
+        this.reportHandshake(account, false);
+        excluded.add(account);
+        gadgetTarget = undefined;
+        continue;
+      }
+      if (!target) this.reportHandshake(account, true);
+      return { client, owner, approvalEvents: response.headers.get(APPROVAL_EVENTS_HEADER) === "1" };
     }
-    let client: MuseRpc;
-    try { client = await MuseRpc.connect(response.webSocket); }
-    catch { throw new MuseOwnerUnavailable("muse_connect_failed"); }
-    return { client, owner: { account, vm }, approvalEvents: response.headers.get(APPROVAL_EVENTS_HEADER) === "1" };
   }
 
   private closeMuse() {
@@ -523,7 +573,8 @@ export class ManagedChannels extends DurableObject<Env> {
   /** Used by the credentials DO to decide whether to keep fast polling the primary account. */
   primaryApprovalSubscriptionReady(): boolean {
     const subscription = this.approvalSubscription;
-    return Boolean(subscription?.ready && subscription.socket === this.muse.get(PRIMARY_ACCOUNT_ID)?.client && subscription.socket.alive);
+    return Boolean(subscription?.ready && subscription.socket.alive
+      && [...this.muse.values()].some(({ client }) => client === subscription.socket));
   }
 
   private followApprovals(client: MuseRpc) {
@@ -558,35 +609,38 @@ export class ManagedChannels extends DurableObject<Env> {
     }));
   }
 
-  private async connectMuse(target?: MuseTarget): Promise<MuseConnection> {
+  private async connectMuse(target?: MuseTarget,
+                            excludeAccount?: string): Promise<MuseConnection> {
     const epoch = this.museEpoch;
-    const conn = await this.socket(true, target);
+    const conn = await this.socket(true, target, excludeAccount);
     if (epoch !== this.museEpoch) {
       conn.client.close();
       throw new MuseOwnerUnavailable("muse_connection_replaced");
     }
-    const previous = this.muse.get(conn.owner.account);
-    if (previous?.client.alive && previous.owner.vm === conn.owner.vm) {
+    const key = museOwnerKey(conn.owner);
+    const previous = this.muse.get(key);
+    if (previous?.client.alive) {
       conn.client.close();
       return previous;
     }
     previous?.client.close();
-    this.muse.set(conn.owner.account, conn);
+    this.muse.set(key, conn);
     if (conn.approvalEvents) this.followApprovals(conn.client);
     return conn;
   }
 
   /** Only session creation uses the pool. Other operations reuse an exact account connection. */
-  private async rpc<T>(operation: (client: MuseRpc, owner: MuseOwner) => Promise<T>, target?: MuseTarget): Promise<T> {
-    let conn = target ? this.muse.get(target.account) : undefined;
+  private async rpc<T>(operation: (client: MuseRpc, owner: MuseOwner) => Promise<T>,
+                       target?: MuseTarget,
+                       excludeAccount?: string): Promise<T> {
+    let conn = target && "vm" in target ? this.muse.get(museOwnerKey(target)) : undefined;
     if (conn?.client.alive === false) {
       conn.client.close();
-      this.muse.delete(conn.owner.account);
+      this.muse.delete(museOwnerKey(conn.owner));
       conn = undefined;
     }
-    if (conn && target && "vm" in target && conn.owner.vm !== target.vm) conn = undefined;
     if (!conn && target) {
-      const key = "vm" in target ? `${target.account}:${target.vm}` : target.account;
+      const key = "vm" in target ? museOwnerKey(target) : target.account;
       let pending = this.museConnecting.get(key);
       if (!pending) {
         pending = this.connectMuse(target).finally(() => {
@@ -596,14 +650,15 @@ export class ManagedChannels extends DurableObject<Env> {
       }
       conn = await pending;
     }
-    conn ??= await this.connectMuse();
+    conn ??= await this.connectMuse(undefined, excludeAccount);
     const { client, owner } = conn;
     if (target && "vm" in target && target.vm !== owner.vm) throw new MuseOwnerUnavailable("muse_owner_mismatch");
-    if (this.muse.get(owner.account) !== conn) throw new MuseOwnerUnavailable("muse_connection_replaced");
+    const key = museOwnerKey(owner);
+    if (this.muse.get(key) !== conn) throw new MuseOwnerUnavailable("muse_connection_replaced");
     try { return await operation(client, owner); }
     catch (error) {
       if (!client.alive) {
-        if (this.muse.get(owner.account) === conn) this.muse.delete(owner.account);
+        if (this.muse.get(key) === conn) this.muse.delete(key);
         client.close();
       }
       throw error;
@@ -799,25 +854,31 @@ export class ManagedChannels extends DurableObject<Env> {
     }
     const [command, account = PRIMARY_ACCOUNT_ID, id, ...extra] = task.text.trim().split(/\s+/);
     if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(account) || extra.length
-      || (command === "/approvals" ? id !== undefined : !validApprovalId(id))) {
-      this.store.complete(task, "用法：/approvals [账号ID] 或 /approve <账号ID> <审批ID>", "failed");
+      || (!validApprovalId(id) && (command === "/approve" || id !== undefined))) {
+      this.store.complete(task, "用法：/approvals [账号ID] [分页位置] 或 /approve <账号ID> <审批ID>", "failed");
       return;
     }
-    const url = command === "/approvals" ? MANUAL_APPROVAL_LIST : `/admin/approvals/${id}/allow`;
+    const list = command === "/approvals";
+    const url = list ? MANUAL_APPROVAL_LIST : `/admin/approvals/${id}/allow`;
+    const headers = new Headers({ [MUSE_ACCOUNT_HEADER]: account });
+    if (list) {
+      headers.set(APPROVAL_LIMIT_HEADER, "5");
+      if (id) headers.set(APPROVAL_AFTER_HEADER, id);
+    }
     const response = await this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).fetch(new Request("https://internal" + url, {
-      method: command === "/approvals" ? "GET" : "POST",
-      headers: { [MUSE_ACCOUNT_HEADER]: account },
+      method: list ? "GET" : "POST", headers,
     })).catch(() => null);
     const data = await response?.json<{
-      approvals?: (HeldApproval & { decision: string | null })[]; partial?: boolean; state?: string; error?: string;
+      approvals?: (HeldApproval & { decision: string | null })[]; partial?: boolean; next_cursor?: string | null; state?: string; error?: string;
     }>().catch(() => null);
     let reply: string;
     if (data?.error === "account_not_found") reply = "找不到 Muse 账号 " + account + "。";
-    else if (response?.ok && command === "/approvals" && data?.approvals) {
+    else if (response?.ok && list && data?.approvals) {
       const items = data.approvals.filter((item) => !item.decision);
-      const lines = items.slice(0, 5).map((item) => `${item.method} ${item.host}:${item.port} (${item.scheme})\n/approve ${account} ${item.id}`);
-      if (data.partial || items.length > lines.length) lines.push("还有待核对的请求，可在管理界面查看。");
-      reply = lines.length ? lines.join("\n\n") : "该账号当前没有可放行的待审批请求。";
+      const lines = items.map((item) => `${item.method} ${item.host}:${item.port} (${item.scheme})\n/approve ${account} ${item.id}`);
+      if (data.partial) lines.push("部分详情暂时无法读取，可以重新查询本页。");
+      if (validApprovalId(data.next_cursor)) lines.push(`下一页：/approvals ${account} ${data.next_cursor}`);
+      reply = lines.length ? lines.join("\n\n") : "本页没有可放行的待审批请求。";
     } else if (data?.state === "rpc_accepted") reply = "Muse 已接受本次放行。";
     else if (data?.state === "decision_unknown") reply = "放行结果待确认，请到 Muse 查看这条请求的状态。";
     else if (data?.state === "not_pending") reply = "该请求已处理、已过期或不存在。";
@@ -904,10 +965,10 @@ export class ManagedChannels extends DurableObject<Env> {
           this.ctx.storage.sql.exec("DELETE FROM metadata WHERE key=?", "task-error:" + task.id);
         }
         catch (error) {
-          if (error instanceof MuseOwnerUnavailable && error.message === "muse_account_auth_expired" && this.store.task(task.id).state === "queued") {
-            this.ctx.storage.transactionSync(() => this.store.complete(task,
-              "当前 Muse 会话的账号凭证已失效，暂时无法接续。这条消息未提交。请先发 /new，再发消息，由账号池选择可用账号。", "failed"));
-            continue;
+          if (error instanceof MuseOwnerUnavailable && error.account && ["muse_account_auth_expired", "muse_gadget_retryable"].includes(error.message)) {
+            const temporary = error.message === "muse_gadget_retryable";
+            this.ctx.storage.transactionSync(() => this.store.waitForFailover(task, error.account!, temporary));
+            if (!temporary) continue;
           }
           const at = Date.now();
           this.store.set("task-error:" + task.id, { code: failureCode(error), at, retry_after: at + 15000 });

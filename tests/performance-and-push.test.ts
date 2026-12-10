@@ -413,23 +413,25 @@ describe("ManagedChannels 主动推送 (/managed/push) 与事件唤醒优化", (
     await runInDurableObject(env.MOBILE.getByName("managed-dead-rpc-evict"), async (_instance, state) => {
       const runtime = new ManagedChannels(state, { ...env, MANAGED_CHANNELS_ENABLED: "true" });
       const internal = runtime as unknown as {
-        muse: Map<string, { client: MuseRpc; owner: { account: string; vm: string }; approvalEvents: boolean }>;
         socket: () => Promise<{ client: MuseRpc; owner: { account: string; vm: string }; approvalEvents: boolean }>;
-        rpc: <T>(op: (client: MuseRpc) => Promise<T>, target: { account: string }) => Promise<T>;
+        rpc: <T>(op: (client: MuseRpc) => Promise<T>, target: { account: string; vm: string }) => Promise<T>;
       };
       const deadClose = vi.fn();
       const deadCall = vi.fn(async () => { throw new Error("should_not_use_dead_socket"); });
       const owner = { account: "primary-account", vm: "fixture-vm" };
-      internal.muse.set(owner.account, { client: { alive: false, close: deadClose, call: deadCall } as unknown as MuseRpc, owner, approvalEvents: false });
-
+      let alive = true;
       const freshCall = vi.fn(async () => ({ ok: true }));
-      const freshSocket = vi.spyOn(internal, "socket").mockResolvedValue({ client: { alive: true, close: vi.fn(), call: freshCall } as unknown as MuseRpc, owner, approvalEvents: false });
+      const freshSocket = vi.spyOn(internal, "socket")
+        .mockResolvedValueOnce({ client: { get alive() { return alive; }, close: deadClose, call: deadCall } as unknown as MuseRpc, owner, approvalEvents: false })
+        .mockResolvedValueOnce({ client: { alive: true, close: vi.fn(), call: freshCall } as unknown as MuseRpc, owner, approvalEvents: false });
 
+      await internal.rpc(async () => {}, owner);
+      alive = false;
       const res = await internal.rpc((client) => client.call("/api/session/list", 0), owner);
       expect(res).toEqual({ ok: true });
       expect(deadClose).toHaveBeenCalledTimes(1);
       expect(deadCall).not.toHaveBeenCalled();
-      expect(freshSocket).toHaveBeenCalledTimes(1);
+      expect(freshSocket).toHaveBeenCalledTimes(2);
       expect(freshCall).toHaveBeenCalledTimes(1);
     });
   });

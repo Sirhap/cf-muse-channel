@@ -1,4 +1,4 @@
-import { openGadgetSocket, refreshGadget, type GadgetCredentials } from "./gadget";
+import { openGadgetSocket, refreshGadget, type GadgetCredentials, type GadgetSocket } from "./gadget";
 
 const FIRST_REFRESH_MS = 5 * 60_000;
 const REFRESH_INTERVAL_MS = 2 * 60 * 60_000;
@@ -69,15 +69,15 @@ export class GadgetStore {
 
   /** Keep device and VM tokens inside the credential coordinator. Retry rotation only after explicit rejection. */
   async connect(id: string,
-                vm?: string): Promise<Response | undefined> {
+                vm?: string): Promise<GadgetSocket> {
     const row = this.sql.exec<{ value: string }>("SELECT value FROM gadget_credentials WHERE account_id=?", id).toArray()[0];
-    if (!row) return undefined;
+    if (!row) return { kind: "unavailable" };
     const { accessToken } = JSON.parse(row.value) as GadgetCredentials;
     const result = await openGadgetSocket(accessToken, vm);
-    if (!result.accessRejected) return result.socket;
+    if (result.kind !== "access_rejected") return result;
     const refreshed = await this.rotate(id, accessToken);
-    if (refreshed) return (await openGadgetSocket(refreshed, vm)).socket;
-    return undefined;
+    if (refreshed) return openGadgetSocket(refreshed, vm);
+    return { kind: this.status(id).refresh_error === "refresh_token_rejected" ? "unavailable" : "temporary" };
   }
 
   async renewDue(): Promise<void> {

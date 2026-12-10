@@ -76,5 +76,6 @@ export async function handleAdminRoute(request: Request, env: Env, dispatch: (re
   forwarded.headers.delete("Authorization");
   forwarded.headers.delete("Cookie");
   forwarded.headers.delete("X-Muse-Internal-Isolated");
+  forwarded.headers.delete("X-Muse-Internal-Account");
   return dispatch(forwarded);
 }
