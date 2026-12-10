@@ -1,13 +1,15 @@
-import { refreshGadget, type GadgetCredentials } from "./gadget";
+import { openGadgetSocket, refreshGadget, type GadgetCredentials } from "./gadget";
 
 const FIRST_REFRESH_MS = 5 * 60_000;
 const REFRESH_INTERVAL_MS = 2 * 60 * 60_000;
 const RETRY_MS = 15 * 60_000;
+const MIN_ON_DEMAND_ROTATION_MS = 60_000;
 const MAX_REFRESHES_PER_TICK = 4;
 
 /** Stores imported device credentials and coordinates rotation in the account registry DO. */
 export class GadgetStore {
   private readonly active = new Set<string>();
+  private readonly rotations = new Map<string, Promise<string | undefined>>();
 
   constructor(private readonly sql: SqlStorage) {
     sql.exec(`CREATE TABLE IF NOT EXISTS gadget_credentials (
@@ -65,32 +67,58 @@ export class GadgetStore {
     };
   }
 
+  /** Keep device and VM tokens inside the credential coordinator. Retry rotation only after explicit rejection. */
+  async connect(id: string,
+                vm?: string): Promise<Response | undefined> {
+    const row = this.sql.exec<{ value: string }>("SELECT value FROM gadget_credentials WHERE account_id=?", id).toArray()[0];
+    if (!row) return undefined;
+    const { accessToken } = JSON.parse(row.value) as GadgetCredentials;
+    const result = await openGadgetSocket(accessToken, vm);
+    if (!result.accessRejected) return result.socket;
+    const refreshed = await this.rotate(id, accessToken);
+    if (refreshed) return (await openGadgetSocket(refreshed, vm)).socket;
+    return undefined;
+  }
+
   async renewDue(): Promise<void> {
     const rows = this.sql.exec<{ account_id: string }>(`SELECT account_id FROM gadget_credentials
       WHERE (refresh_error IS NULL OR refresh_error <> 'refresh_token_rejected')
         AND COALESCE(next_refresh_at, verified_at) <= ?
       ORDER BY COALESCE(next_refresh_at, verified_at), account_id LIMIT ?`, Date.now(), MAX_REFRESHES_PER_TICK).toArray();
-    const results = await Promise.allSettled(rows.map(({ account_id }) => this.exclusive(account_id, () => this.renew(account_id))));
+    const results = await Promise.allSettled(rows.map(({ account_id }) => this.rotate(account_id)));
     if (results.some(({ status }) => status === "rejected")) throw new Error("gadget_refresh_storage_failed");
   }
 
-  private async renew(id: string): Promise<void> {
-    const row = this.sql.exec<{ value: string }>(`SELECT value FROM gadget_credentials WHERE account_id=?
-      AND (refresh_error IS NULL OR refresh_error <> 'refresh_token_rejected')
-      AND COALESCE(next_refresh_at, verified_at) <= ?`, id, Date.now()).toArray()[0];
-    if (!row) return;
+  private rotate(id: string,
+                 rejectedAccess?: string): Promise<string | undefined> {
+    const pending = this.rotations.get(id);
+    if (pending) return pending;
+    const rotation = this.exclusive(id, () => this.renew(id, rejectedAccess)).finally(() => this.rotations.delete(id));
+    this.rotations.set(id, rotation);
+    return rotation;
+  }
+
+  private async renew(id: string,
+                      rejectedAccess?: string): Promise<string | undefined> {
+    const row = this.sql.exec<{ value: string; next_at: number; last_refreshed_at: number | null; refresh_error: string | null }>(`SELECT value,
+      COALESCE(next_refresh_at, verified_at) AS next_at, last_refreshed_at, refresh_error FROM gadget_credentials WHERE account_id=?`, id).toArray()[0];
+    if (!row) return undefined;
     const credentials = JSON.parse(row.value) as GadgetCredentials;
+    if (rejectedAccess && credentials.accessToken !== rejectedAccess) return credentials.accessToken;
+    if (row.refresh_error === "refresh_token_rejected" || (row.next_at > Date.now() && (!rejectedAccess || row.refresh_error))) return undefined;
+    if (rejectedAccess && row.last_refreshed_at !== null && Date.now() - row.last_refreshed_at < MIN_ON_DEMAND_ROTATION_MS) return undefined;
     const result = this.duplicateDevice(id, credentials.deviceId)
       ? { ok: false as const, error: "duplicate_gadget_device" as const }
       : await refreshGadget(credentials);
     const now = Date.now();
     if (result.ok) {
-      this.sql.exec(`UPDATE gadget_credentials SET value=?, last_refreshed_at=?, next_refresh_at=?, refresh_error=NULL
-        WHERE account_id=? AND value=?`, JSON.stringify(result.credentials), now, now + REFRESH_INTERVAL_MS, id, row.value);
-      return;
+      const updated = this.sql.exec(`UPDATE gadget_credentials SET value=?, last_refreshed_at=?, next_refresh_at=?, refresh_error=NULL
+        WHERE account_id=? AND value=? RETURNING account_id`, JSON.stringify(result.credentials), now, now + REFRESH_INTERVAL_MS, id, row.value);
+      return updated.toArray().length ? result.credentials.accessToken : undefined;
     }
     const { error } = result;
     this.sql.exec("UPDATE gadget_credentials SET refresh_error=?, next_refresh_at=? WHERE account_id=? AND value=?",
       error, error === "refresh_token_rejected" ? null : now + RETRY_MS, id, row.value);
+    return undefined;
   }
 }

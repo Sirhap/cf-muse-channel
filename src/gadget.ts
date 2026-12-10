@@ -1,4 +1,5 @@
 import { AdminInputError, mediaType, readBoundedBody } from "./admin-input";
+import { MUSE_GADGET_HEADER, MUSE_VM_HEADER } from "./managed/muse-owner";
 
 const GADGET_API = "https://api.muse.ai";
 const GADGET_NOISE_HOST = "hatch.metaaivm.com";
@@ -59,11 +60,10 @@ type GadgetVerification = { ok: true } | {
   upstream_status?: number;
 };
 
-/** Verify the supplied access token through read-only VM discovery, with no token rotation. */
-export async function verifyGadget(credentials: GadgetCredentials): Promise<GadgetVerification> {
+async function discoverGadgetVms(accessToken: string): Promise<{ ok: true; vms: unknown[] } | Exclude<GadgetVerification, { ok: true }>> {
   try {
     const response = await fetch(GADGET_API + "/fetch_vms", {
-      headers: { ...GADGET_HEADERS, Authorization: `Bearer ${credentials.accessToken}` },
+      headers: { ...GADGET_HEADERS, Authorization: `Bearer ${accessToken}` },
       redirect: "manual",
       signal: AbortSignal.timeout(15_000),
     });
@@ -75,14 +75,55 @@ export async function verifyGadget(credentials: GadgetCredentials): Promise<Gadg
     const data = object(JSON.parse(await readBoundedBody(response, 128 * 1024, "gadget_response_too_large")));
     const vms = data?.vm_list;
     if (!Array.isArray(vms)) return { ok: false, error: "gadget_api_unavailable" };
-    return vms.some((value) => {
-      const id = object(value)?.vm_id;
-      return typeof id === "string" && id.trim().length > 0;
-    })
-      ? { ok: true } : { ok: false, error: "gadget_vm_unavailable" };
+    return { ok: true, vms };
   } catch {
     return { ok: false, error: "gadget_api_unavailable" };
   }
+}
+
+/** Verify the supplied access token through read-only VM discovery, with no token rotation. */
+export async function verifyGadget(credentials: GadgetCredentials): Promise<GadgetVerification> {
+  const result = await discoverGadgetVms(credentials.accessToken);
+  if (!result.ok) return result;
+  return result.vms.some((value) => {
+    const id = object(value)?.vm_id;
+    return typeof id === "string" && id.trim().length > 0;
+  })
+    ? { ok: true } : { ok: false, error: "gadget_vm_unavailable" };
+}
+
+/** Use the VM token for the gateway upgrade. A pinned session requires that exact VM. */
+export async function openGadgetSocket(accessToken: string,
+                                      expectedVm?: string): Promise<{ socket?: Response; accessRejected?: true }> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await discoverGadgetVms(accessToken);
+    if (!result.ok) return result.error === "gadget_token_rejected" ? { accessRejected: true } : {};
+    const vms = result.vms.flatMap((value) => {
+      const entry = object(value);
+      const id = token(entry?.vm_id, BEARER_TOKEN);
+      const vmToken = token(entry?.vm_auth_token, BEARER_TOKEN);
+      return id && vmToken ? [{ id, vmToken, isDefault: entry?.default === true }] : [];
+    });
+    const vm = expectedVm ? vms.find((entry) => entry.id === expectedVm) : vms.find((entry) => entry.isDefault) ?? vms[0];
+    if (!vm) return {};
+    const url = new URL(`https://${GADGET_NOISE_HOST}/v1/noise`);
+    url.searchParams.set("vm_id", vm.id);
+    try {
+      const upstream = await fetch(url, {
+        headers: { Upgrade: "websocket", Authorization: `Bearer ${vm.vmToken}`, "User-Agent": GADGET_HEADERS["User-Agent"] },
+        redirect: "manual",
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (upstream.status === 101 && upstream.webSocket) {
+        return { socket: new Response(null, { status: 101, webSocket: upstream.webSocket,
+          headers: { [MUSE_VM_HEADER]: vm.id, [MUSE_GADGET_HEADER]: "1" } }) };
+      }
+      await upstream.body?.cancel();
+      // Refresh the edge's VM token once. This is independent of rotating the device credential.
+      if (![401, 403].includes(upstream.status)) return {};
+    } catch { return {}; }
+  }
+  return {};
 }
 
 export type GadgetRefreshError = "refresh_token_rejected" | "gadget_api_unavailable" | "invalid_refresh_response" | "duplicate_gadget_device";
