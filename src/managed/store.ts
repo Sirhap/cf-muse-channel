@@ -50,6 +50,36 @@ export class ManagedStore {
     this.sql.exec("UPDATE tasks SET state=?,result=? WHERE id=?", state, text, task.id);
   }
   task(id: number) { return this.sql.exec<Task>("SELECT * FROM tasks WHERE id=?", id).one(); }
+
+  private failoverKey(conversation: string,
+                      generation: number): string {
+    return `failover:${generation}:${conversation}`;
+  }
+
+  waitForFailover(task: Task,
+                  account: string,
+                  temporary: boolean): void {
+    if (this.task(task.id).state !== "queued") return;
+    const key = this.failoverKey(task.conversation, task.generation);
+    const notified = this.get<string>(key);
+    this.set(key, account);
+    if (!temporary) {
+      this.complete(task, "当前 Muse 会话无法接续。这条消息未提交。请先发 /new，再发消息，由账号池选择备用账号。", "failed");
+      return;
+    }
+    if (notified) return;
+    const route = JSON.parse(task.route) as Incoming;
+    const notice = this.ingest({ ...route, id: `control:failover:${task.id}` });
+    if (notice) this.complete(notice, "当前 Muse 会话暂时无法接续，消息尚未提交。可以等待重连，或先发 /new，再发消息切到备用账号。");
+  }
+
+  excludedAccount(task: Task): string | undefined {
+    return this.get<string>("excluded:" + this.failoverKey(task.conversation, task.generation)) ?? undefined;
+  }
+
+  clearFailover(task: Task): void {
+    this.sql.exec("DELETE FROM metadata WHERE key=?", this.failoverKey(task.conversation, task.generation));
+  }
   candidate(): Task | null {
     // Explicit approval commands can unblock Muse work while ordinary input is waiting for a retry.
     return this.sql.exec<Task>(`SELECT t.* FROM tasks t WHERE t.state='queued' AND NOT EXISTS (
@@ -65,8 +95,16 @@ export class ManagedStore {
     if (word === "/unsupported-media") return "这条媒体消息暂不支持解析（或缺少可下载附件），请改发文字、图片或常规文件。";
     if (word === "/voice-empty") return "没听清这段语音，请再发一次语音或改发文字。";
     if (word === "/new") {
+      const account = this.get<string>(this.failoverKey(task.conversation, task.generation));
+      if (account) {
+        this.set("excluded:" + this.failoverKey(task.conversation, task.generation + 1), account);
+        // Once the user chooses a new session, do not deliver queued messages from the previous one later.
+        this.sql.exec("UPDATE tasks SET state='failed',result=? WHERE conversation=? AND generation=? AND state='queued' AND id<>?",
+          "已切换会话，旧消息未提交。", task.conversation, task.generation, task.id);
+        this.clearFailover(task);
+      }
       this.sql.exec("UPDATE conversations SET generation=generation+1,session=NULL WHERE id=?", task.conversation);
-      return "已开启新会话。";
+      return account ? "已开启新会话。下一条消息将由账号池尝试备用账号。" : "已开启新会话。";
     }
     if (word === "/queue") return "CF 不设置对话执行队列，消息由 Muse 原生处理。";
     if (word === "/status") return "CF 渠道已连接，消息直接交给 Muse 原生处理。";

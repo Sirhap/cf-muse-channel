@@ -1,6 +1,6 @@
 # 自动审批（Worker 自主运行）
 
-生产审批由 Worker 自己完成：专用 Durable Object alarm 定时唤醒，经 Cookie 认证、Noise 握手读取 Muse 审批，再按精确规则提交 `allow_once`。不依赖本机 Python 监听器、虚机 approval-relay、SSH 或 CF 管理令牌。首次启用后由一次已鉴权请求或 Cron 安排 alarm，初始约10秒、每轮结束后约30秒再次检查；平台调度可能延迟。
+生产审批由 Worker 自己完成：专用 Durable Object alarm 定时唤醒，经 Noise 读取 Muse 审批，再按精确规则提交 `allow_once`。优先使用 Cookie，连接失败时尝试同账号的 Gadget。不依赖本机 Python 监听器、虚机 approval-relay、SSH 或 CF 管理令牌。首次启用后由一次已鉴权请求或 Cron 安排 alarm，初始约10秒、每轮结束后约30秒再次检查；平台调度可能延迟。
 
 部署配置用 `AUTO_APPROVAL_ENABLED="true"` 和 `AUTO_APPROVAL_POLICY_JSON`。仓库示例默认关闭，真实授权规则放在私有生产配置中。示例结构：
 
@@ -18,9 +18,9 @@
 
 ## 手动放行一次
 
-登录 `/admin` 后，在「待人工审批」选择 Muse 账号，点「查询待审批」，确认目标后点「放行一次」。列表查询和手动放行独立于自动审批开关及白名单。手动决定只适用于该账号的这条请求，也使用相同的 SQLite 审计防止重复提交。
+登录 `/admin` 后，在「待人工审批」选择 Muse 账号，点「查询待审批」，确认目标后点「放行一次」。有后续请求时可点「加载更多」。列表查询和手动放行独立于自动审批开关及白名单，和自动审批共用同账号的 Cookie／Gadget 连接及 SQLite 审计。
 
-在 `/admin/managed` 将有权限的微信或企业微信发送者加入对应渠道的「手动审批人员 ID」。这些人员可以在机器人私聊里发送 `/approvals [账号ID]`（省略账号时查询主账号），再发送列表给出的 `/approve <账号ID> <审批ID>`。新的待审提醒也会附上可用的放行命令。
+在 `/admin/managed` 将有权限的微信或企业微信发送者加入对应渠道的「手动审批人员 ID」。这些人员可以在机器人私聊里发送 `/approvals [账号ID]`（省略账号时查询主账号），再发送列表给出的 `/approve <账号ID> <审批ID>`。有下一页时回复结果里的 `/approvals <账号ID> <分页位置>`。新的待审提醒也会附上可用的放行命令。
 
 以下接口都需要 `Authorization: Bearer <DEMO_KEY>`：
 

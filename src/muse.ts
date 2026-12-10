@@ -564,14 +564,17 @@ async function wakeMuseVm(vmId: string, cookieHeaderValue: string, accessToken?:
   }
 }
 
-/** 仅执行不带 Cookie 的 Noise WebSocket 升级，可在互斥锁外并发进行。 */
-async function openNoiseWebSocket(url: URL): Promise<Response> {
+/** Bound only the upgrade, so the established Noise socket can outlive the handshake deadline. */
+export async function openNoiseWebSocket(url: URL,
+                                         authHeaders: HeadersInit = { Origin: MUSE_ORIGIN }): Promise<Response> {
+  const headers = new Headers(authHeaders);
+  headers.set("Upgrade", "websocket");
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20_000);
   let upstream: Response;
   try {
     upstream = await fetch(url, {
-      headers: { Upgrade: "websocket", Origin: MUSE_ORIGIN },
+      headers,
       redirect: "manual", signal: controller.signal,
     });
   } catch {

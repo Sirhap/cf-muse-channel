@@ -28,7 +28,7 @@ export interface NativeSession extends Record<string, SqlStorageValue> {
   muse_vm: string | null;
   history_more: number;
 }
-type Commit = (operation: () => void) => void;
+type Commit = <T>(operation: () => T) => T;
 
 /** Native Muse owns turn scheduling. This relay persists transport receipts only. */
 export class NativeConversations {
@@ -187,7 +187,7 @@ export class NativeConversations {
           this.store.sql.exec("UPDATE conversations SET session=? WHERE id=? AND generation=?", created, task.conversation, task.generation);
         });
         return this.session(created)!;
-      });
+      }, undefined, this.store.excludedAccount(task));
     }
     // Existing delivered replies form the initial boundary. Unsettled old turns
     // instead start at their original boundary so an upgrade cannot lose a reply.
@@ -212,10 +212,13 @@ export class NativeConversations {
       if (row?.session) {
         const owner = await this.resolveOwner(row.session);
         try {
-          await this.rpc((client) => {
-            this.store.sql.exec("UPDATE tasks SET state='submitting',session=? WHERE id=?", row.session, task.id);
-            return client.call("/chat/cancel", 0, "POST", { session_id: row.session });
+          const sent = await this.rpc(async (client) => {
+            const claimed = this.store.sql.exec("UPDATE tasks SET state='submitting',session=? WHERE id=? AND state='queued' RETURNING id", row.session, task.id).toArray();
+            if (!claimed.length) return false;
+            await client.call("/chat/cancel", 0, "POST", { session_id: row.session });
+            return true;
           }, owner);
+          if (!sent) return row.session;
         } catch (error) {
           if (this.store.task(task.id).state !== "submitting") throw error;
           this.store.sql.exec("UPDATE tasks SET state='unknown' WHERE id=?", task.id);
@@ -231,20 +234,29 @@ export class NativeConversations {
     const streamItems = await this.stageInboundMedia(task, route, owner);
     const device = "cf-managed-" + crypto.randomUUID();
     try {
-      await this.rpc((client) => {
-        this.commit(() => {
+      const sent = await this.rpc(async (client) => {
+        const claimed = this.commit(() => {
+          const changed = this.store.sql.exec("UPDATE tasks SET state='submitting',session=?,baseline=? WHERE id=? AND state='queued' RETURNING id",
+            binding.session, binding.cursor, task.id).toArray().length === 1;
+          if (!changed) return false;
           this.store.set("device:" + task.id, device);
           this.store.set("native-input:" + task.id, { sending_at: Date.now() });
           this.store.sql.exec("UPDATE native_sessions SET route=?,awaiting=1 WHERE session=?", task.route, binding.session);
-          this.store.sql.exec("UPDATE tasks SET state='submitting',session=?,baseline=? WHERE id=? AND state='queued'", binding.session, binding.cursor, task.id);
+          return true;
         });
+        if (!claimed) return false;
         this.watch(binding.session, owner);
-        return client.open("/chat/stream", 0, "POST", {
+        await client.open("/chat/stream", 0, "POST", {
           session_id: binding.session, node_id: device, capabilities: {}, items: streamItems,
         });
+        return true;
       }, owner);
-      this.store.sql.exec("UPDATE tasks SET state='submitted' WHERE id=?", task.id);
-      this.store.set("native-input:" + task.id, { ...this.store.get<object>("native-input:" + task.id), submitted_at: Date.now() });
+      if (!sent) return null;
+      this.commit(() => {
+        this.store.sql.exec("UPDATE tasks SET state='submitted' WHERE id=?", task.id);
+        this.store.clearFailover(task);
+        this.store.set("native-input:" + task.id, { ...this.store.get<object>("native-input:" + task.id), submitted_at: Date.now() });
+      });
     } catch (error) {
       if (this.store.task(task.id).state !== "submitting") throw error;
       // Recovery only inspects this device receipt; it never resends this input.

@@ -1078,8 +1078,10 @@ export const adminScript = String.raw`
 
   const approvalAccount = byId("manual-approval-account");
   const approvalLoad = byId("manual-approvals-load");
+  const approvalMore = byId("manual-approvals-more");
   const approvalRows = byId("manual-approval-rows");
   let approvalListRequest = 0;
+  let nextApprovalCursor = null;
 
   function refreshApprovalAccounts() {
     if (!approvalAccount || !accountList.length) return;
@@ -1089,16 +1091,23 @@ export const adminScript = String.raw`
     else if (approvalListRequest) void loadManualApprovals();
   }
 
-  async function loadManualApprovals() {
+  async function loadManualApprovals(after = null) {
     const request = ++approvalListRequest;
     const account = approvalAccount.value;
     approvalLoad.disabled = true;
-    approvalRows.replaceChildren();
-    byId("manual-approval-table").hidden = true;
+    approvalMore.disabled = true;
+    if (!after) {
+      nextApprovalCursor = null;
+      approvalMore.hidden = true;
+      approvalRows.replaceChildren();
+      byId("manual-approval-table").hidden = true;
+    }
     label("manual-approval-list-note", "正在查询 Muse 待审批请求…");
     try {
+      const headers = { "X-Muse-Account": account };
+      if (after) headers["X-Muse-Approval-After"] = after;
       const response = await fetch("/admin/approvals/pending", {
-        headers: { "X-Muse-Account": account }, cache: "no-store", credentials: "same-origin", redirect: "error",
+        headers, cache: "no-store", credentials: "same-origin", redirect: "error",
       });
       if (request !== approvalListRequest) return;
       if (response.status === 401) { location.assign("/admin/login"); return; }
@@ -1106,13 +1115,18 @@ export const adminScript = String.raw`
       const data = await response.json();
       if (request !== approvalListRequest) return;
       for (const approval of data.approvals) renderManualApproval(approval, account);
-      byId("manual-approval-table").hidden = !data.approvals.length;
-      const note = data.partial ? "待审批列表暂时只显示部分请求。" : data.approvals.length ? "" : "该账号当前没有待审批请求。";
+      byId("manual-approval-table").hidden = !approvalRows.rows.length;
+      nextApprovalCursor = data.next_cursor ?? null;
+      approvalMore.hidden = !nextApprovalCursor;
+      const note = data.partial ? "部分审批详情暂时无法读取。" : approvalRows.rows.length || nextApprovalCursor ? "" : "该账号当前没有待审批请求。";
       label("manual-approval-list-note", note);
     } catch {
       if (request === approvalListRequest) label("manual-approval-list-note", "无法读取待审批请求，请稍后重试。", "warning");
     } finally {
-      if (request === approvalListRequest) approvalLoad.disabled = false;
+      if (request === approvalListRequest) {
+        approvalLoad.disabled = false;
+        approvalMore.disabled = false;
+      }
     }
   }
 
@@ -1160,6 +1174,7 @@ export const adminScript = String.raw`
   }
 
   approvalLoad?.addEventListener("click", () => void loadManualApprovals());
+  approvalMore?.addEventListener("click", () => void loadManualApprovals(nextApprovalCursor));
   approvalAccount?.addEventListener("change", () => {
     label("manual-approval-feedback", "");
     void loadManualApprovals();

@@ -1,5 +1,7 @@
 export const APPROVAL_EVENTS_HEADER = "X-Muse-Approval-Events";
 export const MANUAL_APPROVAL_LIST = "/admin/approvals/pending";
+export const APPROVAL_AFTER_HEADER = "X-Muse-Approval-After";
+export const APPROVAL_LIMIT_HEADER = "X-Muse-Approval-Limit";
 const APPROVAL_ID_PATTERN = '[A-Za-z0-9_.:-]{1,160}';
 const APPROVAL_ID = new RegExp(`^${APPROVAL_ID_PATTERN}$`);
 export const MANUAL_APPROVAL_ALLOW = new RegExp(`^/admin/approvals/(${APPROVAL_ID_PATTERN})/allow$`);

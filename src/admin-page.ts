@@ -93,6 +93,7 @@ export function adminPage(local = false, signedIn = false): Response {
         <div class="pool-controls">
           <label class="strategy-picker"><span>Muse 账号</span><select id="manual-approval-account"><option value="primary-account">主账号</option></select></label>
           <button class="secondary btn-sm" id="manual-approvals-load" type="button">查询待审批</button>
+          <button class="secondary btn-sm" id="manual-approvals-more" type="button" hidden>加载更多</button>
         </div>
       </div>
       <p class="muted" id="manual-approval-list-note" role="status"></p>

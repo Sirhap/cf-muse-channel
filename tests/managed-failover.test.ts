@@ -2,7 +2,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, expect, it, vi } from "vitest";
 import { MuseCredentials } from "../src/credentials";
 import { APPROVAL_EVENTS_HEADER } from "../src/approval-policy";
-import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_GADGET_HEADER, MUSE_VM_HEADER, PRIMARY_ACCOUNT_ID } from "../src/managed/muse-owner";
+import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER, MUSE_EXCLUDED_ACCOUNTS_HEADER, MUSE_GADGET_HEADER, MUSE_VM_HEADER, PRIMARY_ACCOUNT_ID } from "../src/managed/muse-owner";
 import type { Incoming } from "../src/managed/protocol";
 import { ManagedChannels } from "../src/managed/runtime";
 import { MuseRpc } from "../src/noise";
@@ -27,6 +27,9 @@ it("continues an expired-Cookie session through a Gadget only on the session's e
     state.storage.sql.exec("INSERT INTO muse_accounts (id,label,is_default,enabled,created_at) VALUES (?, '主账号',1,1,0)", PRIMARY_ACCOUNT_ID);
     state.storage.sql.exec("INSERT INTO gadget_credentials (account_id,value,verified_at,next_refresh_at) VALUES (?,?,?,?)",
       PRIMARY_ACCOUNT_ID, JSON.stringify(gadget), Date.now(), Date.now() + 60_000);
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(ms === 20_000 ? 5 : ms));
+    let upgradeSignal: AbortSignal | null | undefined;
     const fetcher = vi.fn(async (input: string | URL, options?: RequestInit) => {
       const url = new URL(input);
       const auth = new Headers(options?.headers).get("Authorization");
@@ -39,6 +42,7 @@ it("continues an expired-Cookie session through a Gadget only on the session's e
           { vm_id: "session-vm", vm_auth_token: "exact-vm-edge-token" }] });
       }
       if (url.pathname === "/v1/noise") {
+        upgradeSignal = options?.signal;
         expect(url.searchParams.get("vm_id")).toBe("session-vm");
         expect(url.searchParams.has("auth_token")).toBe(false);
         expect(auth).toBe("Bearer exact-vm-edge-token");
@@ -56,6 +60,8 @@ it("continues an expired-Cookie session through a Gadget only on the session's e
     expect(socket.headers.get(MUSE_GADGET_HEADER)).toBe("1");
     expect(socket.headers.has(APPROVAL_EVENTS_HEADER)).toBe(false);
     socket.webSocket!.accept();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(upgradeSignal?.aborted).toBe(false);
     socket.webSocket!.close();
     expect((await upgrade("missing-vm")).status).toBe(503);
     expect(fetcher.mock.calls.map(([x]) => new URL(x).pathname).filter((path) => path === "/v1/noise" || path === "/device_token/refresh"))
@@ -92,23 +98,34 @@ it("includes a Gadget-only backup when opening an unpinned channel session", asy
   });
 });
 
-it("prompts for /new when the pinned credential expires, then sends only the new message to the backup", async () => {
-  await runInDurableObject(env.MOBILE.getByName("managed-failover-new"), async (_instance, state) => {
+it.each(["expired", "temporary", "noise"])("prompts for /new after a %s failure and sends only the new message to the backup", async (failure) => {
+  await runInDurableObject(env.MOBILE.getByName("managed-failover-new-" + failure), async (_instance, state) => {
     const backup = "secondary";
     let expired = false;
     let handshakeAccount = PRIMARY_ACCOUNT_ID;
+    let rejectHandshake = false;
     const submissions: { account: string; session: string; text: string }[] = [];
     const sockets = vi.fn(async (request: Request) => {
-      const account = request.headers.get(MUSE_ACCOUNT_HEADER) ?? (expired ? backup : PRIMARY_ACCOUNT_ID);
+      const account = request.headers.get(MUSE_ACCOUNT_HEADER)
+        ?? (request.headers.get(MUSE_EXCLUDED_ACCOUNTS_HEADER)?.split(",").includes(PRIMARY_ACCOUNT_ID) ? backup : PRIMARY_ACCOUNT_ID);
       handshakeAccount = account;
-      if (expired && account === PRIMARY_ACCOUNT_ID) {
+      rejectHandshake = false;
+      if (expired && account === PRIMARY_ACCOUNT_ID && request.headers.has(MUSE_VM_HEADER)) {
         expect(request.headers.get(MUSE_VM_HEADER)).toBe("vm-primary-account");
+        if (failure === "noise") {
+          rejectHandshake = true;
+          return upstreamSocket({ [MUSE_ACCOUNT_HEADER]: account, [MUSE_VM_HEADER]: "vm-primary-account",
+            [MUSE_GADGET_HEADER]: "1", [MUSE_COOKIE_EXPIRED_HEADER]: "1" });
+        }
+        if (failure === "temporary") return Response.json({ error: "managed_gadget_temporary" }, { status: 503 });
         return Response.json({ error: "cookie_requires_login" }, { status: 503 });
       }
-      return upstreamSocket({ [MUSE_ACCOUNT_HEADER]: account, [MUSE_VM_HEADER]: "vm-" + account });
+      return upstreamSocket({ [MUSE_ACCOUNT_HEADER]: account,
+        [MUSE_VM_HEADER]: expired && account === PRIMARY_ACCOUNT_ID ? "other-primary-vm" : "vm-" + account });
     });
     vi.spyOn(MuseRpc, "connect").mockImplementation(async (socket) => {
       socket.accept();
+      if (rejectHandshake) { socket.close(); throw new Error("Noise handshake failed"); }
       const account = handshakeAccount;
       return { alive: true, close: () => socket.close(), call: async (path: string) => {
         if (path === "/session/start") return { session_id: "session-" + account };
@@ -130,8 +147,9 @@ it("prompts for /new when the pinned credential expires, then sends only the new
     receive("blocked", "blocked in old conversation");
     await local.pump();
     const blocked = state.storage.sql.exec<{ state: string; result: string }>("SELECT state,result FROM tasks WHERE message_id='blocked'").one();
-    expect(blocked.state).toBe("failed");
-    expect(blocked.result).toContain("请先发 /new");
+    expect(blocked.state).toBe(failure === "expired" ? "failed" : "queued");
+    const notices = state.storage.sql.exec<{ text: string }>("SELECT text FROM outbound").toArray();
+    expect(notices.some(({ text }) => text.includes("/new"))).toBe(true);
     expect(submissions).toHaveLength(1);
     receive("new-command", "/new");
     receive("after-new", "new conversation message");
@@ -141,6 +159,56 @@ it("prompts for /new when the pinned credential expires, then sends only the new
       { account: backup, session: "session-secondary", text: "new conversation message" },
     ]);
     expect(state.storage.sql.exec<{ state: string }>("SELECT state FROM tasks WHERE message_id='submitted'").one().state).toBe("submitted");
+    expect(state.storage.sql.exec<{ state: string }>("SELECT state FROM tasks WHERE message_id='blocked'").one().state).toBe("failed");
+    local.closeMuse();
+  });
+});
+
+it("tries the next account after failed Noise handshakes and keeps both VMs of the backup connected", async () => {
+  await runInDurableObject(env.MOBILE.getByName("managed-handshake-and-vm-isolation"), async (_instance, state) => {
+    const backup = "secondary";
+    let offeredVm = "first-backup-vm";
+    let handshakeVm = "";
+    const attempts: string[] = [];
+    const messages: [string, string][] = [];
+    const closed: string[] = [];
+    const fetch = vi.fn(async (request: Request) => {
+      const account = request.headers.get(MUSE_ACCOUNT_HEADER)
+        ?? (request.headers.get(MUSE_EXCLUDED_ACCOUNTS_HEADER)?.includes(PRIMARY_ACCOUNT_ID) ? backup : PRIMARY_ACCOUNT_ID);
+      const gadget = request.headers.has(MUSE_GADGET_HEADER);
+      handshakeVm = account === PRIMARY_ACCOUNT_ID ? "unusable-vm" : request.headers.get(MUSE_VM_HEADER) ?? offeredVm;
+      attempts.push(`${handshakeVm}:${gadget ? "gadget" : "cookie"}`);
+      return upstreamSocket({ [MUSE_ACCOUNT_HEADER]: account, [MUSE_VM_HEADER]: handshakeVm,
+        ...(gadget ? { [MUSE_GADGET_HEADER]: "1" } : {}) });
+    });
+    vi.spyOn(MuseRpc, "connect").mockImplementation(async (socket) => {
+      socket.accept();
+      const vm = handshakeVm;
+      if (vm === "unusable-vm") { socket.close(); throw new Error("Noise handshake failed"); }
+      return { alive: true, close: () => { closed.push(vm); socket.close(); }, call: async () => ({ session_id: "session-" + vm }),
+        open: async (_path: string, _service: number, _method: string, body: { items: { text: string }[] }) => {
+          messages.push([vm, body.items[0].text]);
+        } } as unknown as MuseRpc;
+    });
+    const reportManagedHandshake = vi.fn(async (_account: string, _ok: boolean) => {});
+    const runtime = new ManagedChannels(state, { ...env, CREDENTIALS: { getByName: () => ({ fetch, reportManagedHandshake }) } } as unknown as Env);
+    const local = runtime as unknown as { ingest(input: Incoming): void; pump(): Promise<void>; deliver(): Promise<void>; watch(): Promise<void>; closeMuse(): void };
+    vi.spyOn(local, "deliver").mockResolvedValue(undefined);
+    vi.spyOn(local, "watch").mockResolvedValue(undefined);
+    const receive = async (id: string, chat: string) => {
+      local.ingest({ id, text: id, channel: "weixin", account: "bot", chat, sender: chat, group: false, context: "fixture" });
+      await local.pump();
+    };
+    await receive("message-one", "first-chat");
+    expect(attempts).toEqual(["unusable-vm:cookie", "unusable-vm:gadget", "first-backup-vm:cookie"]);
+    expect(reportManagedHandshake.mock.calls).toEqual([[PRIMARY_ACCOUNT_ID, false], [backup, true]]);
+    offeredVm = "second-backup-vm";
+    await receive("message-two", "second-chat");
+    const afterSecond = attempts.length;
+    await receive("message-three", "first-chat");
+    expect(attempts).toHaveLength(afterSecond);
+    expect(closed).toEqual([]);
+    expect(messages).toEqual([["first-backup-vm", "message-one"], ["second-backup-vm", "message-two"], ["first-backup-vm", "message-three"]]);
     local.closeMuse();
   });
 });
