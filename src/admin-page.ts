@@ -87,6 +87,24 @@ export function adminPage(local = false, signedIn = false): Response {
       </article>
     </section>
 
+    ${signedIn ? `<section class="panel overview section-block" aria-labelledby="manual-approvals-title">
+      <div class="pool-toolbar">
+        <h2 id="manual-approvals-title">待人工审批</h2>
+        <div class="pool-controls">
+          <label class="strategy-picker"><span>Muse 账号</span><select id="manual-approval-account"><option value="primary-account">主账号</option></select></label>
+          <button class="secondary btn-sm" id="manual-approvals-load" type="button">查询待审批</button>
+        </div>
+      </div>
+      <p class="muted" id="manual-approval-list-note" role="status"></p>
+      <p id="manual-approval-feedback" role="status"></p>
+      <div class="table-wrap" id="manual-approval-table" hidden>
+        <table class="data-table">
+          <thead><tr><th scope="col">请求</th><th scope="col">过期时间</th><th scope="col">操作</th></tr></thead>
+          <tbody id="manual-approval-rows"></tbody>
+        </table>
+      </div>
+    </section>` : ""}
+
     <section class="panel overview section-block" id="accounts-panel" aria-labelledby="accounts-title">
       <div class="pool-toolbar">
         <div class="pool-title-group">

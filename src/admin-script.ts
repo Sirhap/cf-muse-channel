@@ -1075,6 +1075,95 @@ export const adminScript = String.raw`
       };
     },
   ));
+
+  const approvalAccount = byId("manual-approval-account");
+  const approvalLoad = byId("manual-approvals-load");
+  const approvalRows = byId("manual-approval-rows");
+  let approvalListRequest = 0;
+
+  function refreshApprovalAccounts() {
+    if (!approvalAccount || !accountList.length) return;
+    const previous = approvalAccount.value;
+    approvalAccount.replaceChildren(...accountList.map((account) => new Option(account.label + " (" + account.id + ")", account.id)));
+    if (accountList.some((account) => account.id === previous)) approvalAccount.value = previous;
+    else if (approvalListRequest) void loadManualApprovals();
+  }
+
+  async function loadManualApprovals() {
+    const request = ++approvalListRequest;
+    const account = approvalAccount.value;
+    approvalLoad.disabled = true;
+    approvalRows.replaceChildren();
+    byId("manual-approval-table").hidden = true;
+    label("manual-approval-list-note", "正在查询 Muse 待审批请求…");
+    try {
+      const response = await fetch("/admin/approvals/pending", {
+        headers: { "X-Muse-Account": account }, cache: "no-store", credentials: "same-origin", redirect: "error",
+      });
+      if (request !== approvalListRequest) return;
+      if (response.status === 401) { location.assign("/admin/login"); return; }
+      if (!response.ok) throw new Error("approval_list_unavailable");
+      const data = await response.json();
+      if (request !== approvalListRequest) return;
+      for (const approval of data.approvals) renderManualApproval(approval, account);
+      byId("manual-approval-table").hidden = !data.approvals.length;
+      const note = data.partial ? "待审批列表暂时只显示部分请求。" : data.approvals.length ? "" : "该账号当前没有待审批请求。";
+      label("manual-approval-list-note", note);
+    } catch {
+      if (request === approvalListRequest) label("manual-approval-list-note", "无法读取待审批请求，请稍后重试。", "warning");
+    } finally {
+      if (request === approvalListRequest) approvalLoad.disabled = false;
+    }
+  }
+
+  function renderManualApproval(approval, account) {
+    const row = approvalRows.insertRow();
+    const target = approval.method + " " + approval.host + ":" + approval.port + " (" + approval.scheme + ")";
+    const targetCell = row.insertCell();
+    targetCell.textContent = target;
+    const id = document.createElement("div");
+    id.className = "muted";
+    id.textContent = approval.id;
+    targetCell.appendChild(id);
+    row.insertCell().textContent = stamp(approval.expiresAt);
+    const action = row.insertCell();
+    if (approval.decision) {
+      action.textContent = approval.decision === "rpc_accepted" ? "Muse 已接受放行" : "放行结果待确认";
+      return;
+    }
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary btn-sm";
+    button.textContent = "放行一次";
+    button.addEventListener("click", () => void allowManualApproval(account, approval.id, target, button));
+    action.appendChild(button);
+  }
+
+  async function allowManualApproval(account, id, target, button) {
+    if (!confirm("允许 Muse 访问 " + target + " 一次？")) return;
+    button.disabled = true;
+    label("manual-approval-feedback", "正在提交 " + target + " 的放行决定…");
+    try {
+      const response = await fetch("/admin/approvals/" + id + "/allow", {
+        method: "POST", headers: { "X-Muse-Account": account }, cache: "no-store", credentials: "same-origin", redirect: "error",
+      });
+      if (response.status === 401) { location.assign("/admin/login"); return; }
+      const data = await response.json();
+      if (data.state === "rpc_accepted") label("manual-approval-feedback", "Muse 已接受 " + target + " 的本次放行。", "good");
+      else if (data.state === "decision_unknown") label("manual-approval-feedback", "放行结果待确认，请到 Muse 查看该请求。", "warning");
+      else if (data.state === "not_pending") label("manual-approval-feedback", "该请求已处理、已过期或不存在。", "warning");
+      else throw new Error("approval_unavailable");
+      if (approvalAccount.value === account) await loadManualApprovals();
+    } catch {
+      label("manual-approval-feedback", "暂时无法确认放行结果，请刷新待审批列表或到 Muse 核对。", "warning");
+    }
+  }
+
+  approvalLoad?.addEventListener("click", () => void loadManualApprovals());
+  approvalAccount?.addEventListener("change", () => {
+    label("manual-approval-feedback", "");
+    void loadManualApprovals();
+  });
   revealCookie?.addEventListener("click", () => void toggleCurrentCookie());
   copyCookie?.addEventListener("click", () => void copyCurrentCookie());
   byId("clear")?.addEventListener("click", () => { resetModalInput(); cookie?.focus(); });
@@ -1333,6 +1422,7 @@ export const adminScript = String.raw`
     poolStrategy = data.pool_strategy || "failover";
     poolStats = data.stats || null;
     accountList = Array.isArray(data.accounts) ? data.accounts : [];
+    refreshApprovalAccounts();
     if (!accountList.some((a) => a.id === selectedAccount)) {
       selectedAccount = defaultAccount;
     }

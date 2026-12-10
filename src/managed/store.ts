@@ -51,15 +51,17 @@ export class ManagedStore {
   }
   task(id: number) { return this.sql.exec<Task>("SELECT * FROM tasks WHERE id=?", id).one(); }
   candidate(): Task | null {
+    // Explicit approval commands can unblock Muse work while ordinary input is waiting for a retry.
     return this.sql.exec<Task>(`SELECT t.* FROM tasks t WHERE t.state='queued' AND NOT EXISTS (
       SELECT 1 FROM tasks blocked JOIN metadata m ON m.key='task-error:' || blocked.id
       WHERE blocked.conversation=t.conversation AND blocked.generation=t.generation AND blocked.state='queued' AND blocked.id<=t.id
-        AND json_extract(m.value,'$.retry_after')>?) ORDER BY t.id LIMIT 1`, Date.now()).toArray()[0] ?? null;
+        AND (blocked.id=t.id OR json_extract(t.route,'$.typedApprovalCommand') IS NULL)
+        AND json_extract(m.value,'$.retry_after')>?) ORDER BY coalesce(json_extract(t.route,'$.typedApprovalCommand'),0) DESC,t.id LIMIT 1`, Date.now()).toArray()[0] ?? null;
   }
   command(task: Task): string | null {
     const word = task.text.trim();
     if (word === "/ping") return "pong · CF 网关运行中";
-    if (word === "/help") return "/ping 连通检查\n/status 连接状态\n/new 新会话\n/stop 向 Muse 请求停止\n/help 命令表\n消息直接交给 Muse 原生处理。";
+    if (word === "/help") return "/ping 连通检查\n/status 连接状态\n/new 新会话\n/stop 向 Muse 请求停止\n/approvals [账号ID] 查看待审批（限审批人员私聊）\n/approve <账号ID> <审批ID> 放行一次（限审批人员私聊）\n/help 命令表\n消息直接交给 Muse 原生处理。";
     if (word === "/unsupported-media") return "这条媒体消息暂不支持解析（或缺少可下载附件），请改发文字、图片或常规文件。";
     if (word === "/voice-empty") return "没听清这段语音，请再发一次语音或改发文字。";
     if (word === "/new") {

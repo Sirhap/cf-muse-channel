@@ -1,4 +1,5 @@
 import { weixinDownloadUrl, type InboundMedia } from "./media";
+import { APPROVAL_COMMAND } from "../approval-policy";
 
 export type Channel = "weixin" | "wecom";
 export interface ChannelConfig {
@@ -6,6 +7,7 @@ export interface ChannelConfig {
   account: string;
   secret: string;
   allowedSenders: string[];
+  approvalSenders?: string[];
   initialCursor?: string;
 }
 export interface Incoming {
@@ -17,6 +19,7 @@ export interface Incoming {
   group: boolean;
   text: string;
   context: string;
+  typedApprovalCommand?: true;
   media?: InboundMedia[];
 }
 export function object(value: unknown): Record<string, unknown> {
@@ -32,14 +35,18 @@ export function failureCode(error: unknown): string {
 }
 export function validConfig(value: unknown): ChannelConfig {
   const data = object(value);
+  const { allowedSenders, approvalSenders } = data;
   if (typeof data.enabled !== "boolean" || !string(data.account) || !string(data.secret)
     || string(data.account).length > 512 || string(data.secret).length > 16384
-    || !Array.isArray(data.allowedSenders) || !data.allowedSenders.length
-    || data.allowedSenders.length > 100 || data.allowedSenders.some((item) => !string(item) || item.length > 512)
+    || !Array.isArray(allowedSenders) || !allowedSenders.length
+    || allowedSenders.length > 100 || allowedSenders.some((item) => !string(item) || item.length > 512)
+    || (approvalSenders !== undefined && (!Array.isArray(approvalSenders)
+      || approvalSenders.length > allowedSenders.length || approvalSenders.some((sender) => !allowedSenders.includes(sender))))
     || (data.initialCursor !== undefined && (typeof data.initialCursor !== "string" || data.initialCursor.length > 16384))) {
     throw new Error("invalid_channel_configuration");
   }
-  return { enabled: data.enabled, account: String(data.account), secret: String(data.secret), allowedSenders: data.allowedSenders as string[],
+  return { enabled: data.enabled, account: String(data.account), secret: String(data.secret), allowedSenders: allowedSenders as string[],
+    ...(approvalSenders === undefined ? {} : { approvalSenders: approvalSenders as string[] }),
     ...(data.initialCursor === undefined ? {} : { initialCursor: data.initialCursor as string }) };
 }
 export function weixinMessages(value: unknown, config: ChannelConfig): Incoming[] {
@@ -109,6 +116,7 @@ export function weixinMessages(value: unknown, config: ChannelConfig): Incoming[
       group: false,
       text,
       context: string(row.context_token),
+      ...(items.length === 1 && object(items[0]).type === 1 && APPROVAL_COMMAND.test(text) ? { typedApprovalCommand: true as const } : {}),
       ...(media.length ? { media } : {}),
     }];
   });
@@ -181,6 +189,7 @@ export function wecomMessage(value: unknown, config: ChannelConfig): Incoming | 
     group: body.chattype === "group" || body.chattype === 2,
     text,
     context: "",
+    ...(msgtype === "text" && APPROVAL_COMMAND.test(text) ? { typedApprovalCommand: true as const } : {}),
     ...(media.length ? { media } : {}),
   };
 }
