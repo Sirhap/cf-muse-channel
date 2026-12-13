@@ -5,7 +5,7 @@
 部署配置用 `AUTO_APPROVAL_ENABLED="true"` 和 `AUTO_APPROVAL_POLICY_JSON`。仓库示例默认关闭，真实授权规则放在私有生产配置中。示例结构：
 
 ```json
-{"rules":[{"host":"parity.sirhao.top","port":443,"scheme":"https","methods":["GET","HEAD","CONNECT"]}]}
+{"rules":[{"host":"parity.example.com","port":443,"scheme":"https","methods":["GET","HEAD","CONNECT"]}]}
 ```
 
 规则可显式加入 `POST`，用于已授权的 CF 操作接口；普通站点示例不包含它。未列出的方法不放行。

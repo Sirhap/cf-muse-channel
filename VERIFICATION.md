@@ -12,7 +12,7 @@
 
 ## 已完成的独立 CF demo 实测
 
-站点：<https://muse-demo.sirhao.top>。以下是真实部署的独立 demo 结果，本次提交不会自动更新它。
+站点：<https://muse-demo.example.com>。以下是真实部署的独立 demo 结果，本次提交不会自动更新它。
 
 | 阶段 | 结果 |
 | --- | --- |
@@ -39,7 +39,7 @@ Cookie 无损拆分后存入 CF Secrets，没有使用凭证包里的静态 toke
 
 ## 新版部署验收（2026-11-15）
 
-用户随后明确要求部署，将提交 `a1086d2` 发布到同一测试 Worker `muse-cf-cookie-demo` 和 <https://muse-demo.sirhao.top>，保留现有 Secrets；没有修改原微信、企微服务或旧 CF 消息房间。
+用户随后明确要求部署，将提交 `a1086d2` 发布到同一测试 Worker `muse-cf-cookie-demo` 和 <https://muse-demo.example.com>，保留现有 Secrets；没有修改原微信、企微服务或旧 CF 消息房间。
 
 - 部署前版本：`1fdb6f32-4ee6-49cb-9b26-9fb7dd8d28d1`；已记录供核查，未删除。
 - 新版版本：`1ffc341e-e358-41cb-a287-e258c10b28e3`。
@@ -64,10 +64,10 @@ Cookie 无损拆分后存入 CF Secrets，没有使用凭证包里的静态 toke
 
 - 最新部署版本：`38ac307d-fa51-494b-8e70-63915e10eea6`（补上后台服务的 connect/CONNECT 审批形式）；POST 规则部署版本为 `97595978-5137-45e0-bc39-0d73a9c6069a`；WSS 自主审批首次验证版本为 `dc35a326-7993-4001-acd6-80135a9dd5b3`。
 - `POST /probe/worker-rpc` 在生产返回200、`stage=worker_owned_noise_rpc`，由 Worker 自己执行真实 sessions.list。
-- 接入任务访问 `muse-demo.sirhao.top:443` 时，实际审批形态为 `scheme=wss, method=GET`；补上该安全 WebSocket 匹配后，DO 自主 alarm 记录 `pending=1, approved=1, unknown=0`，来源为 `durable_object_alarm`。
+- 接入任务访问 `muse-demo.example.com:443` 时，实际审批形态为 `scheme=wss, method=GET`；补上该安全 WebSocket 匹配后，DO 自主 alarm 记录 `pending=1, approved=1, unknown=0`，来源为 `durable_object_alarm`。
 - 后续两条自有 CF 域名的 HTTPS POST 也由 Worker 自主批准，SQLite 累计 `rpc_accepted=3`，当前待审为0；逐条独立查询 Muse 均为 `approved/allow_once`。
 - 独立只读查询 Muse 审批详情确认 `status=approved, decision=allow_once`。没有调用本机 apply/watch 或手动 `/approvals/poll` 完成这一条决定。后续 alarm 继续自动推进。
-- 生产规则限已授权的 `parity.sirhao.top`、`catfk.com`、`muse-demo.sirhao.top` 的443安全连接；仅自有 CF 域名额外允许已授权探测接口需要的 POST，普通站点不允许 POST。其它目标保留待审，没有永久放行。
+- 生产规则限已授权的 `parity.example.com`、`catfk.com`、`muse-demo.example.com` 的443安全连接；仅自有 CF 域名额外允许已授权探测接口需要的 POST，普通站点不允许 POST。其它目标保留待审，没有永久放行。
 - 临时增加一分钟 Cron，Cloudflare 真正触发 scheduled 并成功续期；审计保留 `cron="* * * * *"`、scheduled_time 和 `result.ok=true`。该临时 Cron 已删除，最终部署只保留 `54 20 * * *`。
 - 每日北京时间04:54的首次实际触发在本次核对时尚未到来，不能宣布每日触发已验收。之后需读取 `/renewal/scheduled-status`，确认 `last_event.cron="54 20 * * *"`、预期日期的 scheduled_time 及 `result.ok=true`；手动 refresh、审批 alarm 和临时分钟 Cron 都不能替代这一证据。
 - 自动化：102项 Workers/DO、72项 Python、3项完整运行时重启/Cron，共177项通过，TypeScript通过。新增测试包含 Python/Worker Noise双向互通、握手篡改拒绝、WSS规则、未知决定不重放、真实scheduled来源审计、私有渠道配置和最小补丁。

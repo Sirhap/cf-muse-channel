@@ -6,19 +6,19 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'client'))
 import approvals
 
 NOW=1800000000
-RULES=[{'host':'parity.sirhao.top','port':443,'scheme':'https','methods':['GET','HEAD','CONNECT']}]
-def record(**kw):return dict({'approval_id':'approval-1','host':'parity.sirhao.top','port':443,'scheme':'https','method':'CONNECT','request_expires_at_ms':NOW*1000+60000,'status':'pending'},**kw)
+RULES=[{'host':'parity.example.com','port':443,'scheme':'https','methods':['GET','HEAD','CONNECT']}]
+def record(**kw):return dict({'approval_id':'approval-1','host':'parity.example.com','port':443,'scheme':'https','method':'CONNECT','request_expires_at_ms':NOW*1000+60000,'status':'pending'},**kw)
 class PolicyTests(unittest.TestCase):
  def test_exact_allowed_target(self):
   self.assertEqual(approvals.evaluate(record(),RULES,NOW*1000),(True,'exact_network_rule'))
  def test_host_confusions_are_held(self):
-  for host in ['parity.sirhao.top.evil.test','evil@parity.sirhao.top','parity.sirhao.top/evil','parity.sirhao.top%00','127.0.0.1','*.sirhao.top',' parity.sirhao.top']:
+  for host in ['parity.example.com.evil.test','evil@parity.example.com','parity.example.com/evil','parity.example.com%00','127.0.0.1','*.example.com',' parity.example.com']:
    with self.subTest(host=host):self.assertFalse(approvals.evaluate(record(host=host),RULES,NOW*1000)[0])
  def test_expiry_port_method_and_scheme(self):
   for change in [{'request_expires_at_ms':NOW*1000},{'request_expires_at_ms':None},{'request_expires_at_ms':True},{'request_expires_at_ms':float('nan')},{'request_expires_at_ms':float('inf')},{'port':80},{'port':True},{'method':'POST'},{'scheme':'http'},{'status':'approved'}]:
    with self.subTest(change=change):self.assertFalse(approvals.evaluate(record(**change),RULES,NOW*1000)[0])
  def test_description_does_not_authorize_host(self):
-  self.assertFalse(approvals.evaluate(record(host='evil.test',rich_explanation='Visit parity.sirhao.top'),RULES,NOW*1000)[0])
+  self.assertFalse(approvals.evaluate(record(host='evil.test',rich_explanation='Visit parity.example.com'),RULES,NOW*1000)[0])
  def test_case_and_trailing_dot(self):
   self.assertTrue(approvals.evaluate(record(host='PARITY.SIRHAO.TOP.',port='443'),RULES,NOW*1000)[0])
  def test_real_muse_tcp_connect_shape_and_task_binding(self):
@@ -30,7 +30,7 @@ class PolicyTests(unittest.TestCase):
  def test_policy_rejects_wildcard_and_write_methods(self):
   with tempfile.TemporaryDirectory()as folder:
    p=Path(folder)/'policy.json'
-   for rule in [{**RULES[0],'host':'*.sirhao.top'},{**RULES[0],'methods':['POST']},{**RULES[0],'port':80}]:
+   for rule in [{**RULES[0],'host':'*.example.com'},{**RULES[0],'methods':['POST']},{**RULES[0],'port':80}]:
     p.write_text(json.dumps({'version':1,'rules':[rule]}))
     with self.assertRaises(ValueError):approvals.policy_rules(p)
 class AuditTests(unittest.TestCase):

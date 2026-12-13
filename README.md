@@ -151,7 +151,7 @@ npx wrangler secret bulk .local/worker-secrets.json --config wrangler.production
 .venv/bin/python scripts/deploy.py --all-local --profile <名称> --immediate --verify
 ```
 
-使用部署输出的 HTTPS 地址替换上述 `--url`，依次测试 network、cookie、rpc、chat。统一入口是 <https://muse-managed.sirhao.top/health>。请用统一入口的 API Key；以前发给旧域名的 Key 不会自动迁移。单独 Git 推送不会更改线上部署。
+使用部署输出的 HTTPS 地址替换上述 `--url`，依次测试 network、cookie、rpc、chat。统一入口是 <https://muse-managed.example.com/health>。请用统一入口的 API Key；以前发给旧域名的 Key 不会自动迁移。单独 Git 推送不会更改线上部署。
 
 旧项目的 `/ws/main` JSON 协议、HTTP 房间 API、MCP 和 hook 均不再存在。新 `/ws` 使用 Noise 二进制协议；旧客户端不能直接连接。仓库替换不迁移或删除线上旧房间、消息与在途任务，也不停止原有服务。
 

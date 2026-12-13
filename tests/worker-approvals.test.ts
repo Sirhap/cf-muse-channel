@@ -1,32 +1,32 @@
 import { expect, it, vi } from 'vitest';
 import { parsePolicy, approvalMatch, pollApprovals } from '../src/approval-policy';
-const rules = parsePolicy(JSON.stringify({ rules: [{ host: 'parity.sirhao.top', port: 443, scheme: 'https', methods: ['CONNECT'], thread_ids: ['authorized-task'] }] }));
+const rules = parsePolicy(JSON.stringify({ rules: [{ host: 'parity.example.com', port: 443, scheme: 'https', methods: ['CONNECT'], thread_ids: ['authorized-task'] }] }));
 function record(extra: Record<string, unknown> = {}) {
- return { approval_id: 'request-1', host: 'parity.sirhao.top', port: 443, method: 'CONNECT', scheme: 'tcp', status: 'pending', request_expires_at_ms: Date.now()+60000, runtime_request_trace: {thread_id:'authorized-task'}, ...extra };
+ return { approval_id: 'request-1', host: 'parity.example.com', port: 443, method: 'CONNECT', scheme: 'tcp', status: 'pending', request_expires_at_ms: Date.now()+60000, runtime_request_trace: {thread_id:'authorized-task'}, ...extra };
 }
 it('matches actual Muse TLS preconnect shape only within authorized host and task', () => {
  expect(approvalMatch(record(), rules)).toBe(true);
- for (const extra of [{host:'parity.sirhao.top.evil.test'},{host:'evil@parity.sirhao.top'},{port:80},{method:'POST'},{request_expires_at_ms:0},{request_expires_at_ms:Infinity},{runtime_request_trace:{thread_id:'other'}}]) {
+ for (const extra of [{host:'parity.example.com.evil.test'},{host:'evil@parity.example.com'},{port:80},{method:'POST'},{request_expires_at_ms:0},{request_expires_at_ms:Infinity},{runtime_request_trace:{thread_id:'other'}}]) {
   expect(approvalMatch(record(extra),rules)).toBe(false);
  }
- expect(()=>parsePolicy('{"rules":[{"host":"*.sirhao.top"}]}')).toThrow();
+ expect(()=>parsePolicy('{"rules":[{"host":"*.example.com"}]}')).toThrow();
 });
 it('allows secure WebSocket approval for the exact relay host while holding plaintext and other hosts', () => {
- const relayRules=parsePolicy(JSON.stringify({rules:[{host:'muse-demo.sirhao.top',port:443,scheme:'https',methods:['GET','CONNECT']}]}));
- expect(approvalMatch(record({host:'muse-demo.sirhao.top',scheme:'wss',method:'GET'}),relayRules)).toBe(true);
- for(const extra of [{scheme:'ws'},{port:80},{host:'other.sirhao.top'},{method:'POST'}]) {
-  expect(approvalMatch(record({host:'muse-demo.sirhao.top',scheme:'wss',method:'GET',...extra}),relayRules)).toBe(false);
+ const relayRules=parsePolicy(JSON.stringify({rules:[{host:'muse-demo.example.com',port:443,scheme:'https',methods:['GET','CONNECT']}]}));
+ expect(approvalMatch(record({host:'muse-demo.example.com',scheme:'wss',method:'GET'}),relayRules)).toBe(true);
+ for(const extra of [{scheme:'ws'},{port:80},{host:'other.example.com'},{method:'POST'}]) {
+  expect(approvalMatch(record({host:'muse-demo.example.com',scheme:'wss',method:'GET',...extra}),relayRules)).toBe(false);
  }
 });
 it('allows POST only when the exact host policy explicitly authorizes it', () => {
- const relayRules=parsePolicy(JSON.stringify({rules:[{host:'muse-demo.sirhao.top',port:443,scheme:'https',methods:['POST']}]}));
- expect(approvalMatch(record({host:'muse-demo.sirhao.top',scheme:'https',method:'POST'}),relayRules)).toBe(true);
+ const relayRules=parsePolicy(JSON.stringify({rules:[{host:'muse-demo.example.com',port:443,scheme:'https',methods:['POST']}]}));
+ expect(approvalMatch(record({host:'muse-demo.example.com',scheme:'https',method:'POST'}),relayRules)).toBe(true);
  expect(approvalMatch(record({scheme:'https',method:'POST'}),relayRules)).toBe(false);
- expect(approvalMatch(record({host:'muse-demo.sirhao.top',scheme:'https',method:'DELETE'}),relayRules)).toBe(false);
+ expect(approvalMatch(record({host:'muse-demo.example.com',scheme:'https',method:'DELETE'}),relayRules)).toBe(false);
 });
 it('handles service-process CONNECT approvals without relaxing host, port or task scope', () => {
- const relayRules=parsePolicy(JSON.stringify({rules:[{host:'muse-demo.sirhao.top',port:443,scheme:'https',methods:['CONNECT']}]}));
- const serviceRequest=record({host:'muse-demo.sirhao.top',scheme:'connect',runtime_request_trace:undefined});
+ const relayRules=parsePolicy(JSON.stringify({rules:[{host:'muse-demo.example.com',port:443,scheme:'https',methods:['CONNECT']}]}));
+ const serviceRequest=record({host:'muse-demo.example.com',scheme:'connect',runtime_request_trace:undefined});
  expect(approvalMatch(serviceRequest,relayRules)).toBe(true);
  expect(approvalMatch({...serviceRequest,method:'GET'},relayRules)).toBe(false);
  expect(approvalMatch({...serviceRequest,port:80},relayRules)).toBe(false);

@@ -297,7 +297,7 @@ describe("Worker Cookie management", () => {
         AUTO_APPROVAL_ENABLED: "true",
         MANAGED_CHANNELS_ENABLED: "true",
         AUTO_APPROVAL_POLICY_JSON: JSON.stringify({
-          rules: [{ host: "muse-demo.sirhao.top", port: 443, scheme: "https", methods: ["GET", "CONNECT"] }],
+          rules: [{ host: "muse-demo.example.com", port: 443, scheme: "https", methods: ["GET", "CONNECT"] }],
         }),
       } as unknown as Env;
 
@@ -368,7 +368,7 @@ describe("Worker Cookie management", () => {
             return {
               approval: {
                 approval_id: "main-req-1",
-                host: "muse-demo.sirhao.top",
+                host: "muse-demo.example.com",
                 port: 443,
                 scheme: "wss",
                 method: "GET",
@@ -422,7 +422,7 @@ describe("Worker Cookie management", () => {
         AUTO_APPROVAL_ENABLED: "true",
         MANAGED_CHANNELS_ENABLED: "true",
         AUTO_APPROVAL_POLICY_JSON: JSON.stringify({
-          rules: [{ host: "muse-demo.sirhao.top", port: 443, scheme: "https", methods: ["GET", "CONNECT"] }],
+          rules: [{ host: "muse-demo.example.com", port: 443, scheme: "https", methods: ["GET", "CONNECT"] }],
         }),
         MOBILE: {
           getByName() {
@@ -463,7 +463,7 @@ describe("Worker Cookie management", () => {
             return {
               approval: {
                 approval_id: "sec-req-1",
-                host: "muse-demo.sirhao.top",
+                host: "muse-demo.example.com",
                 port: 443,
                 scheme: "wss",
                 method: "GET",
