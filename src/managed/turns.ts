@@ -67,7 +67,7 @@ export class NativeTurns {
   }
 
   uncertain(id: number) {
-    this.store.sql.exec("UPDATE native_turns SET phase='unverified' WHERE task_id=? AND phase='attempting'", id);
+    this.store.sql.exec("UPDATE native_turns SET phase='unverified' WHERE task_id=? AND phase IN ('attempting','submitted')", id);
   }
 
   recoverInterrupted() {

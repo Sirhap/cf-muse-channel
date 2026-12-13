@@ -81,7 +81,8 @@ export class ManagedChannels extends DurableObject<Env> {
     this.native = new NativeConversations(this.store, (operation, target, excluded, channel) => this.rpc(operation, target, excluded, channel),
       (operation) => ctx.storage.transactionSync(operation),
       (session, owner, gadgetClient) => ctx.waitUntil(this.watch(session, owner, gadgetClient).catch(() => {})),
-      () => this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).managedAccountIds());
+      () => this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).managedAccountIds(),
+      (receipt) => ctx.waitUntil(receipt.then((produced) => { if (produced) return this.pump(false); }).catch(() => {})));
     this.outbox = new OutboxRelay(this.store, (operation, target) => this.rpc(operation, target),
       (operation) => ctx.storage.transactionSync(operation),
       (channel, account, chat, group) => this.native.latestRoute(channel, account, chat, group));

@@ -238,6 +238,10 @@ it("uses the actual Gadget connection for live receipts before submitting and do
     vi.spyOn(MuseRpc, "connect").mockImplementation(async (socket) => {
       socket.accept();
       return { alive: true, close: () => socket.close(), open, subscribe,
+        openCall: (path: string, service: number, method: string, body: { node_id: string; items: { text: string }[] }) => {
+          const sent = open(path, service, method, body);
+          return { sent, response: Promise.resolve({}) };
+        },
         call: async (path: string) => path === "/session/start" ? { session_id: session }
           : path.startsWith("/chat/history") ? history() : { session_id: session, status: "completed" },
       } as unknown as MuseRpc;

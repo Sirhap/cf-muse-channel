@@ -16,6 +16,10 @@ const PENDING_ASSISTANT_CHECKS = 3;
 const STALE_HISTORY_MS = 60 * 60_000;
 const RECENT_INPUT_MS = 20 * 60_000;
 const MAX_HISTORY_RETRY_MS = 5 * 60_000;
+const GADGET_ACK_TIMEOUT_MS = 15_000;
+const GADGET_PENDING_TTL_MS = 5 * 60_000;
+const GADGET_PENDING_LIMIT = 32;
+const GADGET_REPLY_MAX_BYTES = 64 * 1024;
 const GADGET_HISTORY_RETRY_MS = 5 * 60_000;
 const MISSING_HISTORY_RETRY_MS = 30 * 60_000;
 export function isMissingMuseSession(error: unknown): boolean {
@@ -51,7 +55,8 @@ export class NativeConversations {
   private runnerChecks = new Map<string, { at: number; running: boolean }>();
 
   constructor(private store: ManagedStore, private rpc: OwnedRpc, private commit: Commit,
-    private watch: (session: string, owner: MuseOwner, gadgetClient?: MuseRpc) => void, private accountIds: () => Promise<string[]>) {
+    private watch: (session: string, owner: MuseOwner, gadgetClient?: MuseRpc) => void, private accountIds: () => Promise<string[]>,
+    private trackGadgetReceipt: (operation: Promise<boolean>) => void = (operation) => { void operation.catch(() => {}); }) {
     store.sql.exec(`CREATE TABLE IF NOT EXISTS native_sessions(
       session TEXT PRIMARY KEY, conversation TEXT NOT NULL, generation INTEGER NOT NULL,
       route TEXT NOT NULL, cursor INTEGER NOT NULL, awaiting INTEGER NOT NULL DEFAULT 1,
@@ -75,6 +80,11 @@ export class NativeConversations {
     store.sql.exec(`CREATE TABLE IF NOT EXISTS native_pending_assistant (
       session TEXT NOT NULL, message TEXT NOT NULL, seq INTEGER NOT NULL, checked_at INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(session,message))`);
+    store.sql.exec(`CREATE TABLE IF NOT EXISTS native_gadget_early_final (
+      session TEXT NOT NULL, message TEXT NOT NULL, parent TEXT NOT NULL, event TEXT NOT NULL,
+      observed_at INTEGER NOT NULL, PRIMARY KEY(session,message))`);
+    store.sql.exec(`CREATE INDEX IF NOT EXISTS native_gadget_early_parent ON native_gadget_early_final(session,parent)`);
+    store.sql.exec(`CREATE INDEX IF NOT EXISTS native_gadget_early_expiry ON native_gadget_early_final(observed_at)`);
     this.turns = new NativeTurns(store, commit);
   }
 
@@ -316,14 +326,20 @@ export class NativeConversations {
         });
         if (!claimed) return false;
         this.watch(binding.session, owner, transport === "gadget" ? client : undefined);
-        await client.open("/chat/stream", 0, "POST", {
-          session_id: binding.session, node_id: device, capabilities: {}, items: streamItems,
-        });
+        const body = { session_id: binding.session, node_id: device, capabilities: {}, items: streamItems };
+        if (transport === "gadget") {
+          // Register the buffered ACK reader before sending, but wait for only
+          // the send boundary here. Later channel inputs need not await this ACK.
+          const stream = client.openCall("/chat/stream", 0, "POST", { ...body, output_modality: "text" }, GADGET_ACK_TIMEOUT_MS);
+          await stream.sent;
+          this.trackGadgetReceipt(stream.response.then((result) => this.captureGadgetAck(task.id, binding.session, owner, device, result))
+            .catch(() => { this.markGadgetUnconfirmed(task.id); return false; }));
+        } else await client.open("/chat/stream", 0, "POST", body);
         return true;
       }, owner);
       if (!sent) return null;
       this.commit(() => {
-        this.store.sql.exec("UPDATE tasks SET state='submitted' WHERE id=?", task.id);
+        this.store.sql.exec("UPDATE tasks SET state='submitted' WHERE id=? AND state='submitting'", task.id);
         this.turns.sent(task.id);
         this.store.clearFailover(task);
         this.store.set("native-input:" + task.id, { ...this.store.get<object>("native-input:" + task.id), submitted_at: Date.now() });
@@ -485,6 +501,82 @@ export class NativeConversations {
     return produced;
   }
 
+  private markGadgetUnconfirmed(taskId: number) {
+    this.commit(() => {
+      if (this.turns.hasReceipt(taskId)) return;
+      this.store.sql.exec("UPDATE tasks SET state='unknown' WHERE id=? AND state IN ('submitting','submitted')", taskId);
+      this.turns.uncertain(taskId);
+    });
+  }
+
+  private captureGadgetAck(taskId: number, session: string, owner: MuseOwner, device: string, raw: unknown) {
+    const response = object(raw);
+    const data = object(response.result ?? response);
+    const id = string(data.message_id) || string(data.reply_to_message_id);
+    if (response.ok === false || response.error || data.session_id !== session || data.is_thread === false || !id || id.length > 512) {
+      this.markGadgetUnconfirmed(taskId);
+      return false;
+    }
+    const binding = this.session(session);
+    if (!binding || binding.muse_account !== owner.account || binding.muse_vm !== owner.vm) {
+      this.markGadgetUnconfirmed(taskId);
+      return false;
+    }
+    return this.commit(() => {
+      const task = this.store.task(taskId);
+      const turn = this.store.sql.exec<{ device_id: string; muse_message: string | null }>(
+        "SELECT device_id,muse_message FROM native_turns WHERE task_id=? AND session=?", taskId,session).toArray()[0];
+      if (task.session !== session || !turn || turn.device_id !== device || (turn.muse_message && turn.muse_message !== id)
+          || this.store.sql.exec(`SELECT 1 FROM native_turns WHERE session=? AND muse_message=? AND task_id!=? LIMIT 1`, session,id,taskId).toArray().length) {
+        if (!this.turns.hasReceipt(taskId)) {
+          this.store.sql.exec("UPDATE tasks SET state='unknown' WHERE id=? AND state IN ('submitting','submitted')", taskId);
+          this.turns.uncertain(taskId);
+        }
+        return false;
+      }
+      // An ACK is tied to the exact request stream; it never moves the history cursor.
+      this.recordInput(task, device, id, 0, {}, "gadget_ack");
+      return this.flushGadgetReplies(binding, owner, id);
+    });
+  }
+
+  private gadgetParentKnown(session: string, parent: string) {
+    return this.store.sql.exec(`SELECT task_id id FROM native_turns WHERE session=? AND muse_message=? AND receipt_seq IS NOT NULL
+      UNION SELECT turn_task_id id FROM native_reply_evidence WHERE session=? AND muse_reply=? LIMIT 2`,
+      session,parent,session,parent).toArray().length === 1;
+  }
+
+  private gadgetReplyText(payload: Record<string, unknown>, id: string): string {
+    if (typeof payload.display_text === "string") return payload.display_text;
+    if (typeof payload.transcript === "string") return payload.transcript;
+    const messages = object(payload.transcript).messages;
+    if (Array.isArray(messages)) {
+      const msg = messages.map(object).find((candidate) => candidate.id === id && candidate.role === "assistant");
+      if (msg && Array.isArray(msg.content)) {
+        const text = msg.content.map(object).filter((item) => item.type === "text").map((item) => string(item.text)).join("\n");
+        if (text) return text;
+      }
+    }
+    return string(payload.content);
+  }
+
+  private flushGadgetReplies(binding: NativeSession, owner: MuseOwner, parent: string): boolean {
+    const cutoff = Date.now() - GADGET_PENDING_TTL_MS;
+    const parents = [parent];
+    let produced = false;
+    for (let i = 0; i < parents.length && i <= GADGET_PENDING_LIMIT; i++) {
+      const rows = this.store.sql.exec<{ message: string; event: string }>(`SELECT message,event FROM native_gadget_early_final
+        WHERE session=? AND parent=? AND observed_at>=? ORDER BY observed_at,message`, binding.session,parents[i],cutoff).toArray();
+      for (const row of rows) {
+        this.store.sql.exec("DELETE FROM native_gadget_early_final WHERE session=? AND message=?", binding.session,row.message);
+        const event = JSON.parse(row.event) as HistoryEvent;
+        if (this.acceptAssistant(binding, owner, row.message, event)) produced = true;
+        if (this.gadgetParentKnown(binding.session, row.message)) parents.push(row.message);
+      }
+    }
+    return produced;
+  }
+
   /** Device subscriptions do not prove history is complete. Persist only exact
    * receipts or final outputs linked to a known input on the pinned session. */
   captureGadgetEvent(session: string, owner: MuseOwner, record: Record<string, unknown>): boolean {
@@ -496,8 +588,8 @@ export class NativeConversations {
     const message = object(envelope.message);
     if (message.session_id !== undefined && message.session_id !== session) return false;
     const payload = { ...envelope, ...message };
-    const identity = string(payload.message_id) || string(record.message_id);
-    if (!identity) return false;
+    const identity = string(payload.message_id) || string(payload.id) || string(record.message_id);
+    if (!identity || identity.length > 512) return false;
     const seq = payload.seq ?? record.seq;
     const event: HistoryEvent = { event_name: name, message_id: identity, payload,
       seq: typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0 ? seq : 0 };
@@ -505,19 +597,45 @@ export class NativeConversations {
       if (payload.role && payload.role !== "user") return false;
       event.event_name = "message.user";
       const candidates = this.receiptInputs(session);
-      return this.commit(() => this.confirmInputs([event], candidates, 0, 0, true));
+      return this.commit(() => {
+        if (!this.confirmInputs([event], candidates, 0, 0, true)) return false;
+        if (this.gadgetParentKnown(session, identity)) this.flushGadgetReplies(binding, owner, identity);
+        return true;
+      });
     }
     if (name !== "delta.message_done" && name !== "message.assistant") return false;
     // A live "done" event is message finality, not turn finality or delivery.
     if (payload.role && payload.role !== "assistant") return false;
-    if (payload.display_text_ready === false || !(string(payload.display_text) || string(payload.content))) return false;
-    if (name !== "delta.message_done" && !FINAL_ASSISTANT_STATES.has(string(payload.status))) return false;
+    if (payload.display_text_ready === false) return false;
+    const status = string(payload.status);
+    if (name !== "delta.message_done" && !FINAL_ASSISTANT_STATES.has(status)) return false;
     const parent = explicitReplyParent(identity, event);
-    if (!parent || !this.store.sql.exec(`SELECT 1 FROM native_turns WHERE session=? AND muse_message=? AND receipt_seq IS NOT NULL
-      UNION ALL SELECT 1 FROM native_reply_evidence WHERE session=? AND muse_reply=? LIMIT 1`, session,parent,session,parent).toArray().length) return false;
+    const text = this.gadgetReplyText(payload, identity);
+    if (!parent || parent.length > 512 || !text || text.length > GADGET_REPLY_MAX_BYTES
+        || new TextEncoder().encode(text).length > GADGET_REPLY_MAX_BYTES) return false;
     event.event_name = "message.assistant";
-    event.payload = { ...payload, status: string(payload.status) || "completed" };
-    return this.commit(() => this.acceptAssistant(binding, owner, identity, event));
+    event.payload = { display_text: text, reply_to_message_id: parent,
+      status: FINAL_ASSISTANT_STATES.has(status) ? status : "completed",
+      display_text_updated_at_ms: payload.display_text_updated_at_ms };
+    return this.commit(() => {
+      if (this.gadgetParentKnown(session, parent)) {
+        this.store.sql.exec("DELETE FROM native_gadget_early_final WHERE session=? AND message=?", session,identity);
+        const produced = this.acceptAssistant(binding, owner, identity, event);
+        return (this.gadgetParentKnown(session, identity) && this.flushGadgetReplies(binding, owner, identity)) || produced;
+      }
+      const now = Date.now();
+      // Buffer only while a recent request can still supply evidence, never
+      // indefinitely and never advance the durable history cursor from live seq.
+      if (!this.store.sql.exec(`SELECT 1 FROM native_turns WHERE session=? AND receipt_seq IS NULL
+        AND input_at>=? LIMIT 1`, session,now-GADGET_PENDING_TTL_MS).toArray().length) return false;
+      this.store.sql.exec("DELETE FROM native_gadget_early_final WHERE observed_at<?", now-GADGET_PENDING_TTL_MS);
+      this.store.sql.exec(`INSERT OR IGNORE INTO native_gadget_early_final VALUES (?,?,?,?,?)`,
+        session,identity,parent,JSON.stringify(event),now);
+      this.store.sql.exec(`DELETE FROM native_gadget_early_final WHERE session=? AND message IN
+        (SELECT message FROM native_gadget_early_final WHERE session=? ORDER BY observed_at DESC,message DESC LIMIT -1 OFFSET ?)`,
+        session,session,GADGET_PENDING_LIMIT);
+      return false;
+    });
   }
 
   private assistantIdentity(event: HistoryEvent) {
@@ -592,6 +710,21 @@ export class NativeConversations {
     return inputs;
   }
 
+  private recordInput(task: Task, device: string, id: string, seq: number, payload: Record<string, unknown>,
+    source: "history" | "gadget_subscription" | "gadget_ack") {
+    const receipt = this.store.get<Record<string, unknown>>("native-input:" + task.id) ?? {};
+    if (!receipt.confirmed_at) {
+      this.store.set("native-input:" + task.id, { ...receipt, confirmed_at: Date.now(), source,
+        event_seq: source === "history" ? seq : null,
+        muse_input_at: typeof payload.display_text_updated_at_ms === "number" ? payload.display_text_updated_at_ms : null });
+    }
+    this.turns.receive(task, device, source === "history" ? seq : 0, id);
+    if (task.state === "unknown" || task.state === "submitting") {
+      this.store.sql.exec("UPDATE tasks SET state='submitted' WHERE id=? AND state IN ('unknown','submitting')", task.id);
+      this.store.sql.exec("DELETE FROM metadata WHERE key=?", "native-receipt-cursor:" + task.id);
+    }
+  }
+
   private confirmInputs(events: HistoryEvent[], inputs: Map<string, ReceiptInput>, from: number, through: number, live = false): boolean {
     let confirmed = false;
     for (const event of events) {
@@ -604,16 +737,8 @@ export class NativeConversations {
       const text = string(payload.display_text);
       if (text !== task.text && payload.content !== task.text && !text.includes(task.text)
           && !(task.text === "[图片]" && text.includes("[已附图片"))) continue;
-      const receipt = this.store.get<Record<string, unknown>>("native-input:" + task.id) ?? {};
-      if (!receipt.confirmed_at) {
-        this.store.set("native-input:" + task.id, { ...receipt, confirmed_at: Date.now(), event_seq: event.seq,
-          muse_input_at: typeof payload.display_text_updated_at_ms === "number" ? payload.display_text_updated_at_ms : null });
-      }
-      this.turns.receive(task, device, event.seq, string(event.message_id) || string(payload.message_id));
-      if (task.state === "unknown" || task.state === "submitting") {
-        this.store.sql.exec("UPDATE tasks SET state='submitted' WHERE id=? AND state IN ('unknown','submitting')", task.id);
-        this.store.sql.exec("DELETE FROM metadata WHERE key=?", "native-receipt-cursor:" + task.id);
-      }
+      this.recordInput(task, device, string(event.message_id) || string(payload.message_id), event.seq, payload,
+        live ? "gadget_subscription" : "history");
       inputs.delete(device);
       confirmed = true;
     }

@@ -17,7 +17,12 @@ function fixture(state:DurableObjectState) {
   let transport: MuseTransport="cookie";
   let historyError: string | undefined;
   const historyReads=vi.fn();
-  const client={open,call:async(path:string)=>{
+  let ack: Promise<unknown> = new Promise(() => {});
+  const tracked: Promise<boolean>[] = [];
+  const client={open,openCall:(path:string, service:number, method:string, body:unknown)=>{
+    const sent=(open as unknown as (path:string, service:number, method:string, body:unknown)=>Promise<number>)(path,service,method,body);
+    return {sent,response:ack};
+  },call:async(path:string)=>{
     if (path==="/session/start") return {session_id:"muse-fixture-session"};
     if (path.startsWith("/api/session/list/")) return status();
     historyReads();
@@ -25,9 +30,9 @@ function fixture(state:DurableObjectState) {
     const after=Number(new URL("https://fixture.invalid"+path).searchParams.get("after_seq")||0);
     return {chat_events:history.filter(e=>Number(e.seq)>after),has_more:false};
   }} as unknown as MuseRpc;
-  const create=()=>new NativeConversations(store,(op)=>op(client,owner,transport),(op)=>state.storage.transactionSync(op),()=>{},async()=>[owner.account]);
+  const create=()=>new NativeConversations(store,(op)=>op(client,owner,transport),(op)=>state.storage.transactionSync(op),()=>{},async()=>[owner.account],(work)=>{tracked.push(work)});
   const native=create();
-  return {native,store,open,create,historyReads,configure:(mode:MuseTransport,error?:string)=>{transport=mode;historyError=error},history:(v:Record<string,unknown>[])=>{history=v},setStatus:(s:()=>Promise<unknown>)=>{status=s}};
+  return {native,store,open,create,historyReads,tracked,ack:(result:Promise<unknown>)=>{ack=result},configure:(mode:MuseTransport,error?:string)=>{transport=mode;historyError=error},history:(v:Record<string,unknown>[])=>{history=v},setStatus:(s:()=>Promise<unknown>)=>{status=s}};
 }
 const sessionId="muse-fixture-session";
 const reply=(id:string,seq:number,parent?:string)=>({event_name:"message.assistant",seq,message_id:id,payload:{status:"completed",display_text:"fixture response "+id,parent_message_id:parent}});
@@ -222,7 +227,8 @@ it("accepts scoped Gadget receipts and one explicitly linked final reply, then s
     expect(f.native.captureGadgetEvent(sessionId,owner,{...done,event:"delta.text_append"})).toBe(false);
     expect(f.native.captureGadgetEvent(sessionId,owner,{...done,payload:{...done.payload,reply_to_message_id:"genuine-reply"}})).toBe(false);
     expect(f.native.captureGadgetEvent(sessionId,owner,{...done,payload:{...done.payload,parent_message_id:"another-input"}})).toBe(false);
-    expect(f.native.captureGadgetEvent(sessionId,owner,done)).toBe(true);
+    // The exact user receipt already released the earlier buffered final.
+    expect(f.native.captureGadgetEvent(sessionId,owner,done)).toBe(false);
     expect(f.create().captureGadgetEvent(sessionId,owner,done)).toBe(false);
     expect(f.store.sql.exec("SELECT id FROM outbound").toArray()).toHaveLength(1);
     expect(f.native.session(sessionId)?.cursor).toBe(0);
@@ -248,5 +254,77 @@ it("does not treat Cookie permission failures or missing Gadget history as a Gad
     f.configure("gadget","rpc_http_404");
     await expect(f.native.collect(b)).rejects.toThrow("rpc_http_404");
     expect(f.native.session(sessionId)).toMatchObject({cursor:0,gadget_history_denied:0,history_retry_at:0});
+  });
+});
+
+it("buffers Gadget replies until the exact send stream acknowledges the user message, without holding the next input", async()=>{
+  await runInDurableObject(env.MOBILE.getByName("gadget-ack-buffer"),async(_do,state)=>{
+    const f=fixture(state);
+    f.configure("gadget");
+    let ack1:(value:unknown)=>void=()=>{};
+    let ack2:(value:unknown)=>void=()=>{};
+    f.ack(new Promise((resolve)=>{ack1=resolve}));
+    const first=f.store.ingest(incoming("ack-first"))!;
+    await f.native.forward(first);
+    f.ack(new Promise((resolve)=>{ack2=resolve}));
+    const second=f.store.ingest(incoming("ack-second"))!;
+    await f.native.forward(second);
+    expect(f.open).toHaveBeenCalledTimes(2);
+    expect(f.store.task(first.id).state).toBe("submitted");
+    expect(f.native.turns.hasReceipt(first.id)).toBe(false);
+    const final=(id:string,parent:string,text:string)=>({event:"delta.message_done",seq:91,payload:{
+      session_id:sessionId,message_id:id,parent_message_id:parent,transcript:{messages:[
+        {role:"assistant",id:"wrong",content:[{type:"text",text:"unrelated"}]},
+        {role:"assistant",id,content:[{type:"text",text}]},
+      ]},
+    }});
+    const child=final("gadget-followup","gadget-reply","follow-up answer");
+    const right=final("gadget-reply","ack-muse-id","exact answer");
+    const foreign=final("foreign-reply","foreign-input","not ours");
+    // Follow-up arrives before its parent and both arrive before the ACK.
+    expect(f.native.captureGadgetEvent(sessionId,owner,child)).toBe(false);
+    expect(f.native.captureGadgetEvent(sessionId,owner,right)).toBe(false);
+    expect(f.native.captureGadgetEvent(sessionId,owner,foreign)).toBe(false);
+    expect(f.store.sql.exec("SELECT id FROM outbound").toArray()).toHaveLength(0);
+    expect(f.store.sql.exec("SELECT message FROM native_gadget_early_final").toArray()).toHaveLength(3);
+    ack2({session_id:"other-session",message_id:"foreign-input",is_thread:true});
+    await f.tracked[1];
+    expect(f.store.task(second.id).state).toBe("unknown");
+    ack1({ok:true,result:{session_id:sessionId,message_id:"ack-muse-id",is_thread:true}});
+    expect(await f.tracked[0]).toBe(true);
+    expect(f.store.get("native-input:"+first.id)).toMatchObject({source:"gadget_ack",event_seq:null});
+    expect(f.native.session(sessionId)?.cursor).toBe(0);
+    expect(f.store.sql.exec("SELECT text FROM outbound ORDER BY id").toArray()).toEqual([
+      {text:"exact answer"},{text:"follow-up answer"},
+    ]);
+    expect(f.create().captureGadgetEvent(sessionId,owner,right)).toBe(false);
+    expect(f.store.sql.exec("SELECT id FROM outbound").toArray()).toHaveLength(2);
+  });
+});
+
+it("does not resend after a missing or rejected Gadget ACK, and an exact late device receipt can safely recover buffered output", async()=>{
+  await runInDurableObject(env.MOBILE.getByName("gadget-ack-timeout"),async(_do,state)=>{
+    const f=fixture(state);
+    f.configure("gadget","rpc_http_403");
+    let rejectAck:(error:Error)=>void=()=>{};
+    f.ack(new Promise((_,reject)=>{rejectAck=reject}));
+    const task=f.store.ingest(incoming("ack-timeout"))!;
+    await f.native.forward(task);
+    const final={event:"delta.message_done",payload:{session_id:sessionId,message_id:"late-output",
+      reply_to_message_id:"late-input",display_text:"no resend"}};
+    expect(f.native.captureGadgetEvent(sessionId,owner,final)).toBe(false);
+    rejectAck(Error("simulated ACK timeout"));
+    await f.tracked[0];
+    expect(f.store.task(task.id).state).toBe("unknown");
+    const rebuilt=f.create();
+    await rebuilt.collect(rebuilt.session(sessionId)!);
+    expect(f.open).toHaveBeenCalledTimes(1);
+    expect(f.store.sql.exec("SELECT id FROM outbound").toArray()).toHaveLength(0);
+    const receipt={event:"message.user",payload:{session_id:sessionId,message_id:"late-input",display_text:"same fixture",
+      metadata:{client_device_id:f.store.get("device:"+task.id)}}};
+    expect(rebuilt.captureGadgetEvent(sessionId,owner,receipt)).toBe(true);
+    expect(f.store.task(task.id).state).toBe("submitted");
+    expect(f.store.sql.exec("SELECT text FROM outbound").toArray()).toEqual([{text:"no resend"}]);
+    expect(f.open).toHaveBeenCalledTimes(1);
   });
 });

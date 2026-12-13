@@ -339,11 +339,24 @@ export class MuseRpc {
     }
   }
   async call(path: string, service = 1, method = 'GET', body?: unknown, timeout = 20000): Promise<unknown> {
+    return this.openCall(path, service, method, body, timeout).response;
+  }
+
+  /** Observe the RPC receipt without serializing later sends behind the response. */
+  openCall(path: string, service: number, method: string, body?: unknown, timeout = 20000) {
     if (this.closedError) throw this.closedError;
     const stream = this.stream++;
     this.streams.set(stream, { queue: [] });
+    const sent = this.sendRequest(stream, path, service, method, body);
+    const response = this.readCall(stream, sent, timeout);
+    // The caller may await the send boundary first, including a rejected send.
+    void response.catch(() => {});
+    return { sent, response };
+  }
+
+  private async readCall(stream: number, sent: Promise<number>, timeout: number): Promise<unknown> {
     try {
-      await this.sendRequest(stream, path, service, method, body);
+      await sent;
       const deadline = Date.now() + timeout;
       let status = 0, length = 0;
       const chunks: Uint8Array[] = [];

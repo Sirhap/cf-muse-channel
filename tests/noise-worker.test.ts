@@ -44,3 +44,29 @@ it('fragments outbound Noise RPC payloads exceeding 48 KiB into compliant <=64 K
  const reassembled = join(...decoded.map((d) => getBytes(d, 4)));
  expect(new TextDecoder().decode(reassembled)).toContain(largeImageB64);
 });
+
+it('keeps Gadget ACK replies bound to their own streams even when two sends finish in reverse ACK order', async () => {
+ const { MuseRpc } = await import('../src/noise');
+ let deliver!: (data: Uint8Array) => void;
+ const fakeFrames = {
+   read: () => new Promise<Uint8Array>((resolve) => { deliver = resolve; }),
+   close: () => {},
+   socket: { send: () => {} },
+ };
+ const passthroughNoise = { encrypt: async (d: Uint8Array) => d, decrypt: async (d: Uint8Array) => d };
+ const rpc = new (MuseRpc as unknown as new (f: unknown, n: unknown) => MuseRpc)(fakeFrames, passthroughNoise);
+ const first = rpc.openCall('/chat/stream',0,'POST',{message:'one'});
+ const second = rpc.openCall('/chat/stream',0,'POST',{message:'two'});
+ const sendAck = (id: number, message: string) => {
+   const response = join(numberField(1,200),bytesField(3,JSON.stringify({ok:true,result:{message_id:message}})),numberField(4,1));
+   const sf = join(numberField(1,id),bytesField(3,response));
+   deliver(bytesField(4,bytesField(1,sf)));
+ };
+ expect(await first.sent).toBe(1);
+ expect(await second.sent).toBe(2);
+ sendAck(2,'two');
+ await expect(second.response).resolves.toEqual({message_id:'two'});
+ sendAck(1,'one');
+ await expect(first.response).resolves.toEqual({message_id:'one'});
+ rpc.close();
+});
