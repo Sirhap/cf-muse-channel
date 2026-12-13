@@ -355,8 +355,13 @@ function renderStatus(d) {
   const totalCount = ns.count ?? 0;
   byId("session-metric").textContent = activeCount + " / " + totalCount;
   const pendingLen = Array.isArray(d.pending) ? d.pending.length : 0;
-  byId("queue-metric-note").textContent = "等待回复会话 " + activeCount + " · 排队任务 " + pendingLen
-    + (ns.history_recovery ? " · 历史补查 " + ns.history_recovery : "");
+  const turns = d.native_turns ?? {};
+  byId("queue-metric-note").textContent = (d.native_turns ? "Muse 正在处理 " : "等待回复会话 ") + activeCount
+    + " · 排队 " + pendingLen
+    + (turns.waiting_input_receipt ? " · 等收件确认 " + turns.waiting_input_receipt : "")
+    + (turns.unverified ? " · 近24h待核实 " + turns.unverified : "")
+    + (ns.history_recovery ? " · 历史补查 " + ns.history_recovery : "")
+    + (ns.unavailable ? " · 会话不可访问 " + ns.unavailable : "");
 
   const wxOff = d.outbox_offsets?.weixin ?? 0;
   const wcOff = d.outbox_offsets?.wecom ?? 0;

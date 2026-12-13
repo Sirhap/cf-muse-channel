@@ -80,3 +80,18 @@ it("cannot let an earlier status check clear a newer turn or an unknown live sta
     expect(native.session("legacy")?.awaiting).toBe(1);
   });
 });
+
+it("a pinned history and status 404 park old recovery without inventing completion or dropping its cursor", async () => {
+  await runInDurableObject(env.MOBILE.getByName("history-stale-dual-404"), async (_instance,state) => {
+    const {native,store}=fixture(state,async()=>{throw new Error("rpc_http_404");});
+    const before=native.session("legacy")!;
+    await expect(native.collect(before)).rejects.toThrow("rpc_http_404");
+    expect(native.deferStaleHistory(before)).toBe(true);
+    expect(await native.refreshActivity(before,true)).toBe(false);
+    expect(native.session("legacy")).toMatchObject({awaiting:1,cursor:10});
+    expect(native.session("legacy")?.history_retry_at).toBeGreaterThan(Date.now()+29*60_000);
+    expect(store.sql.exec("SELECT runner FROM native_runner_snapshot").one().runner).toBe("missing");
+    expect(native.turns.active()).toBe(0);
+    expect(store.sql.exec("SELECT id FROM outbound").toArray()).toHaveLength(0);
+  });
+});

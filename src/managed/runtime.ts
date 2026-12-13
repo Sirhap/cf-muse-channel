@@ -6,7 +6,7 @@ import { APPROVAL_AFTER_HEADER, APPROVAL_COMMAND, APPROVAL_EVENTS_HEADER, APPROV
   unwrapRecord, validApprovalId, type HeldApproval } from "../approval-policy";
 import { MuseRpc } from "../noise";
 import { ManagedStore, type Task, type Outbound } from "./store";
-import { NativeConversations } from "./native";
+import { isMissingMuseSession, NativeConversations } from "./native";
 import { OutboxRelay } from "./outbox";
 import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER, MUSE_EXCLUDED_ACCOUNTS_HEADER, MUSE_GADGET_HEADER, MUSE_MANAGED_CHANNEL_HEADER,
   MUSE_VM_HEADER, MuseOwnerUnavailable, PRIMARY_ACCOUNT_ID, museOwnerKey,
@@ -87,6 +87,7 @@ export class ManagedChannels extends DurableObject<Env> {
       (channel, account, chat, group) => this.native.latestRoute(channel, account, chat, group));
     // A worker may have died after sending. Such tasks always require reconciliation.
     ctx.storage.sql.exec("UPDATE tasks SET state='unknown' WHERE state='submitting'");
+    this.native.turns.recoverInterrupted();
     ctx.storage.sql.exec("UPDATE outbound SET state='unknown' WHERE state='sending'");
   }
 
@@ -281,9 +282,13 @@ export class ManagedChannels extends DurableObject<Env> {
           .map(({ text, ...row }) => ({ ...row, confirmable: this.confirmableBubble({ ...row, text }), error: this.store.get("outbound-error:" + row.id),
             media_sent: this.store.get<number>("outbound-media-sent:" + row.id) ?? 0,
             media_sent_as_file: this.store.get<number>("outbound-media-fallback:" + row.id) ?? 0 })),
-        native_sessions: this.ctx.storage.sql.exec(`SELECT COUNT(*) count,COALESCE(SUM(awaiting),0) active,
+        native_turns: this.native.turns.counts(),
+        native_sessions: { ...this.ctx.storage.sql.exec(`SELECT COUNT(*) count,COALESCE(SUM(awaiting),0) legacy_awaiting,
           COALESCE(SUM(muse_account IS NULL),0) owner_unresolved,COALESCE(SUM(history_more),0) history_backlog,
-          (SELECT COUNT(*) FROM native_pending_assistant) pending_assistant FROM native_sessions`).one(),
+          COALESCE(SUM(history_retry_at>0),0) history_recovery,
+          (SELECT COUNT(*) FROM native_pending_assistant) pending_assistant,
+          (SELECT COUNT(*) FROM native_runner_snapshot WHERE runner='missing') unavailable FROM native_sessions`).one(),
+          active: this.native.turns.active() },
         last_native_error: this.ctx.storage.sql.exec<{ value: string }>(`SELECT value FROM metadata WHERE key GLOB 'native-error:*'
           ORDER BY json_extract(value,'$.at') DESC LIMIT 1`).toArray().map(({ value }) => JSON.parse(value))[0] ?? null,
         outbox_offsets: { weixin: this.outbox.offset("weixin"), wecom: this.outbox.offset("wecom") },
@@ -378,8 +383,7 @@ export class ManagedChannels extends DurableObject<Env> {
     const outstanding = this.ctx.storage.sql.exec<{ count: number }>(
       `SELECT COUNT(*) count FROM tasks WHERE json_extract(route,'$.channel')=? AND
       (state IN ('queued','submitting','running','unknown') OR id IN (SELECT task_id FROM outbound WHERE state NOT IN ('delivered','cancelled')))`, channel).one().count;
-    const nativeActive = this.ctx.storage.sql.exec<{ count: number }>(
-      "SELECT COUNT(*) count FROM native_sessions WHERE awaiting=1 AND json_extract(route,'$.channel')=?", channel).one().count;
+    const nativeActive = this.native.turns.channelBusy(channel);
     if (replacing && (outstanding || nativeActive)) return json({ error: "tasks_must_be_reconciled_before_configuration_change" }, 409);
     if (this.slot && !previous) {
       const claim = await this.env.MOBILE.getByName("channels").claimManagedBot({ slot: this.slot, channel, account: data.account });
@@ -999,8 +1003,7 @@ export class ManagedChannels extends DurableObject<Env> {
     }
     if (this.watching.get(session) !== attempt) { client.close(); return; }
     const diagnostic = this.store.get<Diagnostic>("diagnostic");
-    const awaiting = this.ctx.storage.sql.exec<{ count: number }>(
-      "SELECT COUNT(*) count FROM native_sessions WHERE session=? AND awaiting=1", session).one().count > 0;
+    const awaiting = this.native.turns.newWork(session);
     const pendingTask = this.ctx.storage.sql.exec<{ count: number }>(
       "SELECT COUNT(*) count FROM tasks WHERE session=? AND state IN ('queued','submitting','running','unknown')", session).one().count > 0;
     if (!awaiting && !pendingTask && !(diagnostic?.session === session && diagnostic.state !== "succeeded")) {
@@ -1090,7 +1093,7 @@ export class ManagedChannels extends DurableObject<Env> {
             || uncertainSessions.has(binding.session)
             || (binding.history_retry_at <= now && (
               Boolean(binding.history_retry_at)
-              || Boolean(binding.awaiting)
+              || this.native.turns.newWork(binding.session, now)
               || Boolean(binding.history_more)
               || now - binding.last_checked >= IDLE_HISTORY_SCAN_MS)))
         : Array.from(new Set([...dirty, ...uncertainSessions]))
@@ -1101,17 +1104,24 @@ export class ManagedChannels extends DurableObject<Env> {
           const produced = await this.native.collect(binding);
           this.ctx.storage.sql.exec("DELETE FROM metadata WHERE key=?", "native-error:" + binding.session);
           await this.deliver();
-          if (produced || binding.awaiting && Date.now() - binding.last_checked > 15000) {
-            // 会话状态刷新仅影响后续补查节拍，放后台异步执行避免阻塞紧随其后的新消息与本地指令。
-            this.ctx.waitUntil(this.native.refreshActivity(binding).catch(() => {}));
+          if (produced || (this.native.turns.newWork(binding.session) || this.native.turns.lastRunnerWasWorking(binding.session)) && this.native.runnerCheckDue(binding.session)
+              || binding.history_retry_at > 0) {
+            // A terminal snapshot authorizes a fresh drain, not a guessed reply.
+            this.ctx.waitUntil(this.native.refreshActivity(binding).then((terminal) => {
+              if (terminal) {
+                this.dirtySessions.add(binding.session);
+                this.eventRevision++;
+                return this.pump(false);
+              }
+            }).catch(() => {}));
           }
         } catch (error) {
           this.store.set("native-error:" + binding.session, { code: failureCode(error), at: Date.now() });
           // A stale history failure must not prevent a pinned Muse status check.
           // Pending outputs and the history cursor remain intact either way.
           const deferred = this.native.deferStaleHistory(binding);
-          if (binding.awaiting && deferred) {
-            this.ctx.waitUntil(this.native.refreshActivity(binding).catch(() => {}));
+          if (deferred) {
+            this.ctx.waitUntil(this.native.refreshActivity(binding, isMissingMuseSession(error)).catch(() => {}));
           }
         }
       }

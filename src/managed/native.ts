@@ -1,3 +1,4 @@
+import { NativeTurns, RECENT_TURN_MS } from "./turns";
 import { bytesToBase64, downloadAndDecryptInbound, extractOutboundFiles, imageMimeForExtension, inboundMediaKey, MAX_INLINE_IMAGE_BYTES, presentationMedia, writeSandboxFile } from "./media";
 import { MuseOwnerUnavailable, type OwnedRpc, type MuseOwner } from "./muse-owner";
 import { failureCode, object, string, type Incoming } from "./protocol";
@@ -14,6 +15,10 @@ const PENDING_ASSISTANT_CHECKS = 3;
 const STALE_HISTORY_MS = 60 * 60_000;
 const RECENT_INPUT_MS = 20 * 60_000;
 const MAX_HISTORY_RETRY_MS = 5 * 60_000;
+const MISSING_HISTORY_RETRY_MS = 30 * 60_000;
+export function isMissingMuseSession(error: unknown): boolean {
+  return error instanceof Error && (error.message === "rpc_http_404" || error.message === "rpc_http_410");
+}
 const STOP_UNCONFIRMED = "无法确认 Muse 是否收到停止请求；未自动重试。请先检查任务状态。";
 const FINAL_ASSISTANT_STATES = new Set(["completed", "complete", "succeeded", "failed", "error", "cancelled", "canceled"]);
 type HistoryEvent = Record<string, unknown> & { seq: number };
@@ -38,7 +43,9 @@ type Commit = <T>(operation: () => T) => T;
 
 /** Native Muse owns turn scheduling. This relay persists transport receipts only. */
 export class NativeConversations {
+  readonly turns: NativeTurns;
   private resolving = new Map<string, Promise<MuseOwner>>();
+  private runnerChecks = new Map<string, { at: number; running: boolean }>();
 
   constructor(private store: ManagedStore, private rpc: OwnedRpc, private commit: Commit,
     private watch: (session: string, owner: MuseOwner) => void, private accountIds: () => Promise<string[]>) {
@@ -62,6 +69,7 @@ export class NativeConversations {
     store.sql.exec(`CREATE TABLE IF NOT EXISTS native_pending_assistant (
       session TEXT NOT NULL, message TEXT NOT NULL, seq INTEGER NOT NULL, checked_at INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(session,message))`);
+    this.turns = new NativeTurns(store, commit);
   }
 
   private events(response: unknown) {
@@ -106,14 +114,17 @@ export class NativeConversations {
 
   sessions() {
     return this.store.sql.exec<NativeSession>(`SELECT n.* FROM native_sessions n JOIN conversations c ON c.id=n.conversation
-      WHERE n.awaiting=1 OR c.generation=n.generation OR n.history_more=1 OR n.history_retry_at>0
+      WHERE c.generation=n.generation OR n.history_more=1 OR n.history_retry_at>0
+        OR EXISTS(SELECT 1 FROM native_turns t WHERE t.session=n.session AND t.phase IN ('attempting','submitted','received') AND t.input_at>=?)
+        OR EXISTS(SELECT 1 FROM native_runner_snapshot r WHERE r.session=n.session AND r.runner='working')
         OR EXISTS(SELECT 1 FROM native_pending_assistant p WHERE p.session=n.session)
-        OR EXISTS(SELECT 1 FROM tasks t WHERE t.session=n.session AND t.state='unknown') ORDER BY n.last_checked`).toArray();
+        OR EXISTS(SELECT 1 FROM tasks t WHERE t.session=n.session AND t.state='unknown') ORDER BY n.last_checked`,
+      Date.now()-RECENT_TURN_MS).toArray();
   }
 
   needsHistoryCheck() {
-    return Boolean(this.store.sql.exec(`SELECT 1 FROM native_sessions
-      WHERE history_retry_at<=? AND (awaiting=1 OR history_more=1 OR history_retry_at>0)
+    return this.turns.anyNewWork() || Boolean(this.store.sql.exec(`SELECT 1 FROM native_sessions
+      WHERE history_retry_at<=? AND (history_more=1 OR history_retry_at>0)
       UNION ALL SELECT 1 FROM native_pending_assistant LIMIT 1`, Date.now()).toArray().length);
   }
 
@@ -282,6 +293,7 @@ export class NativeConversations {
           const changed = this.store.sql.exec("UPDATE tasks SET state='submitting',session=?,baseline=? WHERE id=? AND state='queued' RETURNING id",
             binding.session, binding.cursor, task.id).toArray().length === 1;
           if (!changed) return false;
+          this.turns.claim(task, binding.session, device);
           this.store.set("device:" + task.id, device);
           this.store.set("native-input:" + task.id, { sending_at: Date.now() });
           this.store.sql.exec("UPDATE native_sessions SET route=?,awaiting=1,history_retry_at=0,history_failures=0 WHERE session=?", task.route, binding.session);
@@ -297,13 +309,19 @@ export class NativeConversations {
       if (!sent) return null;
       this.commit(() => {
         this.store.sql.exec("UPDATE tasks SET state='submitted' WHERE id=?", task.id);
+        this.turns.sent(task.id);
         this.store.clearFailover(task);
         this.store.set("native-input:" + task.id, { ...this.store.get<object>("native-input:" + task.id), submitted_at: Date.now() });
       });
     } catch (error) {
-      if (this.store.task(task.id).state !== "submitting") throw error;
+      const state = this.store.task(task.id).state;
+      if (state === "submitted" && this.turns.hasReceipt(task.id)) return binding.session;
+      if (state !== "submitting") throw error;
       // Recovery only inspects this device receipt; it never resends this input.
-      this.store.sql.exec("UPDATE tasks SET state='unknown' WHERE id=?", task.id);
+      this.commit(() => {
+        this.store.sql.exec("UPDATE tasks SET state='unknown' WHERE id=?", task.id);
+        this.turns.uncertain(task.id);
+      });
     }
     return binding.session;
   }
@@ -380,7 +398,10 @@ export class NativeConversations {
   async collect(requested: NativeSession): Promise<boolean> {
     const binding = this.session(requested.session) ?? requested;
     const owner = await this.resolveOwner(binding.session);
-    if (binding.awaiting) this.watch(binding.session, owner);
+    if (this.turns.newWork(binding.session)) this.watch(binding.session, owner);
+    const epoch = this.turns.stamp(binding.session);
+    const terminalAtStart = this.turns.terminalObserved(binding.session);
+    let drained = false;
     const pending = this.store.sql.exec<PendingAssistant>(
       "SELECT message,seq FROM native_pending_assistant WHERE session=? ORDER BY checked_at,seq LIMIT ?",
       binding.session, PENDING_ASSISTANT_CHECKS).toArray();
@@ -406,7 +427,8 @@ export class NativeConversations {
       }
 
       this.commit(() => {
-        if (through > after) this.confirmInputs(events, this.receiptInputs(binding.session), after, through);
+        if (through > after) this.confirmInputs(events,
+          this.receiptInputs(binding.session, events.some((event) => event.event_name === "message.user")), after, through);
         for (const [identity, event] of outputs) {
           if (event.event_name === "delta.presentation") {
             const payload = object(event.payload);
@@ -418,10 +440,13 @@ export class NativeConversations {
           through, Number(more), Date.now(), binding.session);
       });
       after = through;
-      if (!more) break;
+      if (!more) { drained = true; break; }
     }
     if (await this.recheckAssistant(binding, owner, pending)) produced = true;
     await this.reconcileEarlierInputs(binding, owner, after);
+    if (drained && terminalAtStart && !this.store.sql.exec("SELECT 1 FROM native_pending_assistant WHERE session=? LIMIT 1", binding.session).toArray().length) {
+      this.commit(() => this.turns.settleDrained(binding.session, epoch));
+    }
     if (binding.history_retry_at || binding.history_failures) {
       this.store.sql.exec("UPDATE native_sessions SET history_retry_at=0,history_failures=0 WHERE session=? AND route=?",
         binding.session, binding.route);
@@ -457,8 +482,16 @@ export class NativeConversations {
       VALUES (?,?,?,?,?,'queued',?,?,?) RETURNING *`, "native:" + binding.session + ":" + identity, binding.route, binding.conversation,
       binding.generation, string(payload.display_text) || string(payload.content), binding.session, event.seq, Date.now()).toArray();
     const [task] = rows;
-    if (!task) return false;
+    if (!task) {
+      if (event.event_name === "message.assistant") {
+        const prior = this.store.sql.exec<{ id:number }>("SELECT id FROM tasks WHERE message_id=? AND conversation=?",
+          "native:" + binding.session + ":" + identity, binding.conversation).toArray()[0];
+        if (prior) this.turns.linkReply(binding.session, identity, event, prior.id);
+      }
+      return false;
+    }
     this.store.complete(task, reply);
+    if (event.event_name === "message.assistant") this.turns.linkReply(binding.session, identity, event, task.id);
     if (files.length) this.store.setOutboundFiles(task.id, files, owner);
     this.store.set("native-output:" + task.id, { message_id: identity,
       muse_completed_at: typeof payload.display_text_updated_at_ms === "number" ? payload.display_text_updated_at_ms : null,
@@ -485,13 +518,10 @@ export class NativeConversations {
   }
 
   private receiptInputs(session: string, includeSubmitted = true): Map<string, ReceiptInput> {
-    const unknown = this.store.sql.exec<Task>("SELECT * FROM tasks WHERE session=? AND state='unknown'", session).toArray();
-    const submitted = includeSubmitted ? this.store.sql.exec<Task>(
-      "SELECT * FROM tasks WHERE session=? AND state='submitted' ORDER BY id DESC LIMIT 20", session).toArray() : [];
+    const candidates = this.turns.candidateInputs(session, includeSubmitted);
     const inputs = new Map<string, ReceiptInput>();
-    for (const task of [...unknown, ...submitted]) {
-      const device = this.store.get<string>("device:" + task.id);
-      if (device) inputs.set(device, { task, after: this.store.get<number>("native-receipt-cursor:" + task.id) ?? task.baseline });
+    for (const task of candidates) {
+      if (task.device_id) inputs.set(task.device_id, { task, after: this.store.get<number>("native-receipt-cursor:" + task.id) ?? task.baseline });
     }
     return inputs;
   }
@@ -512,8 +542,9 @@ export class NativeConversations {
         this.store.set("native-input:" + task.id, { ...receipt, confirmed_at: Date.now(), event_seq: event.seq,
           muse_input_at: typeof payload.display_text_updated_at_ms === "number" ? payload.display_text_updated_at_ms : null });
       }
-      if (task.state === "unknown") {
-        this.store.sql.exec("UPDATE tasks SET state='submitted' WHERE id=?", task.id);
+      this.turns.receive(task, device, event.seq, string(event.message_id) || string(payload.message_id));
+      if (task.state === "unknown" || task.state === "submitting") {
+        this.store.sql.exec("UPDATE tasks SET state='submitted' WHERE id=? AND state IN ('unknown','submitting')", task.id);
         this.store.sql.exec("DELETE FROM metadata WHERE key=?", "native-receipt-cursor:" + task.id);
       }
       inputs.delete(device);
@@ -536,15 +567,58 @@ export class NativeConversations {
     this.commit(() => this.confirmInputs(events.filter((event) => event.seq <= until), inputs, after, through));
   }
 
-  /** This only adjusts the history fallback cadence, after replies are delivered. */
-  async refreshActivity(binding: NativeSession) {
-    const owner = await this.resolveOwner(binding.session);
-    const status = object(await this.rpc((client) => client.call("/api/session/list/" + encodeURIComponent(binding.session), 0), owner));
-    if (["completed", "failed", "error", "cancelled", "canceled"].includes(string(status.status))) {
-      // A terminal response from an earlier input must not clear a newer turn.
-      // Clearing this flag never clears the pending history retry or its cursor.
-      this.store.sql.exec("UPDATE native_sessions SET awaiting=0 WHERE session=? AND route=? AND awaiting=1",
-        binding.session, binding.route);
+  runnerCheckDue(session: string, now = Date.now()): boolean {
+    const check = this.runnerChecks.get(session);
+    return !check || !check.running && now - check.at >= 15_000;
+  }
+
+  /** Observe real Muse state without letting history availability gate it. */
+  async refreshActivity(binding: NativeSession, historyMissing = false): Promise<boolean> {
+    if (this.runnerChecks.get(binding.session)?.running) return false;
+    const attempt = { at: Date.now(), running: true };
+    if (this.runnerChecks.size >= 256) {
+      for (const [id, check] of this.runnerChecks) {
+        if (!check.running && attempt.at - check.at >= 5 * 60_000) this.runnerChecks.delete(id);
+      }
     }
+    this.runnerChecks.set(binding.session, attempt);
+    try { return await this.readRunner(binding, historyMissing); }
+    finally { attempt.running = false; }
+  }
+
+  private async readRunner(binding: NativeSession, historyMissing: boolean): Promise<boolean> {
+    const epoch = this.turns.stamp(binding.session);
+    const owner = await this.resolveOwner(binding.session);
+    let status;
+    try {
+      status = await this.rpc((client) => client.call("/api/session/list/" + encodeURIComponent(binding.session), 0), owner);
+    } catch (error) {
+      if (!historyMissing || !isMissingMuseSession(error)) throw error;
+      this.commit(() => {
+        const current = this.session(binding.session);
+        if (!current || current.route !== binding.route || this.turns.stamp(binding.session) !== epoch
+            || this.turns.newWork(binding.session)) return;
+        // Both pinned read APIs report missing. Preserve the cursor and
+        // any unresolved input; this is not proof a turn completed.
+        this.turns.observeMissing(binding.session, epoch);
+        this.store.sql.exec("UPDATE native_sessions SET history_retry_at=MAX(history_retry_at,?) WHERE session=? AND route=?",
+          Date.now() + MISSING_HISTORY_RETRY_MS, binding.session, binding.route);
+      });
+      return false;
+    }
+    let firstTerminal = false;
+    this.commit(() => {
+      const current = this.session(binding.session);
+      if (!current || current.route !== binding.route || this.turns.stamp(binding.session) !== epoch) return;
+      const hadTerminal = this.turns.terminalObserved(binding.session);
+      const runner = this.turns.observe(binding.session, epoch, status);
+      if (runner === "terminal") {
+        firstTerminal = !hadTerminal;
+        // Maintain the legacy column for older versions, but never use it to assert live work.
+        this.store.sql.exec("UPDATE native_sessions SET awaiting=0 WHERE session=? AND route=? AND awaiting=1",
+          binding.session, binding.route);
+      }
+    });
+    return firstTerminal;
   }
 }
