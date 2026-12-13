@@ -133,7 +133,7 @@ npx wrangler secret bulk .local/worker-secrets.json
 
 账号使用命名 profile 时，为相关命令加 `--profile <名称>`。不要把账号令牌放入仓库。`prepare` 的输出只保存在忽略的私有文件中，不显示 Cookie、VM ID 或密钥。
 
-需要自定义域名时，复制 `wrangler.custom-domain.example.jsonc` 为本地忽略的 `wrangler.production.jsonc`，填写自己的账号和未占用的子域名，再执行：
+新建自定义域名部署时，复制 `wrangler.custom-domain.example.jsonc` 为本地忽略的 `wrangler.production.jsonc`，填写自己的账号和未占用的子域名，再执行。更新已有生产 Worker 时，沿用现有生产配置；不要用示例覆盖原有 Durable Object 绑定和迁移记录。
 
 ```sh
 npx wrangler deploy --config wrangler.production.jsonc
@@ -147,11 +147,11 @@ npx wrangler secret bulk .local/worker-secrets.json --config wrangler.production
 # 本地打包预检（不修改线上资源）
 .venv/bin/python scripts/deploy.py --config wrangler.jsonc --dry-run
 
-# 并发部署本地生产与托管配置，并在无在途任务时即时切换托管 DO 代码与验收健康状态
+# 仅维护仍然分开部署的环境时使用；单 Worker 只发布其现用配置，不使用 --all-local
 .venv/bin/python scripts/deploy.py --all-local --profile <名称> --immediate --verify
 ```
 
-使用部署输出的 HTTPS 地址替换上述 `--url`，依次测试 network、cookie、rpc、chat。已有独立验证站点是 <https://muse-demo.sirhao.top/health>；它是此前部署的 demo，不会因 Git 推送而更新。
+使用部署输出的 HTTPS 地址替换上述 `--url`，依次测试 network、cookie、rpc、chat。统一入口是 <https://muse-managed.sirhao.top/health>。请用统一入口的 API Key；以前发给旧域名的 Key 不会自动迁移。单独 Git 推送不会更改线上部署。
 
 旧项目的 `/ws/main` JSON 协议、HTTP 房间 API、MCP 和 hook 均不再存在。新 `/ws` 使用 Noise 二进制协议；旧客户端不能直接连接。仓库替换不迁移或删除线上旧房间、消息与在途任务，也不停止原有服务。
 
