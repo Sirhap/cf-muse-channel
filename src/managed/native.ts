@@ -11,6 +11,9 @@ type StreamItem =
 const HISTORY_PAGE_SIZE = 100;
 const MAX_HISTORY_PAGES = 3;
 const PENDING_ASSISTANT_CHECKS = 3;
+const STALE_HISTORY_MS = 60 * 60_000;
+const RECENT_INPUT_MS = 20 * 60_000;
+const MAX_HISTORY_RETRY_MS = 5 * 60_000;
 const STOP_UNCONFIRMED = "无法确认 Muse 是否收到停止请求；未自动重试。请先检查任务状态。";
 const FINAL_ASSISTANT_STATES = new Set(["completed", "complete", "succeeded", "failed", "error", "cancelled", "canceled"]);
 type HistoryEvent = Record<string, unknown> & { seq: number };
@@ -28,6 +31,8 @@ export interface NativeSession extends Record<string, SqlStorageValue> {
   muse_account: string | null;
   muse_vm: string | null;
   history_more: number;
+  history_retry_at: number;
+  history_failures: number;
 }
 type Commit = <T>(operation: () => T) => T;
 
@@ -47,6 +52,12 @@ export class NativeConversations {
     if (!columns.some(({ name }) => name === "muse_vm")) store.sql.exec("ALTER TABLE native_sessions ADD COLUMN muse_vm TEXT");
     if (!columns.some(({ name }) => name === "history_more")) {
       store.sql.exec("ALTER TABLE native_sessions ADD COLUMN history_more INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!columns.some(({ name }) => name === "history_retry_at")) {
+      store.sql.exec("ALTER TABLE native_sessions ADD COLUMN history_retry_at INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!columns.some(({ name }) => name === "history_failures")) {
+      store.sql.exec("ALTER TABLE native_sessions ADD COLUMN history_failures INTEGER NOT NULL DEFAULT 0");
     }
     store.sql.exec(`CREATE TABLE IF NOT EXISTS native_pending_assistant (
       session TEXT NOT NULL, message TEXT NOT NULL, seq INTEGER NOT NULL, checked_at INTEGER NOT NULL DEFAULT 0,
@@ -95,14 +106,36 @@ export class NativeConversations {
 
   sessions() {
     return this.store.sql.exec<NativeSession>(`SELECT n.* FROM native_sessions n JOIN conversations c ON c.id=n.conversation
-      WHERE n.awaiting=1 OR c.generation=n.generation OR n.history_more=1
+      WHERE n.awaiting=1 OR c.generation=n.generation OR n.history_more=1 OR n.history_retry_at>0
         OR EXISTS(SELECT 1 FROM native_pending_assistant p WHERE p.session=n.session)
         OR EXISTS(SELECT 1 FROM tasks t WHERE t.session=n.session AND t.state='unknown') ORDER BY n.last_checked`).toArray();
   }
 
   needsHistoryCheck() {
-    return Boolean(this.store.sql.exec(`SELECT 1 FROM native_sessions WHERE awaiting=1 OR history_more=1
-      UNION ALL SELECT 1 FROM native_pending_assistant LIMIT 1`).toArray().length);
+    return Boolean(this.store.sql.exec(`SELECT 1 FROM native_sessions
+      WHERE history_retry_at<=? AND (awaiting=1 OR history_more=1 OR history_retry_at>0)
+      UNION ALL SELECT 1 FROM native_pending_assistant LIMIT 1`, Date.now()).toArray().length);
+  }
+
+  nextHistoryRetry(): number | null {
+    return this.store.sql.exec<{ at: number | null }>("SELECT MIN(history_retry_at) at FROM native_sessions WHERE history_retry_at>0").one().at;
+  }
+
+  /** Do not let unreachable historical sessions run the interactive retry loop forever. */
+  deferStaleHistory(binding: NativeSession, now = Date.now()): boolean {
+    const current = this.session(binding.session);
+    if (!current || current.route !== binding.route || !current.last_checked
+        || current.last_checked > now - STALE_HISTORY_MS || current.history_more) return false;
+    const activeInput = this.store.sql.exec(`SELECT 1 FROM tasks
+      WHERE conversation=? AND generation=?
+        AND (state IN ('queued','submitting','running','unknown') OR (state='submitted' AND created_at>?)) LIMIT 1`,
+      current.conversation, current.generation, now - RECENT_INPUT_MS).toArray().length;
+    const pendingReply = this.store.sql.exec("SELECT 1 FROM native_pending_assistant WHERE session=? LIMIT 1", current.session).toArray().length;
+    if (activeInput || pendingReply) return false;
+    const delay = Math.min(MAX_HISTORY_RETRY_MS, 30_000 * (2 ** Math.min(current.history_failures, 4)));
+    this.store.sql.exec("UPDATE native_sessions SET history_retry_at=?,history_failures=history_failures+1 WHERE session=?",
+      now + delay, current.session);
+    return true;
   }
 
   session(id: string): NativeSession | null {
@@ -251,7 +284,7 @@ export class NativeConversations {
           if (!changed) return false;
           this.store.set("device:" + task.id, device);
           this.store.set("native-input:" + task.id, { sending_at: Date.now() });
-          this.store.sql.exec("UPDATE native_sessions SET route=?,awaiting=1 WHERE session=?", task.route, binding.session);
+          this.store.sql.exec("UPDATE native_sessions SET route=?,awaiting=1,history_retry_at=0,history_failures=0 WHERE session=?", task.route, binding.session);
           return true;
         });
         if (!claimed) return false;
@@ -389,6 +422,10 @@ export class NativeConversations {
     }
     if (await this.recheckAssistant(binding, owner, pending)) produced = true;
     await this.reconcileEarlierInputs(binding, owner, after);
+    if (binding.history_retry_at || binding.history_failures) {
+      this.store.sql.exec("UPDATE native_sessions SET history_retry_at=0,history_failures=0 WHERE session=? AND route=?",
+        binding.session, binding.route);
+    }
     return produced;
   }
 
@@ -504,7 +541,10 @@ export class NativeConversations {
     const owner = await this.resolveOwner(binding.session);
     const status = object(await this.rpc((client) => client.call("/api/session/list/" + encodeURIComponent(binding.session), 0), owner));
     if (["completed", "failed", "error", "cancelled", "canceled"].includes(string(status.status))) {
-      this.store.sql.exec("UPDATE native_sessions SET awaiting=0 WHERE session=?", binding.session);
+      // A terminal response from an earlier input must not clear a newer turn.
+      // Clearing this flag never clears the pending history retry or its cursor.
+      this.store.sql.exec("UPDATE native_sessions SET awaiting=0 WHERE session=? AND route=? AND awaiting=1",
+        binding.session, binding.route);
     }
   }
 }

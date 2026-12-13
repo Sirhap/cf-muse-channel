@@ -355,7 +355,8 @@ function renderStatus(d) {
   const totalCount = ns.count ?? 0;
   byId("session-metric").textContent = activeCount + " / " + totalCount;
   const pendingLen = Array.isArray(d.pending) ? d.pending.length : 0;
-  byId("queue-metric-note").textContent = "等待回复会话 " + activeCount + " · 排队任务 " + pendingLen;
+  byId("queue-metric-note").textContent = "等待回复会话 " + activeCount + " · 排队任务 " + pendingLen
+    + (ns.history_recovery ? " · 历史补查 " + ns.history_recovery : "");
 
   const wxOff = d.outbox_offsets?.weixin ?? 0;
   const wcOff = d.outbox_offsets?.wecom ?? 0;

@@ -766,7 +766,12 @@ export class ManagedChannels extends DurableObject<Env> {
   async ensureAlarm(): Promise<boolean> {
     if (this.env.MANAGED_CHANNELS_ENABLED !== "true") return false;
     if (await this.ctx.storage.getAlarm() !== null) return false;
-    if (!this.config("weixin")?.enabled && !this.config("wecom")?.enabled && !this.active()) return false;
+    if (!this.config("weixin")?.enabled && !this.config("wecom")?.enabled && !this.active()) {
+      const retry = this.native.nextHistoryRetry();
+      if (retry === null) return false;
+      await this.ctx.storage.setAlarm(Math.max(retry, Date.now() + 25));
+      return true;
+    }
     await this.ctx.storage.setAlarm(Date.now() + 1000);
     return true;
   }
@@ -776,7 +781,9 @@ export class ManagedChannels extends DurableObject<Env> {
     this.store.set("last_alarm_at", Date.now());
     const wecom = this.config("wecom"), weixin = this.config("weixin");
     if (!wecom?.enabled && !weixin?.enabled && !this.active()) {
-      await this.ctx.storage.deleteAlarm();
+      const retry = this.native.nextHistoryRetry();
+      if (retry === null) await this.ctx.storage.deleteAlarm();
+      else await this.ctx.storage.setAlarm(Math.max(retry, Date.now() + 25));
       this.closeMuse();
       this.closeWecom();
       return;
@@ -1081,9 +1088,11 @@ export class ManagedChannels extends DurableObject<Env> {
         ? this.native.sessions().filter((binding) =>
             dirty.has(binding.session)
             || uncertainSessions.has(binding.session)
-            || Boolean(binding.awaiting)
-            || Boolean(binding.history_more)
-            || now - binding.last_checked >= IDLE_HISTORY_SCAN_MS)
+            || (binding.history_retry_at <= now && (
+              Boolean(binding.history_retry_at)
+              || Boolean(binding.awaiting)
+              || Boolean(binding.history_more)
+              || now - binding.last_checked >= IDLE_HISTORY_SCAN_MS)))
         : Array.from(new Set([...dirty, ...uncertainSessions]))
             .map((id) => this.native.session(id))
             .filter((binding): binding is NonNullable<typeof binding> => Boolean(binding));
@@ -1096,7 +1105,15 @@ export class ManagedChannels extends DurableObject<Env> {
             // 会话状态刷新仅影响后续补查节拍，放后台异步执行避免阻塞紧随其后的新消息与本地指令。
             this.ctx.waitUntil(this.native.refreshActivity(binding).catch(() => {}));
           }
-        } catch (error) { this.store.set("native-error:" + binding.session, { code: failureCode(error), at: Date.now() }); }
+        } catch (error) {
+          this.store.set("native-error:" + binding.session, { code: failureCode(error), at: Date.now() });
+          // A stale history failure must not prevent a pinned Muse status check.
+          // Pending outputs and the history cursor remain intact either way.
+          const deferred = this.native.deferStaleHistory(binding);
+          if (binding.awaiting && deferred) {
+            this.ctx.waitUntil(this.native.refreshActivity(binding).catch(() => {}));
+          }
+        }
       }
       if (!this.slot && fullScan && Date.now() - this.lastOutboxSync >= 10_000) {
         this.lastOutboxSync = Date.now();
