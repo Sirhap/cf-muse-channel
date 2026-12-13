@@ -1,5 +1,5 @@
 import { botAdminStyles } from "./bot-admin-styles";
-import { botSlotChannel, MANAGED_BOTS_PATH } from "./bots";
+import { ADMIN_EDITOR_HEADER, botSlotChannel, MANAGED_BOTS_PATH } from "./bots";
 import { icon } from "../admin-page";
 import { adminStyles } from "../admin-styles";
 import { weixinPairingPanel, weixinPairingStyle, weixinPairingScript } from "./weixin-pairing-ui";
@@ -280,6 +280,22 @@ function applyChannelFormDefaults(ch, cfg, configured) {
   if (typeof cfg.enabled === "boolean") form.elements.enabled.checked = cfg.enabled;
 }
 
+function renderChannelDefaults(data) {
+  for (const ch of ["weixin", "wecom"]) {
+    const cfg = data[ch];
+    applyChannelFormDefaults(ch, cfg, Boolean(cfg?.configured));
+    const defaultBot = byId("default-bot-" + ch);
+    if (defaultBot) defaultBot.textContent = cfg?.account || "默认机器人（未配置）";
+    if (cfg?.account) {
+      const metaEl = byId("meta-" + ch);
+      const curText = metaEl?.textContent || "";
+      if (metaEl && !curText.includes("账号：")) {
+        metaEl.textContent = "账号：" + cfg.account + " · " + curText;
+      }
+    }
+  }
+}
+
 async function loadChannelDefaults(force = false) {
   if (!force && dirtyForms.weixin && dirtyForms.wecom) return;
   try {
@@ -288,19 +304,7 @@ async function loadChannelDefaults(force = false) {
     });
     if (r.status === 401 || !r.ok) return;
     const data = await r.json();
-    for (const ch of ["weixin", "wecom"]) {
-      const cfg = data[ch];
-      applyChannelFormDefaults(ch, cfg, Boolean(cfg?.configured));
-      const defaultBot = byId("default-bot-" + ch);
-      if (defaultBot) defaultBot.textContent = cfg?.account || "默认机器人（未配置）";
-      if (cfg?.account) {
-        const metaEl = byId("meta-" + ch);
-        const curText = metaEl?.textContent || "";
-        if (metaEl && !curText.includes("账号：")) {
-          metaEl.textContent = "账号：" + cfg.account + " · " + curText;
-        }
-      }
-    }
+    renderChannelDefaults(data);
   } catch { /* ignore reveal failure */ }
 }
 
@@ -441,14 +445,18 @@ function renderStatus(d) {
   }
 }
 
-async function refresh() {
+async function refresh(forceDefaults = false) {
   try {
-    const r = await fetch(apiPath("status"), { cache: "no-store", credentials: "same-origin" });
+    const r = await fetch(apiPath("status"), { cache: "no-store", credentials: "same-origin",
+      headers: { [${JSON.stringify(ADMIN_EDITOR_HEADER)}]: "1" } });
     if (r.status === 401) { location.assign("/admin/login"); return; }
     if (!r.ok) { showBanner(byId("ops-feedback"), "状态读取失败（HTTP " + r.status + "）", "warning"); return; }
     const statusData = await r.json();
     renderStatus(statusData);
-    void loadChannelDefaults(false);
+    if (statusData.editor_configs) renderChannelDefaults(statusData.editor_configs);
+    // Old active objects can continue responding during an ordinary rollout.
+    else if (forceDefaults) await loadChannelDefaults(true);
+    else void loadChannelDefaults(false);
   } catch {
     showBanner(byId("ops-feedback"), "状态读取失败，请稍后重试。", "warning");
   }
@@ -607,8 +615,7 @@ for (const form of document.querySelectorAll("form[data-channel]")) {
         setSecretMaskUI(ch, false);
         form.elements.secret.value = MASKED_SENTINEL;
         form.elements.secret.dataset.masked = "true";
-        await refresh();
-        await loadChannelDefaults(true);
+        await refresh(true);
       }
     } catch {
       showBanner(output, "未收到保存结果，请先刷新状态再决定是否重试。", "warning");

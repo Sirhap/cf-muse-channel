@@ -1,4 +1,4 @@
-import { botSlotChannel, type ManagedBot } from "./bots";
+import { ADMIN_EDITOR_HEADER, botSlotChannel, BOT_SCOPE_HEADER, type ManagedBot } from "./bots";
 import { WeixinPairing, WEIXIN_PAIRING_PATH } from "./weixin-pairing";
 import { DurableObject } from "cloudflare:workers";
 import { json } from "../http";
@@ -14,6 +14,15 @@ import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER, M
 import { readSandboxFile, uploadWecomMedia, uploadWeixinMedia } from "./media";
 import { channelReply } from "./reply";
 import { assertPlatformSuccess, boundedJson, failureCode, object, string, validConfig, WEIXIN_ORIGIN, wecomFallbackTarget, wecomMessage, weixinCall, weixinMessages, type Channel, type ChannelConfig, type FallbackOrigin, type Incoming } from "./protocol";
+
+// Used by both authenticated Admin reads. Never serialize full configuration.
+function editorConfig(cfg: ChannelConfig | null) {
+  return cfg ? {
+    configured: true, enabled: cfg.enabled, account: cfg.account,
+    allowedSenders: cfg.allowedSenders, approvalSenders: cfg.approvalSenders,
+    wecomFallbacks: cfg.wecomFallbacks, hasSecret: Boolean(cfg.secret),
+  } : null;
+}
 
 const IDLE_HISTORY_SCAN_MS = 60_000;
 const WECOM_UPLOAD_TRANSPORT_ERRORS = new Set([
@@ -83,8 +92,8 @@ export class ManagedChannels extends DurableObject<Env> {
 
   /** A slot is immutable and always locked to exactly one transport. */
   setManagedBotScope(slot: string): boolean {
-    if (!botSlotChannel(slot) || !this.ctx.id.equals(this.env.MOBILE.idFromName(slot))) return false;
     if (this.slot) return this.slot === slot;
+    if (!botSlotChannel(slot) || !this.ctx.id.equals(this.env.MOBILE.idFromName(slot))) return false;
     this.store.set("managed-bot-scope", slot);
     this.slot = slot;
     return true;
@@ -93,6 +102,13 @@ export class ManagedChannels extends DurableObject<Env> {
   listManagedBots(): ManagedBot[] {
     if (!this.ctx.id.equals(this.env.MOBILE.idFromName("channels"))) return [];
     return this.store.get<ManagedBot[]>("managed-bot-list") ?? [];
+  }
+
+  /** One watchdog RPC for both primary recovery and the bot registry. */
+  async ensurePrimaryAlarmAndListBots(): Promise<ManagedBot[]> {
+    try { await this.ensureAlarm(); }
+    catch { console.warn(JSON.stringify({ event: "channel_alarm_watchdog_failed" })); }
+    return this.listManagedBots();
   }
 
   claimManagedBot(bot: ManagedBot): "ok" | "duplicate_bot" | "bot_identity_immutable" | "bot_limit_reached" {
@@ -119,6 +135,8 @@ export class ManagedChannels extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
+    const scoped = request.headers.get(BOT_SCOPE_HEADER);
+    if (scoped !== null && !this.setManagedBotScope(scoped)) return json({ error: "invalid_bot_slot" }, 409);
     const path = new URL(request.url).pathname;
     if (["/channel-health", "/admin/channels", "/admin/managed/status", "/managed/push", "/admin/managed/push"].includes(path)) {
       await this.ensureAlarm();
@@ -232,7 +250,11 @@ export class ManagedChannels extends DurableObject<Env> {
       }
     }
     if (request.method === "GET" && path === "/admin/managed/status") {
+      const configurations = { weixin: this.config("weixin"), wecom: this.config("wecom") };
       return json({
+        ...(request.headers.get(ADMIN_EDITOR_HEADER) === "1" ? {
+          editor_configs: { weixin: editorConfig(configurations.weixin), wecom: editorConfig(configurations.wecom) },
+        } : {}),
         runtime_version: "managed-20261124-wecom-upload-retry",
         mode: "native",
         last_alarm_at: this.store.get("last_alarm_at"),
@@ -240,7 +262,7 @@ export class ManagedChannels extends DurableObject<Env> {
         last_pump_error: this.store.get("last_pump_error"),
         connectivity: this.store.get("connectivity"),
         channels: Object.fromEntries((["weixin", "wecom"] as const).map((channel) => {
-          const config = this.config(channel);
+          const config = configurations[channel];
           return [channel, {
             configured: Boolean(config),
             enabled: config?.enabled ?? false,
@@ -323,25 +345,7 @@ export class ManagedChannels extends DurableObject<Env> {
           headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
         });
       }
-      return json({
-        weixin: this.config("weixin") ? {
-          configured: true,
-          enabled: this.config("weixin")!.enabled,
-          account: this.config("weixin")!.account,
-          allowedSenders: this.config("weixin")!.allowedSenders,
-          approvalSenders: this.config("weixin")!.approvalSenders,
-          wecomFallbacks: this.config("weixin")!.wecomFallbacks,
-          hasSecret: Boolean(this.config("weixin")!.secret),
-        } : null,
-        wecom: this.config("wecom") ? {
-          configured: true,
-          enabled: this.config("wecom")!.enabled,
-          account: this.config("wecom")!.account,
-          allowedSenders: this.config("wecom")!.allowedSenders,
-          approvalSenders: this.config("wecom")!.approvalSenders,
-          hasSecret: Boolean(this.config("wecom")!.secret),
-        } : null,
-      });
+      return json({ weixin: editorConfig(this.config("weixin")), wecom: editorConfig(this.config("wecom")) });
     }
     if (request.method === "POST" && path === WEIXIN_PAIRING_PATH && (!this.slot || botSlotChannel(this.slot) === "weixin")) {
       return this.weixinPairing.handle(request, () => this.config("weixin"),
@@ -761,8 +765,8 @@ export class ManagedChannels extends DurableObject<Env> {
   /** 若渠道已启用或有待处理任务但持久化 alarm 丢失（例如配额超限重启后），自动补挂 alarm 自愈。 */
   async ensureAlarm(): Promise<boolean> {
     if (this.env.MANAGED_CHANNELS_ENABLED !== "true") return false;
-    if (!this.config("weixin")?.enabled && !this.config("wecom")?.enabled && !this.active()) return false;
     if (await this.ctx.storage.getAlarm() !== null) return false;
+    if (!this.config("weixin")?.enabled && !this.config("wecom")?.enabled && !this.active()) return false;
     await this.ctx.storage.setAlarm(Date.now() + 1000);
     return true;
   }
@@ -800,13 +804,12 @@ export class ManagedChannels extends DurableObject<Env> {
       } catch (error) { this.healthResult("wecom", failureCode(error)); this.closeWecom(); }
     }
     await this.pump(true);
-    if (this.active()) await this.ctx.storage.setAlarm(Date.now() + 15000);
   }
 
   private active() {
     const diagnostic = this.store.get<Diagnostic>("diagnostic");
     return Boolean(diagnostic && diagnostic.state !== "succeeded" && diagnostic.state !== "failed")
-      || this.ctx.storage.sql.exec<{ count: number }>("SELECT COUNT(*) count FROM tasks WHERE state IN ('queued','submitting','running','unknown')").one().count > 0
+      || this.ctx.storage.sql.exec<{ count: number }>("SELECT 1 FROM tasks WHERE state IN ('queued','submitting','running','unknown') LIMIT 1").toArray().length > 0
       || this.native.needsHistoryCheck();
   }
 
@@ -1105,7 +1108,11 @@ export class ManagedChannels extends DurableObject<Env> {
       await this.deliver();
       loops++;
     } while (loops < 10 && (revision !== this.eventRevision || this.dirtySessions.size > 0 || this.pendingFullScan || this.store.candidate()));
-    if (this.active()) await this.ctx.storage.setAlarm(Date.now() + 15000);
+    if (this.active()) {
+      const deadline = Date.now() + 15000;
+      const alarm = await this.ctx.storage.getAlarm();
+      if (alarm === null || alarm > deadline) await this.ctx.storage.setAlarm(deadline);
+    }
   }
 
   private async diagnostic() {

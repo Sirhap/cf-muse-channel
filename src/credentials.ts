@@ -1,3 +1,4 @@
+import { initializeApprovalTotals } from "./approval-totals";
 import { DurableObject } from "cloudflare:workers";
 import { readGadgetInput, verifyGadget } from "./gadget";
 import { GadgetStore } from "./gadget-store";
@@ -61,6 +62,7 @@ export class MuseCredentials extends DurableObject<Env> {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS credential_state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS approval_decisions (id TEXT PRIMARY KEY, state TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL, started INTEGER NOT NULL, finished INTEGER)");
+    initializeApprovalTotals(ctx.storage);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS approval_notifications (id TEXT PRIMARY KEY, notified_at INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS service_events (kind TEXT PRIMARY KEY, value TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS admin_sessions (hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)");
@@ -891,7 +893,7 @@ export class MuseCredentials extends DurableObject<Env> {
       };
     }
     const localSummary = this.ctx.storage.sql.exec<{ state: string; count: number }>(
-      "SELECT state, COUNT(*) AS count FROM approval_decisions GROUP BY state",
+      "SELECT state,count FROM approval_totals WHERE count>0 ORDER BY state",
     ).toArray();
     const totalAccepted = typeof latest?.total_accepted === "number" ? latest.total_accepted : null;
     const summary = totalAccepted === null
@@ -1042,8 +1044,8 @@ export class MuseCredentials extends DurableObject<Env> {
 
   private localAcceptedCount(): number {
     const row = this.ctx.storage.sql.exec<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM approval_decisions WHERE state='rpc_accepted'",
-    ).one();
+      "SELECT count FROM approval_totals WHERE state='rpc_accepted'",
+    ).toArray()[0];
     return row?.count ?? 0;
   }
 

@@ -1,4 +1,4 @@
-import { MANAGED_BOTS_PATH, managedBotRoute } from "./managed/bots";
+import { BOT_SCOPE_HEADER, MANAGED_BOTS_PATH, managedBotRoute } from "./managed/bots";
 import { handleAdminRoute, isAdminRoute } from "./admin-route";
 import type { AdminSessions } from "./admin-session";
 import { authorized, json, relayKeyForHost, type RelayKeyBindings } from "./http";
@@ -72,34 +72,43 @@ export default {
     return handleRequest(request, env, async (forwarded) => {
       const url = new URL(forwarded.url);
       const path = url.pathname;
+      const clean = forwarded.headers.has(BOT_SCOPE_HEADER) ? new Request(forwarded) : forwarded;
+      if (clean !== forwarded) clean.headers.delete(BOT_SCOPE_HEADER);
       if (path === MANAGED_BOTS_PATH) {
         return json({ bots: await env.MOBILE.getByName("channels").listManagedBots() });
       }
       const bot = managedBotRoute(path);
       if (bot) {
         const stub = env.MOBILE.getByName(bot.slot);
-        if (!await stub.setManagedBotScope(bot.slot)) return json({ error: "invalid_bot_slot" }, 409);
+        // Same canonical path during a rolling deployment; scope is already
+        // persisted on older active bot objects.
         url.pathname = "/admin/managed/" + bot.action;
-        return stub.fetch(new Request(url, forwarded));
+        const scoped = new Request(url, clean);
+        scoped.headers.set(BOT_SCOPE_HEADER, bot.slot);
+        return stub.fetch(scoped);
       }
-      if (path === "/admin/managed/probe-native") return env.MOBILE.getByName("native-verification").fetch(forwarded);
+      if (path === "/admin/managed/probe-native") return env.MOBILE.getByName("native-verification").fetch(clean);
       const managed = path.startsWith("/admin/managed/") || path === "/managed/push" || env.MANAGED_CHANNELS_ENABLED === "true"
         && ["/channel-health", "/admin/channels"].includes(path);
-      return managed ? env.MOBILE.getByName("channels").fetch(forwarded) : coordinator.fetch(forwarded);
+      return managed ? env.MOBILE.getByName("channels").fetch(clean) : coordinator.fetch(clean);
     }, coordinator);
   },
   async scheduled(event: ScheduledController, env: Env): Promise<void> {
     const restoreChannelAlarm = async () => {
       if (env.MANAGED_CHANNELS_ENABLED !== "true" || !env.MOBILE) return;
       const primary = env.MOBILE.getByName("channels");
-      await Promise.all([
-        restoreAlarm(() => primary.ensureAlarm(), "channel_alarm_watchdog_failed"),
-        restoreAlarm(async () => {
-          for (const bot of await primary.listManagedBots()) {
-            await restoreAlarm(() => env.MOBILE.getByName(bot.slot).ensureAlarm(), "managed_bot_alarm_watchdog_failed");
-          }
-        }, "managed_bot_list_watchdog_failed"),
-      ]);
+      await restoreAlarm(async () => {
+        // During rollout, fall back while an older primary object is still active.
+        let bots;
+        try { bots = await primary.ensurePrimaryAlarmAndListBots(); }
+        catch {
+          await restoreAlarm(() => primary.ensureAlarm(), "channel_alarm_watchdog_failed");
+          bots = await primary.listManagedBots();
+        }
+        for (const bot of bots) {
+          await restoreAlarm(() => env.MOBILE.getByName(bot.slot).ensureAlarm(), "managed_bot_alarm_watchdog_failed");
+        }
+      }, "managed_bot_list_watchdog_failed");
     };
     if (event.cron === ALARM_WATCHDOG_CRON) {
       const credentials = env.CREDENTIALS.getByName("primary-account");

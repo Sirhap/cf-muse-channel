@@ -1,5 +1,7 @@
 import type { Channel } from "./protocol";
 
+export const ADMIN_EDITOR_HEADER = "X-Muse-Admin-Editor";
+export const BOT_SCOPE_HEADER = "X-Muse-Internal-Bot-Scope";
 export const MANAGED_BOTS_PATH = "/admin/managed/bots";
 export type ManagedBot = { slot: string; channel: Channel; account: string };
 const slotPattern = /^(weixin|wecom)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

@@ -154,8 +154,7 @@ export const weixinPairingScript = String.raw`
           const form = document.querySelector('form[data-channel="weixin"]');
           if (form) setSecretMaskUI("weixin", false);
         }
-        await refresh();
-        await loadChannelDefaults(true);
+        await refresh(true);
       } else {
         if (["pairing_expired", "pairing_configuration_changed", "channel_configuration_changed"].includes(body.error)) finish();
         status(errors[body.error] || "扫码配置保存失败，请刷新后核对当前状态。", "warning");
