@@ -20,8 +20,9 @@ export function museOwnerKey(owner: MuseOwner): string {
 }
 
 export type MuseTarget = MuseOwner | { account: string };
+export type MuseTransport = "cookie" | "gadget";
 export type OwnedRpc = <T>(
-  operation: (client: MuseRpc, owner: MuseOwner) => Promise<T>,
+  operation: (client: MuseRpc, owner: MuseOwner, transport?: MuseTransport) => Promise<T>,
   target?: MuseTarget,
   excludeAccount?: string,
   channel?: Channel,

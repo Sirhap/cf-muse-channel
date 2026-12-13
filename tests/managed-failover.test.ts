@@ -212,3 +212,53 @@ it("tries the next account after failed Noise handshakes and keeps both VMs of t
     local.closeMuse();
   });
 });
+
+it("uses the actual Gadget connection for live receipts before submitting and does not replay when history is denied", async () => {
+  await runInDurableObject(env.MOBILE.getByName("managed-gadget-live-receipt"), async (_instance, state) => {
+    const session = "gadget-owned-side-chat";
+    const fetch = vi.fn(async () => upstreamSocket({
+      [MUSE_ACCOUNT_HEADER]: PRIMARY_ACCOUNT_ID, [MUSE_VM_HEADER]: "owned-vm", [MUSE_GADGET_HEADER]: "1",
+    }));
+    let heard: ((event: unknown) => void) | undefined;
+    let finish = () => {};
+    const subscribe = vi.fn(async (_path: string, _body: unknown, onEvent: (event: unknown) => void) => {
+      heard = onEvent;
+      await new Promise<void>((resolve) => { finish = resolve; });
+    });
+    const open = vi.fn(async (_path: string, _service: number, _method: string, body: { node_id: string; items: { text: string }[] }) => {
+      expect(heard).toBeDefined();
+      heard?.({ event: "message.user", payload: { session_id: session, message_id: "input-id",
+        display_text: body.items[0].text, metadata: { client_device_id: body.node_id } } });
+      const final = { event: "delta.message_done", payload: { session_id: session, message_id: "reply-id",
+        reply_to_message_id: "input-id", display_text: "verified final" } };
+      heard?.(final); heard?.(final);
+      throw new Error("connection result unknown after a real receipt");
+    });
+    const history = vi.fn(async () => { throw new Error("rpc_http_403"); });
+    vi.spyOn(MuseRpc, "connect").mockImplementation(async (socket) => {
+      socket.accept();
+      return { alive: true, close: () => socket.close(), open, subscribe,
+        call: async (path: string) => path === "/session/start" ? { session_id: session }
+          : path.startsWith("/chat/history") ? history() : { session_id: session, status: "completed" },
+      } as unknown as MuseRpc;
+    });
+    const runtime = new ManagedChannels(state, { ...env, CREDENTIALS: { getByName: () => ({ fetch }) } } as unknown as Env);
+    const local = runtime as unknown as { ingest(input: Incoming): void; pump(scan?: boolean): Promise<void>; deliver(): Promise<void>; closeMuse(): void };
+    vi.spyOn(local, "deliver").mockResolvedValue(undefined);
+    try {
+      local.ingest({ id: "gadget-input", text: "test input", channel: "weixin", account: "bot", chat: "fixture",
+        sender: "fixture", group: false, context: "fixture" });
+      await local.pump(true);
+      await local.pump(true);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(history).toHaveBeenCalledTimes(1);
+      expect(state.storage.sql.exec("SELECT state FROM tasks WHERE message_id='gadget-input'").one()).toEqual({ state: "submitted" });
+      expect(state.storage.sql.exec("SELECT text FROM outbound").toArray()).toEqual([{ text: "verified final" }]);
+      expect(state.storage.sql.exec("SELECT cursor,gadget_history_denied FROM native_sessions").one()).toEqual({
+        cursor: 0, gadget_history_denied: 1,
+      });
+    } finally { finish(); local.closeMuse(); }
+  });
+});

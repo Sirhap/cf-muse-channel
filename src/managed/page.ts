@@ -360,6 +360,7 @@ function renderStatus(d) {
     + " · 排队 " + pendingLen
     + (turns.waiting_input_receipt ? " · 等收件确认 " + turns.waiting_input_receipt : "")
     + (turns.unverified ? " · 近24h待核实 " + turns.unverified : "")
+    + (ns.gadget_history_denied ? " · Gadget 无历史读取权限 " + ns.gadget_history_denied : "")
     + (ns.history_recovery ? " · 历史补查 " + ns.history_recovery : "")
     + (ns.unavailable ? " · 会话不可访问 " + ns.unavailable : "");
 

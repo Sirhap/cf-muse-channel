@@ -1,7 +1,8 @@
-import { NativeTurns, RECENT_TURN_MS } from "./turns";
+import { explicitReplyParent, NativeTurns, RECENT_TURN_MS } from "./turns";
 import { bytesToBase64, downloadAndDecryptInbound, extractOutboundFiles, imageMimeForExtension, inboundMediaKey, MAX_INLINE_IMAGE_BYTES, presentationMedia, writeSandboxFile } from "./media";
 import { MuseOwnerUnavailable, type OwnedRpc, type MuseOwner } from "./muse-owner";
 import { failureCode, object, string, type Incoming } from "./protocol";
+import type { MuseRpc } from "../noise";
 import { channelReply } from "./reply";
 import { ManagedStore, type Task } from "./store";
 
@@ -15,6 +16,7 @@ const PENDING_ASSISTANT_CHECKS = 3;
 const STALE_HISTORY_MS = 60 * 60_000;
 const RECENT_INPUT_MS = 20 * 60_000;
 const MAX_HISTORY_RETRY_MS = 5 * 60_000;
+const GADGET_HISTORY_RETRY_MS = 5 * 60_000;
 const MISSING_HISTORY_RETRY_MS = 30 * 60_000;
 export function isMissingMuseSession(error: unknown): boolean {
   return error instanceof Error && (error.message === "rpc_http_404" || error.message === "rpc_http_410");
@@ -38,6 +40,7 @@ export interface NativeSession extends Record<string, SqlStorageValue> {
   history_more: number;
   history_retry_at: number;
   history_failures: number;
+  gadget_history_denied: number;
 }
 type Commit = <T>(operation: () => T) => T;
 
@@ -48,7 +51,7 @@ export class NativeConversations {
   private runnerChecks = new Map<string, { at: number; running: boolean }>();
 
   constructor(private store: ManagedStore, private rpc: OwnedRpc, private commit: Commit,
-    private watch: (session: string, owner: MuseOwner) => void, private accountIds: () => Promise<string[]>) {
+    private watch: (session: string, owner: MuseOwner, gadgetClient?: MuseRpc) => void, private accountIds: () => Promise<string[]>) {
     store.sql.exec(`CREATE TABLE IF NOT EXISTS native_sessions(
       session TEXT PRIMARY KEY, conversation TEXT NOT NULL, generation INTEGER NOT NULL,
       route TEXT NOT NULL, cursor INTEGER NOT NULL, awaiting INTEGER NOT NULL DEFAULT 1,
@@ -65,6 +68,9 @@ export class NativeConversations {
     }
     if (!columns.some(({ name }) => name === "history_failures")) {
       store.sql.exec("ALTER TABLE native_sessions ADD COLUMN history_failures INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!columns.some(({ name }) => name === "gadget_history_denied")) {
+      store.sql.exec("ALTER TABLE native_sessions ADD COLUMN gadget_history_denied INTEGER NOT NULL DEFAULT 0");
     }
     store.sql.exec(`CREATE TABLE IF NOT EXISTS native_pending_assistant (
       session TEXT NOT NULL, message TEXT NOT NULL, seq INTEGER NOT NULL, checked_at INTEGER NOT NULL DEFAULT 0,
@@ -87,7 +93,15 @@ export class NativeConversations {
     let response: unknown;
     for (;;) {
       try {
-        response = await this.rpc((client) => client.call(this.historyPath(session, limit) + "&after_seq=" + after, 0), owner);
+        response = await this.rpc(async (client, _owner, transport) => {
+          try { return await client.call(this.historyPath(session, limit) + "&after_seq=" + after, 0); }
+          catch (error) {
+            if (transport === "gadget" && error instanceof Error && error.message === "rpc_http_403") {
+              throw new Error("gadget_history_denied");
+            }
+            throw error;
+          }
+        }, owner);
         break;
       } catch (error) {
         if (limit === 1 || !(error instanceof Error) || error.message !== "rpc_body_limit") throw error;
@@ -125,7 +139,8 @@ export class NativeConversations {
   needsHistoryCheck() {
     return this.turns.anyNewWork() || Boolean(this.store.sql.exec(`SELECT 1 FROM native_sessions
       WHERE history_retry_at<=? AND (history_more=1 OR history_retry_at>0)
-      UNION ALL SELECT 1 FROM native_pending_assistant LIMIT 1`, Date.now()).toArray().length);
+      UNION ALL SELECT 1 FROM native_pending_assistant p JOIN native_sessions n ON n.session=p.session
+        WHERE n.gadget_history_denied=0 OR n.history_retry_at<=? LIMIT 1`, Date.now(), Date.now()).toArray().length);
   }
 
   nextHistoryRetry(): number | null {
@@ -288,7 +303,7 @@ export class NativeConversations {
     const streamItems = await this.stageInboundMedia(task, route, owner);
     const device = "cf-managed-" + crypto.randomUUID();
     try {
-      const sent = await this.rpc(async (client) => {
+      const sent = await this.rpc(async (client, _owner, transport) => {
         const claimed = this.commit(() => {
           const changed = this.store.sql.exec("UPDATE tasks SET state='submitting',session=?,baseline=? WHERE id=? AND state='queued' RETURNING id",
             binding.session, binding.cursor, task.id).toArray().length === 1;
@@ -296,11 +311,11 @@ export class NativeConversations {
           this.turns.claim(task, binding.session, device);
           this.store.set("device:" + task.id, device);
           this.store.set("native-input:" + task.id, { sending_at: Date.now() });
-          this.store.sql.exec("UPDATE native_sessions SET route=?,awaiting=1,history_retry_at=0,history_failures=0 WHERE session=?", task.route, binding.session);
+          this.store.sql.exec("UPDATE native_sessions SET route=?,awaiting=1,history_retry_at=CASE WHEN gadget_history_denied=1 THEN history_retry_at ELSE 0 END,history_failures=0 WHERE session=?", task.route, binding.session);
           return true;
         });
         if (!claimed) return false;
-        this.watch(binding.session, owner);
+        this.watch(binding.session, owner, transport === "gadget" ? client : undefined);
         await client.open("/chat/stream", 0, "POST", {
           session_id: binding.session, node_id: device, capabilities: {}, items: streamItems,
         });
@@ -399,6 +414,22 @@ export class NativeConversations {
     const binding = this.session(requested.session) ?? requested;
     const owner = await this.resolveOwner(binding.session);
     if (this.turns.newWork(binding.session)) this.watch(binding.session, owner);
+    if (binding.gadget_history_denied && binding.history_retry_at > Date.now()) return false;
+    try { return await this.collectHistory(binding, owner); }
+    catch (error) {
+      const acl = error instanceof Error && error.message === "gadget_history_denied";
+      if (acl || binding.gadget_history_denied) {
+        // Permission denial isn't missing history or a complete drain. Keep
+        // evidence intact and back off even if a later probe only times out.
+        this.store.sql.exec(`UPDATE native_sessions SET gadget_history_denied=1,history_retry_at=?
+          WHERE session=? AND muse_account=? AND muse_vm=?`, Date.now() + GADGET_HISTORY_RETRY_MS, binding.session, owner.account, owner.vm);
+      }
+      if (!acl) throw error;
+      return false;
+    }
+  }
+
+  private async collectHistory(binding: NativeSession, owner: MuseOwner) {
     const epoch = this.turns.stamp(binding.session);
     const terminalAtStart = this.turns.terminalObserved(binding.session);
     let drained = false;
@@ -447,11 +478,46 @@ export class NativeConversations {
     if (drained && terminalAtStart && !this.store.sql.exec("SELECT 1 FROM native_pending_assistant WHERE session=? LIMIT 1", binding.session).toArray().length) {
       this.commit(() => this.turns.settleDrained(binding.session, epoch));
     }
-    if (binding.history_retry_at || binding.history_failures) {
-      this.store.sql.exec("UPDATE native_sessions SET history_retry_at=0,history_failures=0 WHERE session=? AND route=?",
+    if (binding.history_retry_at || binding.history_failures || binding.gadget_history_denied) {
+      this.store.sql.exec("UPDATE native_sessions SET history_retry_at=0,history_failures=0,gadget_history_denied=0 WHERE session=? AND route=?",
         binding.session, binding.route);
     }
     return produced;
+  }
+
+  /** Device subscriptions do not prove history is complete. Persist only exact
+   * receipts or final outputs linked to a known input on the pinned session. */
+  captureGadgetEvent(session: string, owner: MuseOwner, record: Record<string, unknown>): boolean {
+    const binding = this.session(session);
+    const envelope = object(record.payload);
+    const name = string(record.event);
+    if (!binding || binding.muse_account !== owner.account || binding.muse_vm !== owner.vm
+        || envelope.session_id !== session) return false;
+    const message = object(envelope.message);
+    if (message.session_id !== undefined && message.session_id !== session) return false;
+    const payload = { ...envelope, ...message };
+    const identity = string(payload.message_id) || string(record.message_id);
+    if (!identity) return false;
+    const seq = payload.seq ?? record.seq;
+    const event: HistoryEvent = { event_name: name, message_id: identity, payload,
+      seq: typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0 ? seq : 0 };
+    if (name === "message.user" || name === "delta.message_done" && payload.role === "user") {
+      if (payload.role && payload.role !== "user") return false;
+      event.event_name = "message.user";
+      const candidates = this.receiptInputs(session);
+      return this.commit(() => this.confirmInputs([event], candidates, 0, 0, true));
+    }
+    if (name !== "delta.message_done" && name !== "message.assistant") return false;
+    // A live "done" event is message finality, not turn finality or delivery.
+    if (payload.role && payload.role !== "assistant") return false;
+    if (payload.display_text_ready === false || !(string(payload.display_text) || string(payload.content))) return false;
+    if (name !== "delta.message_done" && !FINAL_ASSISTANT_STATES.has(string(payload.status))) return false;
+    const parent = explicitReplyParent(identity, event);
+    if (!parent || !this.store.sql.exec(`SELECT 1 FROM native_turns WHERE session=? AND muse_message=? AND receipt_seq IS NOT NULL
+      UNION ALL SELECT 1 FROM native_reply_evidence WHERE session=? AND muse_reply=? LIMIT 1`, session,parent,session,parent).toArray().length) return false;
+    event.event_name = "message.assistant";
+    event.payload = { ...payload, status: string(payload.status) || "completed" };
+    return this.commit(() => this.acceptAssistant(binding, owner, identity, event));
   }
 
   private assistantIdentity(event: HistoryEvent) {
@@ -526,13 +592,14 @@ export class NativeConversations {
     return inputs;
   }
 
-  private confirmInputs(events: HistoryEvent[], inputs: Map<string, ReceiptInput>, from: number, through: number) {
+  private confirmInputs(events: HistoryEvent[], inputs: Map<string, ReceiptInput>, from: number, through: number, live = false): boolean {
+    let confirmed = false;
     for (const event of events) {
       if (event.event_name !== "message.user") continue;
       const payload = object(event.payload);
       const device = string(object(payload.metadata).client_device_id) || string(object(payload.chat_context).device_id);
       const input = inputs.get(device);
-      if (!input || event.seq <= input.task.baseline) continue;
+      if (!input || (!live && event.seq <= input.task.baseline)) continue;
       const { task } = input;
       const text = string(payload.display_text);
       if (text !== task.text && payload.content !== task.text && !text.includes(task.text)
@@ -548,12 +615,15 @@ export class NativeConversations {
         this.store.sql.exec("DELETE FROM metadata WHERE key=?", "native-receipt-cursor:" + task.id);
       }
       inputs.delete(device);
+      confirmed = true;
     }
+    if (live) return confirmed; // Subscription seq is not a durable history cursor.
     for (const { task, after } of inputs.values()) {
       if (task.state === "unknown" && after >= from && after < through) {
         this.store.set("native-receipt-cursor:" + task.id, through);
       }
     }
+    return confirmed;
   }
 
   /** Legacy unknown sends may start before the output cursor. Scan that interval without moving the output cursor. */
@@ -567,9 +637,9 @@ export class NativeConversations {
     this.commit(() => this.confirmInputs(events.filter((event) => event.seq <= until), inputs, after, through));
   }
 
-  runnerCheckDue(session: string, now = Date.now()): boolean {
+  runnerCheckDue(session: string, now = Date.now(), minInterval = 15_000): boolean {
     const check = this.runnerChecks.get(session);
-    return !check || !check.running && now - check.at >= 15_000;
+    return !check || !check.running && now - check.at >= minInterval;
   }
 
   /** Observe real Muse state without letting history availability gate it. */

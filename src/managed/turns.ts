@@ -10,6 +10,14 @@ type State = "attempting" | "submitted" | "received" | "unverified" | "settled";
 type Runner = "working" | "terminal" | "unavailable" | "missing";
 type Candidate = Task & { device_id: string };
 
+export function explicitReplyParent(reply: string, event: Record<string, unknown>): string | undefined {
+  const payload = object(event.payload);
+  if (payload.reply_to_message_id === reply || event.reply_to_message_id === reply) return undefined;
+  const parents = Array.from(new Set([payload.reply_to_message_id, payload.parent_message_id,
+    event.reply_to_message_id, event.parent_message_id].map(string).filter((id) => id && id !== reply)));
+  return parents.length === 1 ? parents[0] : undefined;
+}
+
 /** Three independent facts: input receipt, Muse execution and output delivery. */
 export class NativeTurns {
   constructor(private store: ManagedStore, commit: <T>(fn: () => T) => T) {
@@ -87,11 +95,8 @@ export class NativeTurns {
   }
 
   linkReply(session: string, reply: string, event: Record<string,unknown>, replyTaskId: number) {
-    const payload = object(event.payload);
-    const parents = Array.from(new Set([payload.reply_to_message_id, payload.parent_message_id,
-      event.reply_to_message_id, event.parent_message_id].map(string).filter((id) => id && id !== reply)));
-    if (parents.length !== 1) return; // Never infer ancestry from event ordering.
-    const [parent] = parents;
+    const parent = explicitReplyParent(reply, event);
+    if (!parent) return; // Never infer ancestry from event ordering.
     this.store.sql.exec("INSERT OR IGNORE INTO native_reply_parents VALUES (?,?,?,?)", session,reply,parent,replyTaskId);
     this.linkDescendants(session,parent);
   }

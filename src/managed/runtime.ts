@@ -10,7 +10,7 @@ import { isMissingMuseSession, NativeConversations } from "./native";
 import { OutboxRelay } from "./outbox";
 import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER, MUSE_EXCLUDED_ACCOUNTS_HEADER, MUSE_GADGET_HEADER, MUSE_MANAGED_CHANNEL_HEADER,
   MUSE_VM_HEADER, MuseOwnerUnavailable, PRIMARY_ACCOUNT_ID, museOwnerKey,
-  type MuseOwner, type MuseTarget } from "./muse-owner";
+  type MuseOwner, type MuseTarget, type MuseTransport } from "./muse-owner";
 import { readSandboxFile, uploadWecomMedia, uploadWeixinMedia } from "./media";
 import { channelReply } from "./reply";
 import { assertPlatformSuccess, boundedJson, failureCode, object, string, validConfig, WEIXIN_ORIGIN, wecomFallbackTarget, wecomMessage, weixinCall, weixinMessages, type Channel, type ChannelConfig, type FallbackOrigin, type Incoming } from "./protocol";
@@ -43,7 +43,7 @@ interface Diagnostic {
   event_received: boolean;
   owner?: MuseOwner;
 }
-interface MuseConnection { client: MuseRpc; owner: MuseOwner; approvalEvents: boolean; }
+interface MuseConnection { client: MuseRpc; owner: MuseOwner; approvalEvents: boolean; transport: MuseTransport; }
 export class ManagedChannels extends DurableObject<Env> {
   private store: ManagedStore;
   private native: NativeConversations;
@@ -80,7 +80,7 @@ export class ManagedChannels extends DurableObject<Env> {
     this.slot = this.store.get<string>("managed-bot-scope") ?? null;
     this.native = new NativeConversations(this.store, (operation, target, excluded, channel) => this.rpc(operation, target, excluded, channel),
       (operation) => ctx.storage.transactionSync(operation),
-      (session, owner) => ctx.waitUntil(this.watch(session, owner).catch(() => {})),
+      (session, owner, gadgetClient) => ctx.waitUntil(this.watch(session, owner, gadgetClient).catch(() => {})),
       () => this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).managedAccountIds());
     this.outbox = new OutboxRelay(this.store, (operation, target) => this.rpc(operation, target),
       (operation) => ctx.storage.transactionSync(operation),
@@ -285,7 +285,8 @@ export class ManagedChannels extends DurableObject<Env> {
         native_turns: this.native.turns.counts(),
         native_sessions: { ...this.ctx.storage.sql.exec(`SELECT COUNT(*) count,COALESCE(SUM(awaiting),0) legacy_awaiting,
           COALESCE(SUM(muse_account IS NULL),0) owner_unresolved,COALESCE(SUM(history_more),0) history_backlog,
-          COALESCE(SUM(history_retry_at>0),0) history_recovery,
+          COALESCE(SUM(history_retry_at>0 AND gadget_history_denied=0),0) history_recovery,
+          COALESCE(SUM(gadget_history_denied),0) gadget_history_denied,
           (SELECT COUNT(*) FROM native_pending_assistant) pending_assistant,
           (SELECT COUNT(*) FROM native_runner_snapshot WHERE runner='missing') unavailable FROM native_sessions`).one(),
           active: this.native.turns.active() },
@@ -652,7 +653,8 @@ export class ManagedChannels extends DurableObject<Env> {
         continue;
       }
       if (!target) this.reportHandshake(account, true);
-      return { client, owner, approvalEvents: response.headers.get(APPROVAL_EVENTS_HEADER) === "1" };
+      return { client, owner, approvalEvents: response.headers.get(APPROVAL_EVENTS_HEADER) === "1",
+        transport: response.headers.has(MUSE_GADGET_HEADER) ? "gadget" : "cookie" };
     }
   }
 
@@ -726,7 +728,7 @@ export class ManagedChannels extends DurableObject<Env> {
   }
 
   /** Only session creation uses the pool. Other operations reuse an exact account connection. */
-  private async rpc<T>(operation: (client: MuseRpc, owner: MuseOwner) => Promise<T>,
+  private async rpc<T>(operation: (client: MuseRpc, owner: MuseOwner, transport?: MuseTransport) => Promise<T>,
                        target?: MuseTarget,
                        excludeAccount?: string, channel?: Channel): Promise<T> {
     let conn = target && "vm" in target ? this.muse.get(museOwnerKey(target)) : undefined;
@@ -751,7 +753,7 @@ export class ManagedChannels extends DurableObject<Env> {
     if (target && "vm" in target && target.vm !== owner.vm) throw new MuseOwnerUnavailable("muse_owner_mismatch");
     const key = museOwnerKey(owner);
     if (this.muse.get(key) !== conn) throw new MuseOwnerUnavailable("muse_connection_replaced");
-    try { return await operation(client, owner); }
+    try { return await operation(client, owner, conn.transport); }
     catch (error) {
       if (!client.alive) {
         if (this.muse.get(key) === conn) this.muse.delete(key);
@@ -820,7 +822,9 @@ export class ManagedChannels extends DurableObject<Env> {
   private active() {
     const diagnostic = this.store.get<Diagnostic>("diagnostic");
     return Boolean(diagnostic && diagnostic.state !== "succeeded" && diagnostic.state !== "failed")
-      || this.ctx.storage.sql.exec<{ count: number }>("SELECT 1 FROM tasks WHERE state IN ('queued','submitting','running','unknown') LIMIT 1").toArray().length > 0
+      || this.ctx.storage.sql.exec<{ count: number }>(`SELECT 1 FROM tasks t WHERE state IN ('queued','submitting','running','unknown')
+        AND (state!='unknown' OR NOT EXISTS(SELECT 1 FROM native_sessions n
+          WHERE n.session=t.session AND n.gadget_history_denied=1 AND n.history_retry_at>?)) LIMIT 1`, Date.now()).toArray().length > 0
       || this.native.needsHistoryCheck();
   }
 
@@ -991,32 +995,38 @@ export class ManagedChannels extends DurableObject<Env> {
     this.store.complete(task, reply, response?.ok ? "succeeded" : "failed");
   }
 
-  private async watch(session: string, owner: MuseOwner) {
+  private async watch(session: string, owner: MuseOwner, gadgetClient?: MuseRpc) {
     if (this.watching.has(session)) return;
     const attempt = Symbol(session);
     this.watching.set(session, attempt);
     let client: MuseRpc;
-    try { ({ client } = await this.socket(false, owner)); }
+    let transport: MuseTransport;
+    const ownsSocket = !gadgetClient;
+    try {
+      if (gadgetClient) { client = gadgetClient; transport = "gadget"; }
+      else ({ client, transport } = await this.socket(false, owner));
+    }
     catch (error) {
       if (this.watching.get(session) === attempt) this.watching.delete(session);
       throw error;
     }
-    if (this.watching.get(session) !== attempt) { client.close(); return; }
+    if (this.watching.get(session) !== attempt) { if (ownsSocket) client.close(); return; }
     const diagnostic = this.store.get<Diagnostic>("diagnostic");
     const awaiting = this.native.turns.newWork(session);
     const pendingTask = this.ctx.storage.sql.exec<{ count: number }>(
       "SELECT COUNT(*) count FROM tasks WHERE session=? AND state IN ('queued','submitting','running','unknown')", session).one().count > 0;
     if (!awaiting && !pendingTask && !(diagnostic?.session === session && diagnostic.state !== "succeeded")) {
-      this.watching.delete(session); client.close(); return;
+      this.watching.delete(session); if (ownsSocket) client.close(); return;
     }
     this.subscriptions.set(session, client);
     this.ctx.waitUntil(client.subscribe("/chat/subscribe", {
       session_id: session, capabilities: ["chat_cancel", "delta_stream"],
     }, (event) => {
       const record = object(event), payload = object(record.payload);
-      if (payload.session_id !== session) return;
+      if (payload.session_id !== session || this.subscriptions.get(session) !== client) return;
+      const captured = transport === "gadget" && this.native.captureGadgetEvent(session, owner, record);
       // 唤醒已完成的回复及独立返回的媒体。
-      if (["delta.message_done", "delta.presentation", "sessions.updated", "message.assistant"].includes(string(record.event))) {
+      if (captured || ["delta.message_done", "delta.presentation", "sessions.updated", "message.assistant"].includes(string(record.event))) {
         const diagnostic = this.store.get<Diagnostic>("diagnostic");
         if (diagnostic?.session === session) this.store.set("diagnostic", { ...diagnostic, event_received: true });
         this.dirtySessions.add(session);
@@ -1026,7 +1036,7 @@ export class ManagedChannels extends DurableObject<Env> {
     }).catch(() => {}).finally(() => {
       if (this.subscriptions.get(session) === client) this.subscriptions.delete(session);
       if (this.watching.get(session) === attempt) this.watching.delete(session);
-      client.close();
+      if (ownsSocket) client.close();
     }));
   }
 
@@ -1104,8 +1114,8 @@ export class ManagedChannels extends DurableObject<Env> {
           const produced = await this.native.collect(binding);
           this.ctx.storage.sql.exec("DELETE FROM metadata WHERE key=?", "native-error:" + binding.session);
           await this.deliver();
-          if (produced || (this.native.turns.newWork(binding.session) || this.native.turns.lastRunnerWasWorking(binding.session)) && this.native.runnerCheckDue(binding.session)
-              || binding.history_retry_at > 0) {
+          if (produced || (this.native.turns.newWork(binding.session) || this.native.turns.lastRunnerWasWorking(binding.session)) && this.native.runnerCheckDue(binding.session, now, binding.gadget_history_denied ? 60_000 : 15_000)
+              || binding.history_retry_at > 0 && (!binding.gadget_history_denied || binding.history_retry_at <= now)) {
             // A terminal snapshot authorizes a fresh drain, not a guessed reply.
             this.ctx.waitUntil(this.native.refreshActivity(binding).then((terminal) => {
               if (terminal) {
