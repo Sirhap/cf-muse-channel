@@ -34,6 +34,13 @@ function authFetch(last: (url: URL, init?: RequestInit) => Response | Promise<Re
     if (url.pathname === "/api/auth/check") {
       expect(new Headers(init?.headers).get("Cookie")).toBe(bindings.MUSE_COOKIE);
       expect(new Headers(init?.headers).get("Sec-Fetch-Site")).toBe("same-origin");
+      const ua = new Headers(init?.headers).get("User-Agent") ?? "";
+      const chromeMajor = /Chrome\/(\d+)\./.exec(ua)?.[1];
+      expect(chromeMajor).toBeTruthy();
+      expect(new Headers(init?.headers).get("Sec-CH-UA")).toContain(`"Google Chrome";v="${chromeMajor}"`);
+      expect(new Headers(init?.headers).get("Sec-CH-UA-Platform")).toBe('"macOS"');
+      expect(new Headers(init?.headers).get("Sec-CH-UA-Mobile")).toBe("?0");
+      expect(new Headers(init?.headers).get("Accept-Language")).toContain("zh-CN");
       return Response.json({ access_token: "access-secret" });
     }
     if (url.pathname === "/api/hatch/token") {

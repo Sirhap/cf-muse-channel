@@ -5,6 +5,22 @@ import { MANAGED_MUSE_SOCKET, MUSE_VM_HEADER } from "./managed/muse-owner";
 
 const MUSE_ORIGIN = "https://muse.ai";
 const GATEWAY_ORIGIN = "https://hatch.metaaivm.com";
+/**
+ * 浏览器画像单一来源：UA 与 sec-ch-ua 必须同版本，升级 Chrome 时只改这里。
+ * 只对齐请求头层面；TLS 指纹、出口 IP 与页面遥测在 Worker 内无法模拟。
+ */
+const CHROME_MAJOR = "153";
+const BROWSER_UA = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36`;
+const BROWSER_ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9,en;q=0.8";
+
+/** 写入与 BROWSER_UA 同版本的 Client Hints 与语言头。 */
+function applyBrowserProfile(headers: Headers): void {
+  headers.set("User-Agent", BROWSER_UA);
+  headers.set("Accept-Language", BROWSER_ACCEPT_LANGUAGE);
+  headers.set("Sec-CH-UA", `"Chromium";v="${CHROME_MAJOR}", "Google Chrome";v="${CHROME_MAJOR}", "Not-A.Brand";v="99"`);
+  headers.set("Sec-CH-UA-Mobile", "?0");
+  headers.set("Sec-CH-UA-Platform", '"macOS"');
+}
 const MAX_JSON_BYTES = 256 * 1024;
 /** 短效 access_token 内存缓存窗口，减少多连接并发或重连时的重复 auth/check RTT。 */
 const ACCESS_TOKEN_TTL_MS = 45_000;
@@ -437,7 +453,7 @@ export class ProbeError extends Error {
 function museRequestHeaders(cookieHeaderValue: string, extra?: HeadersInit): Headers {
   const headers = new Headers(extra);
   headers.set("Cookie", cookieHeaderValue);
-  headers.set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36");
+  applyBrowserProfile(headers);
   headers.set("Origin", MUSE_ORIGIN);
   headers.set("Referer", `${MUSE_ORIGIN}/`);
   headers.set("Sec-Fetch-Site", "same-origin");
@@ -445,6 +461,7 @@ function museRequestHeaders(cookieHeaderValue: string, extra?: HeadersInit): Hea
   headers.set("Sec-Fetch-Dest", "empty");
   headers.set("Accept", "application/json");
   headers.set("Content-Type", "application/json");
+  headers.set("Priority", "u=1, i");
   return headers;
 }
 
@@ -569,6 +586,13 @@ export async function openNoiseWebSocket(url: URL,
                                          authHeaders: HeadersInit = { Origin: MUSE_ORIGIN }): Promise<Response> {
   const headers = new Headers(authHeaders);
   headers.set("Upgrade", "websocket");
+  // Cookie 路径模拟 muse.ai 页面发起的 WS 升级；Gadget 设备路径带 Authorization 与自有 UA，不套浏览器画像。
+  if (!headers.has("Authorization")) {
+    applyBrowserProfile(headers);
+    headers.set("Sec-Fetch-Site", "cross-site");
+    headers.set("Sec-Fetch-Mode", "websocket");
+    headers.set("Sec-Fetch-Dest", "empty");
+  }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20_000);
   let upstream: Response;
