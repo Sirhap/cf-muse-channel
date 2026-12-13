@@ -139,17 +139,18 @@ describe("微信/企微入站媒体与语音转文字解析 + 沙箱写入", () 
 
       await native.forward(task);
       expect(writes).toHaveLength(1);
-      expect(String(writes[0].path)).toMatch(/^workspace\/cf-inbound-media\/img-msg-1_0\.png$/);
+      const writtenPath = String(writes[0].path);
+      expect(writtenPath).toMatch(/^workspace\/cf-inbound-media\/[a-f0-9]{64}_0\.png$/);
       expect(writes[0].overwrite).toBe(true);
       expect(writes[0].create_parent).toBe(true);
       const sentItems = streamBodies[0].items as Array<Record<string, unknown>>;
       const sentText = String(sentItems[0].text);
       expect(sentText).toContain("看看图片内容");
-      expect(sentText).toContain("/home/hatch/workspace/cf-inbound-media/img-msg-1_0.png");
+      expect(sentText).toContain("/home/hatch/" + writtenPath);
       expect(sentItems[1]).toMatchObject({
         type: "image",
         mime_type: "image/png",
-        filename: "img-msg-1_0.png",
+        filename: writtenPath.split("/").at(-1),
         data_base64: expect.any(String),
       });
     });
@@ -186,7 +187,7 @@ describe("出站媒体发送与微信 context_token 失效/缺失自动企微兜
         vi.spyOn(internal, "ensureWecom").mockResolvedValue();
         vi.spyOn(internal, "rpc").mockImplementation(async (op) => op({
           call: async () => ({ kind: "file", size: bytes.length }),
-          raw: async () => ({ status: 206, body: bytes }),
+          raw: async () => ({ status: 206, body: bytes, headers: new Headers({ "Content-Range": "bytes 0-" + (bytes.length - 1) + "/" + bytes.length }) }),
         } as unknown as MuseRpc));
         vi.spyOn(internal, "frame").mockImplementation(async (frame) => {
           const body = frame.body as Record<string, unknown>;
@@ -278,7 +279,7 @@ describe("出站媒体发送与微信 context_token 失效/缺失自动企微兜
             if (path === "/fs/stat") return { kind: "file", size: pngBytes.length };
             return {};
           },
-          raw: async () => ({ status: 206, body: pngBytes }),
+          raw: async () => ({ status: 206, body: pngBytes, headers: new Headers({ "Content-Range": "bytes 0-" + (pngBytes.length - 1) + "/" + pngBytes.length }) }),
         } as unknown as MuseRpc;
         return op(fakeRpc);
       });
@@ -336,7 +337,7 @@ describe("出站媒体发送与微信 context_token 失效/缺失自动企微兜
       } as unknown as MuseRpc;
       const relay = new OutboxRelay(store, (op) => op(fakeRpc, { account: "primary-account", vm: "fixture-vm" }), (op) => state.storage.transactionSync(op), (c, a, ch, g) => native.latestRoute(c, a, ch, g));
       const cfgs = {
-        weixin: { enabled: true, account: "wx", secret: "s", allowedSenders: ["alice"] },
+        weixin: { enabled: true, account: "wx", secret: "s", allowedSenders: ["alice"], wecomFallbacks: [{ weixinChat: "alice", wecomAccount: "wc", wecomChat: "alice" }] },
         wecom: { enabled: true, account: "wc", secret: "s", allowedSenders: ["alice"] },
       };
       await relay.sync(cfgs); // 初始高水位 = 0
@@ -364,6 +365,7 @@ describe("出站媒体发送与微信 context_token 失效/缺失自动企微兜
       const store = new ManagedStore(state.storage.sql);
       state.storage.sql.exec("INSERT INTO config VALUES ('weixin',?)", JSON.stringify({
         enabled: true, account: "wx", secret: "s", allowedSenders: ["alice"],
+        wecomFallbacks: [{ weixinChat: "alice", wecomAccount: "wc", wecomChat: "alice" }],
       }));
       state.storage.sql.exec("INSERT INTO config VALUES ('wecom',?)", JSON.stringify({
         enabled: true, account: "wc", secret: "s", allowedSenders: ["alice"],

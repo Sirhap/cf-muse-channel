@@ -1,7 +1,12 @@
+import { botAdminStyles } from "./bot-admin-styles";
+import { botSlotChannel, MANAGED_BOTS_PATH } from "./bots";
 import { icon } from "../admin-page";
 import { adminStyles } from "../admin-styles";
+import { weixinPairingPanel, weixinPairingStyle, weixinPairingScript } from "./weixin-pairing-ui";
 
-export function managedPage(local = false) {
+export function managedPage(local = false, bot?: { slot: string }) {
+  const scope = bot ? botSlotChannel(bot.slot) : null;
+  const apiBase = scope ? MANAGED_BOTS_PATH + "/" + bot!.slot : "/admin/managed";
   const nonce = crypto.randomUUID();
   return new Response(`<!doctype html>
 <html lang="zh-CN">
@@ -9,7 +14,7 @@ export function managedPage(local = false) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CF 渠道托管 · Muse Relay</title>
-<style nonce="${nonce}">${adminStyles}</style>
+<style nonce="${nonce}">${adminStyles}${weixinPairingStyle}${botAdminStyles}</style>
 </head>
 <body data-authenticated="true">
 <div class="shell">
@@ -34,17 +39,40 @@ export function managedPage(local = false) {
     </div>
 
     <header class="heading">
-      <h1>CF 渠道托管</h1>
-      <p>微信 / 企业微信双向文字与 6MB 媒体原生托管、Outbox 定时推送与网关诊断</p>
+      <h1>${scope ? (scope === "weixin" ? "微信机器人" : "企业微信机器人") : "CF 渠道托管"}</h1>
+      <p>${scope ? "此机器人拥有独立的凭证、白名单和会话。自动 Outbox 和跨渠道兜底仍由默认渠道处理。"
+        : "微信 / 企业微信双向文字与 6MB 媒体原生托管、Outbox 定时推送与网关诊断"}</p>
     </header>
 
+    ${scope ? '<p><a class="secondary btn-sm link-btn" href="/admin/managed">← 返回所有渠道</a></p>' : `
+      <section class="panel overview bot-directory" aria-labelledby="bots-title">
+        <div class="panel-heading">
+          <div>
+            <span class="bot-directory__eyebrow">CHANNEL ACCOUNTS</span>
+            <h2 id="bots-title">机器人账号</h2>
+            <p class="bot-directory__intro">每个账号单独管理凭证和白名单，新增不会覆盖默认渠道。</p>
+          </div>
+        </div>
+        <div class="bot-platforms">
+          ${(["weixin","wecom"] as const).map((kind) => `<article class="bot-platform bot-platform--${kind}">
+            <div class="bot-platform__header">
+              <h3 class="bot-platform__heading"><span class="bot-platform__glyph">${icon(kind === "weixin" ? "wechat" : "wecom")}</span>${kind === "weixin" ? "微信" : "企业微信"}</h3>
+              <button class="bot-platform__add" type="button" data-add-bot="${kind}">${kind === "weixin" ? "＋ 添加微信授权" : "＋ 添加企微机器人"}</button>
+            </div>
+            <ul class="bot-platform__list" id="bot-list-${kind}">
+              <li><a class="bot-platform__row" href="#title-${kind}"><span class="bot-platform__name" id="default-bot-${kind}">默认机器人</span><span class="bot-platform__route"><span class="bot-platform__type">默认</span><span aria-hidden="true">↘</span></span></a></li>
+            </ul>
+          </article>`).join("")}
+        </div>
+        <p id="bot-directory-status" class="bot-platform__empty" role="status"></p>
+      </section>`}
     <section class="metrics metrics-4" aria-label="托管渠道核心指标">
-      <article class="panel metric">
+      <article class="panel metric ${scope === "wecom" ? "bot-scope-hidden" : ""}">
         <div class="metric-label">微信网关</div>
         <div class="metric-value"><span id="wx-metric-state">查询中</span></div>
         <div class="metric-note" id="wx-metric-note">等待读取状态</div>
       </article>
-      <article class="panel metric">
+      <article class="panel metric ${scope === "weixin" ? "bot-scope-hidden" : ""}">
         <div class="metric-label">企业微信网关</div>
         <div class="metric-value"><span id="wc-metric-state">查询中</span></div>
         <div class="metric-note" id="wc-metric-note">等待读取状态</div>
@@ -54,7 +82,7 @@ export function managedPage(local = false) {
         <div class="metric-value metric-time" id="session-metric">—</div>
         <div class="metric-note" id="queue-metric-note">等待读取队列</div>
       </article>
-      <article class="panel metric">
+      <article class="panel metric ${scope ? "bot-scope-hidden" : ""}">
         <div class="metric-label">Outbox 增量偏移</div>
         <div class="metric-value metric-time" id="outbox-metric">—</div>
         <div class="metric-note" id="runtime-metric-note">text+media</div>
@@ -78,7 +106,7 @@ export function managedPage(local = false) {
     </section>
 
     <div class="grid-2">
-      ${(["weixin", "wecom"] as const).map((channel) => `<section class="panel editor" aria-labelledby="title-${channel}">
+      ${(["weixin", "wecom"] as const).map((channel) => `<section class="panel editor ${scope && scope !== channel ? "bot-scope-hidden" : ""}" aria-labelledby="title-${channel}">
         <div class="panel-heading">
           <h2 id="title-${channel}">${channel === "weixin" ? icon("wechat") + " 微信渠道" : icon("wecom") + " 企业微信渠道"}</h2>
           <div class="account-actions">
@@ -87,20 +115,23 @@ export function managedPage(local = false) {
           </div>
         </div>
         <p class="muted" id="meta-${channel}">正在读取渠道状态…</p>
-        <details class="config-details" id="details-${channel}">
+        ${channel === "weixin" ? weixinPairingPanel : ""}
+        <details class="config-details managed-reveal" id="details-${channel}">
           <summary id="summary-${channel}">展开修改凭证与发送者白名单</summary>
           <form data-channel="${channel}" autocomplete="off">
             <label>${channel === "weixin" ? "机器人账号（可选，默认 weixin-bot）" : "机器人账号"}<input name="account" ${channel === "weixin" ? "" : "required"} maxlength="512" placeholder="${channel === "weixin" ? "留空默认 weixin-bot（或填 ilink_bot_id）" : "企业微信 aibot_id"}"></label>
             <label>${channel === "weixin" ? "iLink Bot Token" : "机器人 Secret"}
               <div class="secret-field">
                 <input name="secret" type="password" required maxlength="16384" autocomplete="new-password" placeholder="首次配置需填写；已配置时默认加密展示">
-                <button class="secret-eye-btn" type="button" data-secret-eye="${channel}" aria-label="显示或隐藏密钥" aria-pressed="false" title="显示密钥">
+                <button class="secret-eye-btn" type="button" data-secret-eye="${channel}" aria-controls="stored-secret-${channel}" aria-label="显示或隐藏密钥" aria-pressed="false" title="显示密钥">
                   <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
                 </button>
               </div>
             </label>
+            <code class="stored-secret-preview" id="stored-secret-${channel}" hidden></code>
             <label>允许的发送者 ID<textarea name="senders" required placeholder="每行一个发送者 ID（保存后默认回显）"></textarea></label>
             <label>手动审批人员 ID<textarea name="approvers" placeholder="填写上方名单中的发送者 ID，每行一个"></textarea><span class="muted">这些人员可在私聊中发送 /approvals 和 /approve。</span></label>
+            ${channel === "weixin" && !scope ? '<label>企微兜底的收件人绑定（可选）<textarea name="fallbacks" placeholder="每行：微信 ID  企业微信机器人 ID  企业微信收件人 ID"></textarea><span class="muted">只给同一位接收人建立绑定；留空不跨渠道转发。</span></label>' : ""}
             <label class="toggle"><input name="enabled" type="checkbox" checked>保存后立即启用此渠道</label>
             <div class="actions">
               <button class="primary" type="submit">保存配置</button>
@@ -114,7 +145,7 @@ export function managedPage(local = false) {
     <section class="panel editor section-block" aria-labelledby="push-title">
       <div class="panel-heading">
         <h2 id="push-title">主动消息推送 / 渠道测试台</h2>
-        <p>向已认证的白名单会话主动推送通知或测试沙盒媒体回发（支持微信优先、无令牌自动企微兜底）。</p>
+        <p>${scope ? "向此机器人的白名单会话发送测试消息，不会转到其他机器人。" : "向已认证的白名单会话主动推送通知或测试沙盒媒体回发（支持微信优先、无令牌自动企微兜底）。"}</p>
       </div>
       <form id="push-form" autocomplete="off">
         <div class="inline-fields">
@@ -126,7 +157,7 @@ export function managedPage(local = false) {
             </select>
           </label>
           <label>指定目标会话 ID（可选）
-            <input name="chat" maxlength="512" placeholder="留空则自动选择最近活跃会话或白名单首位">
+            <input name="chat" maxlength="512" placeholder="留空自动选择；同一 ID 在两个渠道存在时需指定渠道">
           </label>
         </div>
         <label>消息内容（支持独占一行的 <code>[[FILE:workspace/...]]</code> 沙盒文件指令）
@@ -166,7 +197,7 @@ export function managedPage(local = false) {
       </section>
     </div>
 
-    <footer class="footer"><span>${icon("lock")}渠道密钥仅存储于 DO SQLite，从不向前端回显</span><span>所有时间均为北京时间</span></footer>
+    <footer class="footer"><span>${icon("lock")}渠道密钥默认遮盖，仅在管理员主动查看时只读显示</span><span>所有时间均为北京时间</span></footer>
   </main>
 </div>
 <script nonce="${nonce}">
@@ -184,6 +215,17 @@ const fmtShortTime = (ms) => typeof ms === "number" && Number.isFinite(ms)
 const fmtBytes = (b) => typeof b === "number" && b > 0
   ? (b >= 1048576 ? (b / 1048576).toFixed(2) + " MiB" : (b / 1024).toFixed(1) + " KiB") : "0 B";
 
+const apiBase = ${JSON.stringify(apiBase)};
+const botScope = ${JSON.stringify(scope)};
+const saveErrors = {
+  duplicate_bot: "这个机器人已经配置，请返回账号列表编辑它。",
+  bot_identity_immutable: "不能在当前配置里换成另一个机器人。请返回账号列表，使用「添加」创建独立配置。",
+  bot_limit_reached: "已达到此渠道的机器人上限（20 个附加机器人）。",
+  fallback_requires_default_channels: "跨渠道兜底只适用于默认渠道。",
+  channel_configuration_changed: "配置已被其他操作更新，请刷新后重试。",
+};
+const apiPath = (action) => apiBase + "/" + action;
+
 let latestStatus = null;
 const dirtyForms = { weixin: false, wecom: false };
 const secretMaskTimers = { weixin: null, wecom: null };
@@ -198,12 +240,18 @@ function showBanner(el, text, tone = "") {
   el.hidden = !text;
 }
 
-function setSecretMaskUI(ch, visible) {
+function setSecretMaskUI(ch, visible, savedSecret = "") {
   const form = document.querySelector('form[data-channel="' + ch + '"]');
   const eyeBtn = document.querySelector('[data-secret-eye="' + ch + '"]');
   const secretInput = form?.elements.secret;
   if (!secretInput || !eyeBtn) return;
-  secretInput.type = visible ? "text" : "password";
+  const preview = byId("stored-secret-" + ch);
+  if (preview) {
+    preview.textContent = visible ? savedSecret : "";
+    preview.hidden = !visible || !savedSecret;
+  }
+  // Displaying the stored value is independent of the editable form and POST payload.
+  secretInput.type = visible && !savedSecret ? "text" : "password";
   eyeBtn.innerHTML = visible ? EYE_CLOSED_SVG : EYE_OPEN_SVG;
   eyeBtn.setAttribute("aria-pressed", visible ? "true" : "false");
   eyeBtn.title = visible ? "隐藏密钥" : "显示密钥";
@@ -218,7 +266,7 @@ function applyChannelFormDefaults(ch, cfg, configured) {
     secretInput.placeholder = configured
       ? "已保存密钥（点右侧小眼查看，或直接改写）"
       : "首次配置需填入密钥";
-    if (configured && !dirtyForms[ch] && secretInput.type === "password" && secretInput.dataset.loaded !== "true") {
+    if (configured && !dirtyForms[ch] && secretInput.type === "password") {
       secretInput.value = MASKED_SENTINEL;
       secretInput.dataset.masked = "true";
     }
@@ -227,13 +275,15 @@ function applyChannelFormDefaults(ch, cfg, configured) {
   if (typeof cfg.account === "string") form.elements.account.value = cfg.account;
   if (Array.isArray(cfg.allowedSenders)) form.elements.senders.value = cfg.allowedSenders.join("\\n");
   form.elements.approvers.value = Array.isArray(cfg.approvalSenders) ? cfg.approvalSenders.join("\\n") : "";
+  if (form.elements.fallbacks) form.elements.fallbacks.value = Array.isArray(cfg.wecomFallbacks)
+    ? cfg.wecomFallbacks.map((rule) => [rule.weixinChat, rule.wecomAccount, rule.wecomChat].join(" ")).join("\\n") : "";
   if (typeof cfg.enabled === "boolean") form.elements.enabled.checked = cfg.enabled;
 }
 
 async function loadChannelDefaults(force = false) {
   if (!force && dirtyForms.weixin && dirtyForms.wecom) return;
   try {
-    const r = await fetch("/admin/managed/reveal", {
+    const r = await fetch(apiPath("reveal"), {
       method: "POST", cache: "no-store", credentials: "same-origin"
     });
     if (r.status === 401 || !r.ok) return;
@@ -241,6 +291,8 @@ async function loadChannelDefaults(force = false) {
     for (const ch of ["weixin", "wecom"]) {
       const cfg = data[ch];
       applyChannelFormDefaults(ch, cfg, Boolean(cfg?.configured));
+      const defaultBot = byId("default-bot-" + ch);
+      if (defaultBot) defaultBot.textContent = cfg?.account || "默认机器人（未配置）";
       if (cfg?.account) {
         const metaEl = byId("meta-" + ch);
         const curText = metaEl?.textContent || "";
@@ -251,6 +303,8 @@ async function loadChannelDefaults(force = false) {
     }
   } catch { /* ignore reveal failure */ }
 }
+
+const openedChannelConfigs = new Set();
 
 function renderStatus(d) {
   latestStatus = d;
@@ -275,6 +329,13 @@ function renderStatus(d) {
         + (info.last_ok ? " · 最近通信 " + fmtTime(info.last_ok) : "")
         + (info.error ? " · 错误：" + info.error : ""));
 
+    const details = byId("details-" + ch);
+    if (!openedChannelConfigs.has(ch) && typeof info.configured === "boolean") {
+      details.open = true;
+      openedChannelConfigs.add(ch);
+    }
+
+    if (ch === "weixin") byId("wx-qr-start").textContent = info.configured ? "重新授权" : "添加授权";
     const toggleBtn = byId("toggle-" + ch);
     if (info.configured) {
       toggleBtn.hidden = false;
@@ -282,7 +343,6 @@ function renderStatus(d) {
       toggleBtn.dataset.nextEnabled = info.enabled ? "false" : "true";
     } else {
       toggleBtn.hidden = true;
-      byId("details-" + ch).open = true;
     }
   }
 
@@ -366,7 +426,7 @@ function renderStatus(d) {
         actionCell.appendChild(errSpan);
       }
       const linkedTask = taskMap.get(row.task_id);
-      if (row.state === "unknown" && linkedTask?.message_id) {
+      if (row.state === "unknown" && row.confirmable && linkedTask?.message_id) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "secondary btn-sm";
@@ -383,7 +443,7 @@ function renderStatus(d) {
 
 async function refresh() {
   try {
-    const r = await fetch("/admin/managed/status", { cache: "no-store", credentials: "same-origin" });
+    const r = await fetch(apiPath("status"), { cache: "no-store", credentials: "same-origin" });
     if (r.status === 401) { location.assign("/admin/login"); return; }
     if (!r.ok) { showBanner(byId("ops-feedback"), "状态读取失败（HTTP " + r.status + "）", "warning"); return; }
     const statusData = await r.json();
@@ -397,7 +457,7 @@ async function refresh() {
 async function confirmDelivery(taskId, messageId, btn) {
   btn.disabled = true;
   try {
-    const r = await fetch("/admin/managed/confirm-delivery", {
+    const r = await fetch(apiPath("confirm-delivery"), {
       method: "POST", credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ task_id: taskId, message_id: messageId, received: true })
@@ -407,7 +467,7 @@ async function confirmDelivery(taskId, messageId, btn) {
       showBanner(byId("ops-feedback"), "已确认任务 #" + taskId + " 的回复送达。", "good");
       await refresh();
     } else {
-      showBanner(byId("ops-feedback"), "无法确认该投递（可能超过单气泡长度或状态已变更）。", "warning");
+      showBanner(byId("ops-feedback"), "只能确认一条不含附件的短文本回执；请检查投递状态。", "warning");
     }
   } catch {
     showBanner(byId("ops-feedback"), "确认请求失败，请稍后重试。", "warning");
@@ -422,7 +482,7 @@ for (const btn of document.querySelectorAll("[data-toggle]")) {
     const enabled = btn.dataset.nextEnabled === "true";
     btn.disabled = true;
     try {
-      const r = await fetch("/admin/managed/toggle", {
+      const r = await fetch(apiPath("toggle"), {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ channel, enabled })
@@ -448,15 +508,15 @@ for (const eyeBtn of document.querySelectorAll("[data-secret-eye]")) {
     const form = document.querySelector('form[data-channel="' + ch + '"]');
     const secretInput = form?.elements.secret;
     if (!secretInput) return;
-    if (secretInput.type === "text") {
+    if (eyeBtn.getAttribute("aria-pressed") === "true") {
       clearTimeout(secretMaskTimers[ch]);
       setSecretMaskUI(ch, false);
       return;
     }
-    if (secretInput.dataset.masked === "true") {
+    if (secretInput.dataset.masked === "true" || (!secretInput.value && !secretInput.required)) {
       eyeBtn.disabled = true;
       try {
-        const r = await fetch("/admin/managed/reveal", {
+        const r = await fetch(apiPath("reveal"), {
           method: "POST", cache: "no-store", credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ channel: ch, revealSecret: true })
@@ -467,19 +527,20 @@ for (const eyeBtn of document.querySelectorAll("[data-secret-eye]")) {
           return;
         }
         const data = await r.json();
-        if (typeof data.secret === "string") {
-          secretInput.value = data.secret;
-          delete secretInput.dataset.masked;
-          secretInput.dataset.loaded = "true";
+        if (typeof data.secret !== "string" || !data.secret) {
+          showBanner(form.querySelector("output"), "已保存密钥不可读取。", "warning");
+          return;
         }
+        setSecretMaskUI(ch, true, data.secret);
       } catch {
         showBanner(form.querySelector("output"), "读取密钥请求失败，请稍后重试。", "warning");
         return;
       } finally {
         eyeBtn.disabled = false;
       }
+    } else {
+      setSecretMaskUI(ch, true);
     }
-    setSecretMaskUI(ch, true);
     clearTimeout(secretMaskTimers[ch]);
     secretMaskTimers[ch] = setTimeout(() => setSecretMaskUI(ch, false), 60000);
   });
@@ -490,6 +551,7 @@ for (const form of document.querySelectorAll("form[data-channel]")) {
   const secretInput = form.elements.secret;
   if (secretInput) {
     secretInput.addEventListener("beforeinput", () => {
+      if (byId("stored-secret-" + ch)?.hidden === false) setSecretMaskUI(ch, false);
       if (secretInput.dataset.masked === "true") {
         secretInput.value = "";
         delete secretInput.dataset.masked;
@@ -521,19 +583,27 @@ for (const form of document.querySelectorAll("form[data-channel]")) {
         approvalSenders: form.elements.approvers.value.split(/\\s+/).filter(Boolean),
         enabled: form.elements.enabled.checked
       };
-      const r = await fetch("/admin/managed/" + ch, {
+      if (form.elements.fallbacks) {
+        const pairs = form.elements.fallbacks.value.split(/\\r?\\n/).map((line) => line.trim()).filter(Boolean).map((line) => line.split(/\\s+/));
+        if (pairs.some((parts) => parts.length !== 3)) {
+          showBanner(output, "每条企微兜底绑定应包含三个 ID：微信收件人、企微机器人、企微收件人。", "warning");
+          return;
+        }
+        body.wecomFallbacks = pairs.map(([weixinChat, wecomAccount, wecomChat]) => ({ weixinChat, wecomAccount, wecomChat }));
+      }
+      const r = await fetch(apiPath(ch), {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body)
       });
       if (r.status === 401) { location.assign("/admin/login"); return; }
-      const msg = r.ok ? "配置已保存并生效。"
-        : r.status === 409 ? "存在正在处理的任务或当前实例未开放托管，请等任务完成后再替换密钥。"
-        : "配置保存失败，请检查输入格式，并确认审批人员都在允许的发送者名单内。";
+      const responseBody = await r.json().catch(() => ({}));
+      const msg = r.ok ? "配置已保存。"
+        : saveErrors[responseBody.error] || (r.status === 409 ? "存在正在处理的任务或当前实例未开放托管，请等任务完成后再替换密钥。"
+        : "配置保存失败，请检查输入格式，并确认审批人员都在允许的发送者名单内。");
       showBanner(output, msg, r.ok ? "good" : "warning");
       if (r.ok) {
         dirtyForms[ch] = false;
-        delete form.elements.secret.dataset.loaded;
         setSecretMaskUI(ch, false);
         form.elements.secret.value = MASKED_SENTINEL;
         form.elements.secret.dataset.masked = "true";
@@ -553,7 +623,7 @@ byId("wake-btn").addEventListener("click", async () => {
   btn.disabled = true;
   showBanner(byId("ops-feedback"), "正在唤醒托管调度器并增量扫描会话与 Outbox…");
   try {
-    const r = await fetch("/admin/managed/wake", { method: "POST", credentials: "same-origin" });
+    const r = await fetch(apiPath("wake"), { method: "POST", credentials: "same-origin" });
     if (r.status === 401) { location.assign("/admin/login"); return; }
     if (r.ok) {
       showBanner(byId("ops-feedback"), "已完成全量会话对账与 Outbox 增量同步。", "good");
@@ -573,7 +643,7 @@ byId("conn-btn").addEventListener("click", async () => {
   btn.disabled = true;
   showBanner(byId("ops-feedback"), "正在探测微信 iLink 网关与企业微信长连接网关…");
   try {
-    const r = await fetch("/admin/managed/connectivity", { method: "POST", credentials: "same-origin" });
+    const r = await fetch(apiPath("connectivity"), { method: "POST", credentials: "same-origin" });
     if (r.status === 401) { location.assign("/admin/login"); return; }
     const d = await r.json();
     if (r.ok) {
@@ -604,7 +674,7 @@ pushForm.addEventListener("submit", async (e) => {
     const payload = { channel: pushForm.elements.channel.value, text };
     const chat = pushForm.elements.chat.value.trim();
     if (chat) payload.chat = chat;
-    const r = await fetch("/admin/managed/push", {
+    const r = await fetch(apiPath("push"), {
       method: "POST", credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
@@ -616,7 +686,7 @@ pushForm.addEventListener("submit", async (e) => {
       pushForm.elements.text.value = "";
       setTimeout(() => void refresh(), 800);
     } else {
-      showBanner(out, "推送未成功：" + (d.error ?? ("HTTP " + r.status)), "warning");
+      showBanner(out, d.error === "explicit_channel_required" ? "此收件人 ID 在两个渠道都存在，请明确选择微信或企业微信。" : "推送未成功：" + (d.error ?? ("HTTP " + r.status)), "warning");
     }
   } catch {
     showBanner(out, "推送请求异常，请刷新状态确认是否已入队。", "warning");
@@ -631,8 +701,53 @@ byId("push-clear").addEventListener("click", () => {
   pushForm.elements.text.focus();
 });
 
-byId("refresh").addEventListener("click", () => void refresh());
+for (const button of document.querySelectorAll("[data-add-bot]")) {
+  button.addEventListener("click", () => {
+    location.assign("/admin/managed/bots/" + button.dataset.addBot + "-" + crypto.randomUUID());
+  });
+}
+async function loadExtraBots() {
+  const status = byId("bot-directory-status");
+  if (!status) return;
+  try {
+    const r = await fetch("/admin/managed/bots", { cache: "no-store", credentials: "same-origin" });
+    if (!r.ok) throw Error("list");
+    const { bots } = await r.json();
+    for (const kind of ["weixin","wecom"]) {
+      const list = byId("bot-list-" + kind);
+      const rows = bots.filter((bot) => bot.channel === kind);
+      const rendered = rows.map((bot) => {
+        const item = document.createElement("li");
+        item.dataset.additionalBot = "true";
+        const link = document.createElement("a");
+        link.className = "bot-platform__row";
+        link.href = "/admin/managed/bots/" + encodeURIComponent(bot.slot);
+        const name = document.createElement("span");
+        name.className = "bot-platform__name";
+        name.textContent = bot.account;
+        link.setAttribute("aria-label", "管理" + (kind === "weixin" ? "微信" : "企微") + "机器人 " + bot.account);
+        const route = document.createElement("span");
+        route.className = "bot-platform__route";
+        route.textContent = "管理 →";
+        link.append(name, route);
+        item.append(link);
+        return item;
+      });
+      for (const old of list.querySelectorAll("[data-additional-bot]")) old.remove();
+      list.append(...rendered);
+    }
+    status.textContent = bots.length === 0 ? "暂无附加机器人，点击对应渠道的添加按钮即可配置。" : "";
+  } catch { status.textContent = "暂无法读取附加机器人列表。"; }
+}
+if (botScope) {
+  const pushSelect = pushForm.elements.channel;
+  pushSelect.value = botScope;
+  for (const option of pushSelect.options) if (option.value !== botScope) option.hidden = true;
+}
+byId("refresh").addEventListener("click", () => { void refresh(); void loadExtraBots(); });
+void loadExtraBots();
 void refresh();
+${weixinPairingScript}
 setInterval(() => { if (!document.hidden) void refresh(); }, 20000);
 </script>
 </body>
@@ -643,7 +758,7 @@ setInterval(() => { if (!document.hidden) void refresh(); }, 20000);
       "Referrer-Policy": "same-origin",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
-      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`,
+      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; img-src data:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`,
     },
   });
 }

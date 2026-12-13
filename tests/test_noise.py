@@ -31,7 +31,7 @@ class NoisePeer:
     def close(self):
         self.closed = True
 
-    def recv(self):
+    def recv(self, *, timeout=None):
         if not self.queue:
             raise ConnectionError("No queued peer frame")
         return self.queue.popleft(), 0

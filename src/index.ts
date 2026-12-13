@@ -1,3 +1,4 @@
+import { MANAGED_BOTS_PATH, managedBotRoute } from "./managed/bots";
 import { handleAdminRoute, isAdminRoute } from "./admin-route";
 import type { AdminSessions } from "./admin-session";
 import { authorized, json, relayKeyForHost, type RelayKeyBindings } from "./http";
@@ -68,8 +69,19 @@ async function restoreAlarm(check: () => Promise<unknown>, failureEvent: string)
 export default {
   fetch(request: Request, env: Env): Promise<Response> {
     const coordinator = env.CREDENTIALS.getByName("primary-account");
-    return handleRequest(request, env, (forwarded) => {
-      const path = new URL(forwarded.url).pathname;
+    return handleRequest(request, env, async (forwarded) => {
+      const url = new URL(forwarded.url);
+      const path = url.pathname;
+      if (path === MANAGED_BOTS_PATH) {
+        return json({ bots: await env.MOBILE.getByName("channels").listManagedBots() });
+      }
+      const bot = managedBotRoute(path);
+      if (bot) {
+        const stub = env.MOBILE.getByName(bot.slot);
+        if (!await stub.setManagedBotScope(bot.slot)) return json({ error: "invalid_bot_slot" }, 409);
+        url.pathname = "/admin/managed/" + bot.action;
+        return stub.fetch(new Request(url, forwarded));
+      }
       if (path === "/admin/managed/probe-native") return env.MOBILE.getByName("native-verification").fetch(forwarded);
       const managed = path.startsWith("/admin/managed/") || path === "/managed/push" || env.MANAGED_CHANNELS_ENABLED === "true"
         && ["/channel-health", "/admin/channels"].includes(path);
@@ -77,9 +89,18 @@ export default {
     }, coordinator);
   },
   async scheduled(event: ScheduledController, env: Env): Promise<void> {
-    const restoreChannelAlarm = () => env.MANAGED_CHANNELS_ENABLED === "true" && env.MOBILE
-      ? restoreAlarm(() => env.MOBILE.getByName("channels").ensureAlarm(), "channel_alarm_watchdog_failed")
-      : Promise.resolve();
+    const restoreChannelAlarm = async () => {
+      if (env.MANAGED_CHANNELS_ENABLED !== "true" || !env.MOBILE) return;
+      const primary = env.MOBILE.getByName("channels");
+      await Promise.all([
+        restoreAlarm(() => primary.ensureAlarm(), "channel_alarm_watchdog_failed"),
+        restoreAlarm(async () => {
+          for (const bot of await primary.listManagedBots()) {
+            await restoreAlarm(() => env.MOBILE.getByName(bot.slot).ensureAlarm(), "managed_bot_alarm_watchdog_failed");
+          }
+        }, "managed_bot_list_watchdog_failed"),
+      ]);
+    };
     if (event.cron === ALARM_WATCHDOG_CRON) {
       const credentials = env.CREDENTIALS.getByName("primary-account");
       await Promise.all([

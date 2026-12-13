@@ -44,8 +44,8 @@ class SyncWebSocket:
     def send_bytes(self, data):
         self._ws.send(bytes(data))
 
-    def recv(self):
-        data = self._ws.recv()
+    def recv(self, *, timeout=None):
+        data = self._ws.recv(timeout=timeout)
         if isinstance(data, str):
             data = data.encode()
         return bytes(data), _BINARY

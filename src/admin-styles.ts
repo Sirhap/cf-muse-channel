@@ -284,6 +284,11 @@ export const adminStyles = `
     margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line);
   }
 
+  .account-channel-options { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .7rem; margin-top: .5rem; font-size: .82rem; }
+  .account-channel-title { color: var(--muted); font-weight: 600; }
+  .account-channel-options label { display: inline-flex; align-items: center; gap: .26rem; white-space: nowrap; margin: 0; }
+  .account-channel-options input[type="checkbox"] { margin: 0; accent-color: var(--coral); }
+  .account-channel-options .account-channel-save { min-height: 26px; padding-block: 2px; }
   @media (max-width: 1100px) {
     .shell { grid-template-columns: 192px minmax(0, 1fr); }
     .sidebar { padding-inline: 14px; }

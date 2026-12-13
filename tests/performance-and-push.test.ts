@@ -37,7 +37,7 @@ async function aesGcm(keyBytes: Uint8Array, nonce: bigint, data: Uint8Array, ad:
 }
 
 /** 轻量 Noise XX 响应端，用于在真实 WebSocketPair 上测试 MuseRpc 多路复用与帧排空。 */
-function startNoiseServer(server: WebSocket, onRequest: (streamId: number, path: string, sendFrame: (streamId: number, body: string, end?: boolean, status?: number) => Promise<void>) => Promise<void>) {
+function startNoiseServer(server: WebSocket, onRequest: (streamId: number, path: string, sendFrame: (streamId: number, body: string, end?: boolean, status?: number, headers?: Record<string, string>) => Promise<void>) => Promise<void>) {
   server.binaryType = "arraybuffer";
   let stage = 0;
   let chaining = new Uint8Array();
@@ -68,9 +68,9 @@ function startNoiseServer(server: WebSocket, onRequest: (streamId: number, path:
     await mixHash(cipher);
     return out;
   };
-  const sendFrame = (streamId: number, body: string, end = true, status = 200) => {
+  const sendFrame = (streamId: number, body: string, end = true, status = 200, headers: Record<string, string> = {}) => {
     const job = sendChain.then(async () => {
-      const resp = join(n(1, status), b(3, body), n(4, end ? 1 : 0));
+      const resp = join(n(1, status), ...Object.entries(headers).map(([name, value]) => b(2, join(b(1, name), b(2, value)))), b(3, body), n(4, end ? 1 : 0));
       const frame = join(n(1, streamId), b(3, resp));
       const svc = join(b(1, frame));
       const transport = join(n(1, BigInt(streamId)), n(2, 0), n(3, 1), b(4, svc));
@@ -154,7 +154,7 @@ describe("MuseRpc 多路复用与未消费流自动排空", () => {
         return;
       }
       if (path === "/range-test") {
-        await sendFrame(streamId, "gold", true, 206);
+        await sendFrame(streamId, "gold", true, 206, { "Content-Range": "bytes 0-3/4" });
       }
     });
 
@@ -170,6 +170,7 @@ describe("MuseRpc 多路复用与未消费流自动排空", () => {
       expect(slow).toEqual({ which: "slow" });
       expect(fast).toEqual({ which: "fast" });
       expect(partial.status).toBe(206);
+      expect(partial.headers?.get("content-range")).toBe("bytes 0-3/4");
       expect(new TextDecoder().decode(partial.body)).toBe("gold");
     } finally {
       rpc.close();

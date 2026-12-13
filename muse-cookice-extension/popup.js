@@ -17,6 +17,7 @@ const state = {
   vmId: '',
   exportedAt: ''
 };
+let refreshing = false;
 
 /**
  * 将回调或 Promise 风格的 WebExtension API 统一包装为 Promise
@@ -428,42 +429,55 @@ function updateUI() {
 }
 
 async function refreshAll() {
+  if (refreshing) return;
+  refreshing = true;
+  const refreshButton = document.getElementById('btn-fetch');
+  refreshButton.disabled = true;
+  // Invalidate the previous export immediately. Publish only this attempt's data.
+  Object.assign(state, { cookies: [], tokenObj: null, vmId: '', exportedAt: '' });
+  updateUI();
   setBadge('读取中...', 'warn');
   setStatus('');
-  state.exportedAt = new Date().toISOString();
+
+  const current = { cookies: [], tokenObj: null, vmId: '', exportedAt: '' };
   const errors = [];
-
   try {
-    state.cookies = await fetchMuseCookies();
-    if (state.cookies.length === 0) {
-      errors.push('未检测到 muse.ai 的 Cookie，请先登录 https://muse.ai');
+    try {
+      current.cookies = await fetchMuseCookies();
+      if (current.cookies.length === 0) {
+        errors.push('未检测到 muse.ai 的 Cookie，请先登录 https://muse.ai');
+      }
+    } catch (err) {
+      errors.push(`读取 Cookie 失败：${err.message}`);
     }
-  } catch (err) {
-    errors.push(`读取 Cookie 失败：${err.message}`);
-  }
 
-  try {
-    const tokenObj = await fetchMuseTokenResilient();
-    state.tokenObj = tokenObj;
-    state.vmId = tokenObj.vm_id || '';
-    if (Array.isArray(tokenObj.warnings) && tokenObj.warnings.length > 0) {
-      errors.push(...tokenObj.warnings);
+    try {
+      const tokenObj = await fetchMuseTokenResilient();
+      current.tokenObj = tokenObj;
+      current.vmId = tokenObj.vm_id || '';
+      if (Array.isArray(tokenObj.warnings) && tokenObj.warnings.length > 0) {
+        errors.push(...tokenObj.warnings);
+      }
+    } catch (err) {
+      errors.push(`拉取 Token/vm_id 提示：${err.message}`);
     }
-  } catch (err) {
-    errors.push(`拉取 Token/vm_id 提示：${err.message}`);
-  }
 
-  updateUI();
-
-  if (state.cookies.length > 0 && state.tokenObj && state.tokenObj.hatch_token) {
-    setBadge('就绪', 'ok');
-    setStatus('✅ 已成功读取完整 JSON 凭证（cookies.json、vm_id.json、token.json）');
-  } else if (state.cookies.length > 0) {
-    setBadge('Cookie 就绪', 'warn');
-    setStatus(errors.join('；') || '已读取 Cookie JSON', false);
-  } else {
-    setBadge('未就绪', 'err');
-    setStatus(errors.join('；'), true);
+    if (current.cookies.length || current.tokenObj || current.vmId) current.exportedAt = new Date().toISOString();
+    Object.assign(state, current);
+    updateUI();
+    if (state.cookies.length > 0 && state.vmId && state.tokenObj?.hatch_token) {
+      setBadge('就绪', 'ok');
+      setStatus('✅ 已成功读取完整 JSON 凭证（cookies.json、vm_id.json、token.json）');
+    } else if (state.cookies.length > 0) {
+      setBadge('Cookie 就绪', 'warn');
+      setStatus(errors.join('；') || '已读取 Cookie JSON', false);
+    } else {
+      setBadge('未就绪', 'err');
+      setStatus(errors.join('；'), true);
+    }
+  } finally {
+    refreshing = false;
+    refreshButton.disabled = false;
   }
 }
 

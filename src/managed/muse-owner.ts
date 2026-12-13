@@ -1,4 +1,5 @@
 import type { MuseRpc } from "../noise";
+import type { Channel } from "./protocol";
 
 export const PRIMARY_ACCOUNT_ID = "primary-account";
 export const MANAGED_MUSE_SOCKET = "/internal/managed/ws";
@@ -8,6 +9,7 @@ export const MUSE_VM_HEADER = "X-Muse-Managed-Vm";
 export const MUSE_GADGET_HEADER = "X-Muse-Managed-Gadget";
 export const MUSE_COOKIE_EXPIRED_HEADER = "X-Muse-Managed-Cookie-Expired";
 export const MUSE_EXCLUDED_ACCOUNTS_HEADER = "X-Muse-Managed-Excluded-Accounts";
+export const MUSE_MANAGED_CHANNEL_HEADER = "X-Muse-Managed-Channel";
 
 export interface MuseOwner {
   account: string;
@@ -22,6 +24,7 @@ export type OwnedRpc = <T>(
   operation: (client: MuseRpc, owner: MuseOwner) => Promise<T>,
   target?: MuseTarget,
   excludeAccount?: string,
+  channel?: Channel,
 ) => Promise<T>;
 
 export class MuseOwnerUnavailable extends Error {

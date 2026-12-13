@@ -140,7 +140,7 @@ export function adminPage(local = false, signedIn = false): Response {
           <thead>
             <tr>
               <th class="col-toggle">启用</th>
-              <th>账号名称 / VM</th>
+              <th>账号 / 可用渠道 / VM</th>
               <th>健康状态</th>
               <th>调用统计 / 最近验证</th>
               <th class="col-actions">操作</th>
@@ -158,7 +158,7 @@ export function adminPage(local = false, signedIn = false): Response {
       <div class="panel-heading">
         <div>
           <h2 id="channels-title">渠道网关连接状态</h2>
-          <p class="muted">实时展示关联渠道的网关连接健康度；实际消息收发以渠道回执为准。</p>
+          <p class="muted">实时展示渠道网关状态。上方账号表中的渠道分配只影响新会话；已有会话继续使用原账号。</p>
         </div>
         ${signedIn ? '<a class="secondary btn-sm link-btn" href="/admin/managed">进入渠道托管控制台 →</a>' : `<span class="relay-mark">${icon("relay")}</span>`}
       </div>
@@ -187,6 +187,11 @@ export function adminPage(local = false, signedIn = false): Response {
               <div class="modal-toggles-row">
                 <label class="toggle"><input id="new-account-enabled" name="enabled" type="checkbox" checked>验证通过后立即开启（加入多开调度池）</label>
                 <label class="toggle"><input id="new-account-default" name="set_default" type="checkbox">设为首选兜底账号</label>
+              </div>
+              <div class="account-channel-options" role="group" aria-label="新账号可用渠道">
+                <span class="account-channel-title">可用渠道（可多选）</span>
+                <label><input id="new-account-weixin" type="checkbox" checked>微信</label>
+                <label><input id="new-account-wecom" type="checkbox" checked>企微</label>
               </div>
             </div>
 

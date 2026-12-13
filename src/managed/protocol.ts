@@ -2,13 +2,24 @@ import { weixinDownloadUrl, type InboundMedia } from "./media";
 import { APPROVAL_COMMAND } from "../approval-policy";
 
 export type Channel = "weixin" | "wecom";
+export interface WecomFallback {
+  weixinChat: string;
+  wecomAccount: string;
+  wecomChat: string;
+}
+export interface FallbackOrigin {
+  account: string;
+  chat: string;
+}
 export interface ChannelConfig {
   enabled: boolean;
   account: string;
   secret: string;
   allowedSenders: string[];
   approvalSenders?: string[];
+  wecomFallbacks?: WecomFallback[];
   initialCursor?: string;
+  weixinApiOrigin?: string;
 }
 export interface Incoming {
   id: string;
@@ -33,6 +44,16 @@ export function failureCode(error: unknown): string {
   return /^(upstream_http_\d{3}|platform_rejected_-?\d+|wecom_upgrade_failed_\d{3}|wecom_not_connected|platform_response_unknown|platform_connection_lost|platform_send_unknown|configuration_changed|invalid_weixin_batch|response_too_large|empty_response|muse_owner_(unresolved|mismatch)|muse_account_(unavailable|unconfigured)|muse_connect_failed|muse_connection_replaced|history_page_(invalid|no_progress)|assistant_identity_unavailable)$/.test(error.message)
     ? error.message : error.name;
 }
+/** A whitelist is not authorization to reroute another recipient's delivery. */
+export function wecomFallbackTarget(
+  weixin: ChannelConfig | null | undefined,
+  wecom: ChannelConfig | null | undefined,
+  origin: FallbackOrigin,
+): string | null {
+  if (!weixin?.enabled || weixin.account !== origin.account || !weixin.allowedSenders.includes(origin.chat) || !wecom?.enabled) return null;
+  const rule = weixin.wecomFallbacks?.find((entry) => entry.weixinChat === origin.chat);
+  return rule && rule.wecomAccount === wecom.account && wecom.allowedSenders.includes(rule.wecomChat) ? rule.wecomChat : null;
+}
 export function validConfig(value: unknown): ChannelConfig {
   const data = object(value);
   const { allowedSenders, approvalSenders } = data;
@@ -45,7 +66,26 @@ export function validConfig(value: unknown): ChannelConfig {
     || (data.initialCursor !== undefined && (typeof data.initialCursor !== "string" || data.initialCursor.length > 16384))) {
     throw new Error("invalid_channel_configuration");
   }
+  let wecomFallbacks: WecomFallback[] | undefined;
+  if (data.wecomFallbacks !== undefined) {
+    if (!Array.isArray(data.wecomFallbacks) || data.wecomFallbacks.length > allowedSenders.length) throw new Error("invalid_channel_configuration");
+    const seen = new Set<string>();
+    wecomFallbacks = data.wecomFallbacks.map((value) => {
+      const item = object(value);
+      const weixinChat = string(item.weixinChat), wecomAccount = string(item.wecomAccount), wecomChat = string(item.wecomChat);
+      if (!allowedSenders.includes(weixinChat) || seen.has(weixinChat)
+        || !wecomAccount || wecomAccount.length > 512 || !wecomChat || wecomChat.length > 512) {
+        throw new Error("invalid_channel_configuration");
+      }
+      seen.add(weixinChat);
+      return { weixinChat, wecomAccount, wecomChat };
+    });
+  }
+  const apiOrigin = data.weixinApiOrigin === undefined ? undefined : trustedWeixinApiOrigin(data.weixinApiOrigin);
+  if (apiOrigin === null) throw new Error("invalid_weixin_api_origin");
   return { enabled: data.enabled, account: String(data.account), secret: String(data.secret), allowedSenders: allowedSenders as string[],
+    ...(apiOrigin === undefined ? {} : { weixinApiOrigin: apiOrigin }),
+    ...(wecomFallbacks === undefined ? {} : { wecomFallbacks }),
     ...(approvalSenders === undefined ? {} : { approvalSenders: approvalSenders as string[] }),
     ...(data.initialCursor === undefined ? {} : { initialCursor: data.initialCursor as string }) };
 }
@@ -229,13 +269,21 @@ export function assertPlatformSuccess(result: Record<string, unknown>) {
   }
 }
 export const WEIXIN_ORIGIN = "https://ilinkai.weixin.qq.com";
+export function trustedWeixinApiOrigin(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 128) return null;
+  // Only exact Tencent iLink bootstrap hosts or the Tencent IDC naming convention.
+  const match = /^(?:https:\/\/)?(ilinkai\.weixin\.qq\.com|ilinkai\.wechat\.com|idc-[0-9]{1,8}\.weixin\.qq\.com)\/?$/i.exec(value);
+  return match && match[0] === value ? "https://" + match[1].toLowerCase() : null;
+}
 export async function weixinCall(path: string, config: ChannelConfig, body: unknown, timeout = 15000, signal?: AbortSignal) {
+  const origin = config.weixinApiOrigin === undefined ? WEIXIN_ORIGIN : trustedWeixinApiOrigin(config.weixinApiOrigin);
+  if (!origin) throw new Error("invalid_weixin_api_origin");
   const uin = crypto.getRandomValues(new Uint32Array(1))[0].toString();
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(new DOMException("iLink request timed out", "TimeoutError")), timeout);
   let result: Record<string, unknown>;
   try {
-    result = await boundedJson(await fetch(WEIXIN_ORIGIN + "/ilink/bot/" + path, {
+    result = await boundedJson(await fetch(origin + "/ilink/bot/" + path, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + config.secret,
         AuthorizationType: "ilink_bot_token", "X-WECHAT-UIN": btoa(uin), "iLink-App-Id": "bot", "iLink-App-ClientVersion": "132105" },

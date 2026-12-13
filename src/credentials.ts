@@ -9,7 +9,8 @@ import { APPROVAL_AFTER_HEADER, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, M
 import { inspectChannels, publishedChannelStates, unknownChannels, type ChannelHealthReport } from "./channel-health";
 import { json } from "./http";
 import { APPROVAL_GADGET_SOCKET, MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER,
-  MUSE_EXCLUDED_ACCOUNTS_HEADER, MUSE_GADGET_HEADER, MUSE_VM_HEADER, PRIMARY_ACCOUNT_ID } from "./managed/muse-owner";
+  MUSE_EXCLUDED_ACCOUNTS_HEADER, MUSE_GADGET_HEADER, MUSE_MANAGED_CHANNEL_HEADER, MUSE_VM_HEADER, PRIMARY_ACCOUNT_ID } from "./managed/muse-owner";
+import type { Channel } from "./managed/protocol";
 import { CookieController, type CredentialState, type CredentialStore } from "./muse";
 import { MuseRpc } from "./noise";
 
@@ -18,6 +19,22 @@ const COOLDOWN_MS = 60_000;
 const PRIMARY_APPROVAL_RECONCILE_MS = 300_000;
 
 export type PoolStrategy = "failover" | "round_robin" | "lru";
+
+const MANAGED_CHANNELS: readonly Channel[] = ["weixin", "wecom"];
+function isManagedChannel(value: unknown): value is Channel {
+  return value === "weixin" || value === "wecom";
+}
+function parseManagedChannels(value: unknown): Channel[] | null {
+  if (!Array.isArray(value) || value.length > MANAGED_CHANNELS.length || !value.every(isManagedChannel)
+      || new Set(value).size !== value.length) return null;
+  return MANAGED_CHANNELS.filter((channel) => value.includes(channel));
+}
+/** Existing accounts keep both channels; an explicit empty list opts out only of new managed sessions. */
+function readManagedChannels(value: string | null): readonly Channel[] {
+  if (value === null) return MANAGED_CHANNELS;
+  try { return parseManagedChannels(JSON.parse(value)) ?? []; }
+  catch { return []; }
+}
 
 type AccountRow = {
   id: string;
@@ -29,6 +46,7 @@ type AccountRow = {
   success_count: number;
   fail_count: number;
   created_at: number;
+  managed_channels: string | null;
 };
 
 /** One coordinator owns the multi-account registry and each named DO owns its personal rotating Cookie. */
@@ -46,7 +64,7 @@ export class MuseCredentials extends DurableObject<Env> {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS approval_notifications (id TEXT PRIMARY KEY, notified_at INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS service_events (kind TEXT PRIMARY KEY, value TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS admin_sessions (hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)");
-    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS muse_accounts (id TEXT PRIMARY KEY, label TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, last_used_at INTEGER NOT NULL DEFAULT 0, cooldown_until INTEGER NOT NULL DEFAULT 0, success_count INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS muse_accounts (id TEXT PRIMARY KEY, label TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, last_used_at INTEGER NOT NULL DEFAULT 0, cooldown_until INTEGER NOT NULL DEFAULT 0, success_count INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, managed_channels TEXT)");
     this.gadgets = new GadgetStore(ctx.storage.sql);
     const store: CredentialStore = {
       load: () => {
@@ -71,6 +89,7 @@ export class MuseCredentials extends DurableObject<Env> {
       ["cooldown_until", "INTEGER NOT NULL DEFAULT 0"],
       ["success_count", "INTEGER NOT NULL DEFAULT 0"],
       ["fail_count", "INTEGER NOT NULL DEFAULT 0"],
+      ["managed_channels", "TEXT"],
     ];
     for (const [col, ddl] of additions) {
       if (!cols.has(col)) {
@@ -285,13 +304,16 @@ export class MuseCredentials extends DurableObject<Env> {
   private async dispatchPooledRequest(request: Request, path: string): Promise<Response> {
     this.ensurePrimaryAccountRow();
     const managed = path === MANAGED_MUSE_SOCKET;
+    const channel = managed ? request.headers.get(MUSE_MANAGED_CHANNEL_HEADER) : null;
+    if (channel !== null && !isManagedChannel(channel)) return json({ error: "invalid_managed_channel" }, 400);
     const excluded = new Set(managed ? request.headers.get(MUSE_EXCLUDED_ACCOUNTS_HEADER)?.split(",") : []);
     const enabledRows = this.ctx.storage.sql.exec<AccountRow>(
       "SELECT * FROM muse_accounts WHERE enabled=1 ORDER BY created_at ASC, id ASC",
-    ).toArray().filter((account) => !excluded.has(account.id));
+    ).toArray().filter((account) => !excluded.has(account.id)
+      && (channel === null || readManagedChannels(account.managed_channels).includes(channel)));
 
     if (enabledRows.length === 0) {
-      return json({ ok: false, error: "no_enabled_accounts_in_pool" }, 503);
+      return json({ ok: false, error: channel === null ? "no_enabled_accounts_in_pool" : "no_enabled_accounts_for_channel" }, 503);
     }
     if (enabledRows.length === 1) {
       const only = enabledRows[0];
@@ -433,8 +455,13 @@ export class MuseCredentials extends DurableObject<Env> {
     if (path === MANAGED_MUSE_SOCKET) {
       if (!requestedAccount) return this.dispatchPooledRequest(request, path);
       this.ensurePrimaryAccountRow();
-      const row = this.ctx.storage.sql.exec<{ enabled: number }>("SELECT enabled FROM muse_accounts WHERE id=?", requestedAccount).toArray()[0];
-      if (!row?.enabled) return json({ error: "managed_account_unavailable" }, 409);
+      const channel = request.headers.get(MUSE_MANAGED_CHANNEL_HEADER);
+      if (channel !== null && !isManagedChannel(channel)) return json({ error: "invalid_managed_channel" }, 400);
+      const row = this.ctx.storage.sql.exec<Pick<AccountRow, "enabled" | "managed_channels">>(
+        "SELECT enabled,managed_channels FROM muse_accounts WHERE id=?", requestedAccount).toArray()[0];
+      if (!row?.enabled || (channel !== null && !readManagedChannels(row.managed_channels).includes(channel))) {
+        return json({ error: "managed_account_unavailable" }, 409);
+      }
       return this.markManagedSocket(request, path, requestedAccount, await this.dispatchAccount(requestedAccount, request, path));
     }
     const isAccountAdminPath = ["/admin/cookie", "/admin/current-cookie", "/admin/renew", "/admin/probe-rpc"].includes(path);
@@ -528,6 +555,7 @@ export class MuseCredentials extends DurableObject<Env> {
         label: row.label,
         is_default: row.is_default === 1,
         enabled: row.enabled === 1,
+        managed_channels: readManagedChannels(row.managed_channels),
         last_used_at: row.last_used_at || null,
         cooldown_until: (row.cooldown_until && row.cooldown_until > now) ? row.cooldown_until : null,
         success_count: row.success_count ?? 0,
@@ -576,10 +604,15 @@ export class MuseCredentials extends DurableObject<Env> {
     cookiePayload?: unknown;
     enabled?: boolean;
     setDefault?: boolean;
+    managedChannels?: unknown;
   }): Promise<{ ok: true; id: string } | { ok: false; response: Response; error: string }> {
     const count = this.ctx.storage.sql.exec<{ count: number }>("SELECT COUNT(*) count FROM muse_accounts").one().count;
     if (count >= MAX_ACCOUNTS) {
       return { ok: false, response: json({ error: "account_limit_reached" }, 409), error: "account_limit_reached" };
+    }
+    const channels = params.managedChannels === undefined ? undefined : parseManagedChannels(params.managedChannels);
+    if (channels === null) {
+      return { ok: false, response: json({ error: "invalid_managed_channels" }, 400), error: "invalid_managed_channels" };
     }
     const label = params.label.trim();
     if (!label || label.length > 40) {
@@ -617,11 +650,12 @@ export class MuseCredentials extends DurableObject<Env> {
     const enabled = (initialCookie && params.enabled !== false) ? 1 : 0;
     const now = Date.now();
     this.ctx.storage.sql.exec(
-      "INSERT INTO muse_accounts (id, label, is_default, enabled, last_used_at, cooldown_until, success_count, fail_count, created_at) VALUES (?,?,0,?,0,0,0,0,?)",
+      "INSERT INTO muse_accounts (id, label, is_default, enabled, last_used_at, cooldown_until, success_count, fail_count, created_at, managed_channels) VALUES (?,?,0,?,0,0,0,0,?,?)",
       id,
       label,
       enabled,
       now,
+      channels === undefined ? null : JSON.stringify(channels),
     );
     if (params.setDefault === true && initialCookie) {
       this.ctx.storage.sql.exec("UPDATE muse_accounts SET is_default = CASE WHEN id=? THEN 1 ELSE 0 END, enabled = CASE WHEN id=? THEN 1 ELSE enabled END", id, id);
@@ -637,6 +671,7 @@ export class MuseCredentials extends DurableObject<Env> {
       const text = await request.text();
       if (text.length > 200_000) return json({ error: "payload_too_large" }, 413);
       body = JSON.parse(text) as Record<string, unknown>;
+      if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "invalid_account_payload" }, 400);
     } catch {
       return json({ error: "invalid_account_payload" }, 400);
     }
@@ -649,6 +684,7 @@ export class MuseCredentials extends DurableObject<Env> {
         cookiePayload: body.cookie,
         enabled: body.enabled !== false,
         setDefault: body.set_default === true,
+        managedChannels: body.managed_channels,
       });
       if (!res.ok) return res.response;
       return this.listAccounts();
@@ -674,6 +710,7 @@ export class MuseCredentials extends DurableObject<Env> {
           cookiePayload: rec.cookie,
           enabled: rec.enabled !== false,
           setDefault: false,
+          managedChannels: rec.managed_channels,
         });
         if (res.ok) {
           created.push({ id: res.id, label });
@@ -683,6 +720,15 @@ export class MuseCredentials extends DurableObject<Env> {
       }
       const listData = await (await this.listAccounts()).json<Record<string, unknown>>();
       return json({ ...listData, batch_result: { created, failed } });
+    }
+
+    if (action === "set_managed_channels") {
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      if (!id || !this.hasAccount(id)) return json({ error: "account_not_found" }, 404);
+      const channels = parseManagedChannels(body.managed_channels);
+      if (!channels) return json({ error: "invalid_managed_channels" }, 400);
+      this.ctx.storage.sql.exec("UPDATE muse_accounts SET managed_channels=? WHERE id=?", JSON.stringify(channels), id);
+      return this.listAccounts();
     }
 
     if (action === "toggle") {
@@ -792,9 +838,12 @@ export class MuseCredentials extends DurableObject<Env> {
   private async notifyManagedReconnect() {
     if (this.env.MANAGED_CHANNELS_ENABLED !== "true" || !this.env.MOBILE) return;
     try {
-      await this.env.MOBILE.getByName("channels").fetch(new Request("https://internal/admin/managed/reconnect-muse", {
+      const primary = this.env.MOBILE.getByName("channels");
+      const reconnect = (slot: string) => this.env.MOBILE.getByName(slot).fetch(new Request("https://internal/admin/managed/reconnect-muse", {
         method: "POST",
       }));
+      await Promise.allSettled([reconnect("channels"), primary.listManagedBots().then((bots) =>
+        Promise.allSettled(bots.map(({ slot }) => reconnect(slot))))]);
     } catch { /* Non-fatal if managed channels are idle. */ }
   }
 

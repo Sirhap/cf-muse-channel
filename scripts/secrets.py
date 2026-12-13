@@ -88,8 +88,9 @@ def import_archive(archive: Path, values: dict) -> dict:
         vm_id = source.read(entries["vm_id.txt"]).decode().strip()
         if not vm_id or "\r" in vm_id or "\n" in vm_id:
             raise ValueError("Expected a VM ID")
-    return {"DEMO_KEY": values.get("DEMO_KEY") or secrets.token_urlsafe(32), "MUSE_COOKIE": "",
-            "MUSE_COOKIE_PART_1": first, "MUSE_COOKIE_PART_2": second, "MUSE_VM_ID": vm_id}
+    return {**values, "DEMO_KEY": values.get("DEMO_KEY") or secrets.token_urlsafe(32),
+            "MUSE_COOKIE": "", "MUSE_COOKIE_PART_1": first, "MUSE_COOKIE_PART_2": second,
+            "MUSE_VM_ID": vm_id}
 
 
 def main() -> None:

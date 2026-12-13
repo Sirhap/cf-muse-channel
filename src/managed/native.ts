@@ -1,4 +1,4 @@
-import { bytesToBase64, downloadAndDecryptInbound, extractOutboundFiles, imageMimeForExtension, MAX_INLINE_IMAGE_BYTES, presentationMedia, writeSandboxFile } from "./media";
+import { bytesToBase64, downloadAndDecryptInbound, extractOutboundFiles, imageMimeForExtension, inboundMediaKey, MAX_INLINE_IMAGE_BYTES, presentationMedia, writeSandboxFile } from "./media";
 import { MuseOwnerUnavailable, type OwnedRpc, type MuseOwner } from "./muse-owner";
 import { failureCode, object, string, type Incoming } from "./protocol";
 import { channelReply } from "./reply";
@@ -11,6 +11,7 @@ type StreamItem =
 const HISTORY_PAGE_SIZE = 100;
 const MAX_HISTORY_PAGES = 3;
 const PENDING_ASSISTANT_CHECKS = 3;
+const STOP_UNCONFIRMED = "无法确认 Muse 是否收到停止请求；未自动重试。请先检查任务状态。";
 const FINAL_ASSISTANT_STATES = new Set(["completed", "complete", "succeeded", "failed", "error", "cancelled", "canceled"]);
 type HistoryEvent = Record<string, unknown> & { seq: number };
 interface PendingAssistant extends Record<string, SqlStorageValue> { message: string; seq: number; }
@@ -187,7 +188,7 @@ export class NativeConversations {
           this.store.sql.exec("UPDATE conversations SET session=? WHERE id=? AND generation=?", created, task.conversation, task.generation);
         });
         return this.session(created)!;
-      }, undefined, this.store.excludedAccount(task));
+      }, undefined, this.store.excludedAccount(task), (JSON.parse(task.route) as Incoming).channel);
     }
     // Existing delivered replies form the initial boundary. Unsettled old turns
     // instead start at their original boundary so an upgrade cannot lose a reply.
@@ -211,18 +212,27 @@ export class NativeConversations {
       const row = this.store.sql.exec<{ session: string | null }>("SELECT session FROM conversations WHERE id=? AND generation=?", task.conversation, task.generation).toArray()[0];
       if (row?.session) {
         const owner = await this.resolveOwner(row.session);
+        let attempted = false;
+        const finishUnconfirmed = () => {
+          // Cancel has no chat device receipt and is unsafe to replay. Finish
+          // the local control task without claiming the cancellation happened.
+          if (this.store.task(task.id).state === "submitting") {
+            this.commit(() => this.store.complete(task, STOP_UNCONFIRMED, "failed"));
+          }
+          return row.session;
+        };
         try {
           const sent = await this.rpc(async (client) => {
             const claimed = this.store.sql.exec("UPDATE tasks SET state='submitting',session=? WHERE id=? AND state='queued' RETURNING id", row.session, task.id).toArray();
             if (!claimed.length) return false;
+            attempted = true;
             await client.call("/chat/cancel", 0, "POST", { session_id: row.session });
             return true;
           }, owner);
-          if (!sent) return row.session;
+          if (!sent) return attempted ? finishUnconfirmed() : row.session;
         } catch (error) {
-          if (this.store.task(task.id).state !== "submitting") throw error;
-          this.store.sql.exec("UPDATE tasks SET state='unknown' WHERE id=?", task.id);
-          return row.session;
+          if (!attempted) throw error;
+          return finishUnconfirmed();
         }
       }
       this.commit(() => this.store.complete(task, row?.session ? "已向 Muse 发送停止请求。" : "当前没有已连接的 Muse 会话。"));
@@ -270,13 +280,13 @@ export class NativeConversations {
     if (!route.media?.length) return [{ type: "text", text: task.text }];
     const notes: string[] = [];
     const imageItems: StreamItem[] = [];
-    const safeId = task.message_id.replace(/[^A-Za-z0-9_-]/g, "").slice(-24) || String(task.id);
+    const mediaKey = await inboundMediaKey(route, task.message_id);
     for (let index = 0; index < route.media.length; index++) {
       const item = route.media[index];
       const label = item.kind === "image" ? "图片" : item.kind === "video" ? "视频" : "文件";
       try {
         const { bytes, ext } = await downloadAndDecryptInbound(item);
-        const filename = `${safeId}_${index}.${ext}`;
+        const filename = `${mediaKey}_${index}.${ext}`;
         const relPath = `workspace/cf-inbound-media/${filename}`;
         await writeSandboxFile((op) => this.rpc(op, owner), relPath, bytes);
         const mime = item.kind === "image" ? imageMimeForExtension(ext) : null;
@@ -310,6 +320,14 @@ export class NativeConversations {
 
   /** Adopt any old in-flight transport receipt without resubmitting the message. */
   async recoverLegacy() {
+    // A previous process can die between claiming /stop and getting its RPC
+    // response. The runtime marks the interrupted attempt unknown on restart.
+    const interruptedStops = this.store.sql.exec<Task>(
+      "SELECT * FROM tasks WHERE state='unknown' AND instr(text,'/stop')>0").toArray()
+      .filter((task) => task.text.trim() === "/stop");
+    if (interruptedStops.length) this.commit(() => {
+      for (const task of interruptedStops) this.store.complete(task, STOP_UNCONFIRMED, "failed");
+    });
     const rows = this.store.sql.exec<Task>(`SELECT t.* FROM tasks t LEFT JOIN native_sessions n ON n.session=t.session
       WHERE t.session IS NOT NULL AND (t.state='running' OR (t.state='unknown' AND n.session IS NULL)) ORDER BY t.id`).toArray();
     for (const task of rows) {

@@ -261,7 +261,7 @@ export class MuseRpc {
     headers?: Record<string, string>,
     timeout = 20000,
     maxBytes = 512 * 1024,
-  ): Promise<{ status: number; body: Uint8Array }> {
+  ): Promise<{ status: number; body: Uint8Array; headers?: Headers }> {
     if (this.closedError) throw this.closedError;
     const stream = this.stream++;
     this.streams.set(stream, { queue: [] });
@@ -269,6 +269,8 @@ export class MuseRpc {
       await this.sendRequest(stream, path, service, method, undefined, headers);
       const deadline = Date.now() + timeout;
       let status = 0, length = 0;
+      const responseHeaders = new Headers();
+      const headerDecoder = new TextDecoder();
       const chunks: Uint8Array[] = [];
       while (Date.now() < deadline) {
         const responseFrame = await this.readStream(stream, Math.max(1, deadline - Date.now()));
@@ -276,6 +278,11 @@ export class MuseRpc {
         let end = false, chunk = EMPTY;
         if (responseFrame.has(3)) {
           const response = fields(getBytes(responseFrame, 3)); status = Number(getNumber(response, 1));
+          for (const encoded of response.get(2) ?? []) {
+            if (!(encoded instanceof Uint8Array)) throw new Error('rpc_invalid_response_header');
+            const header = fields(encoded);
+            responseHeaders.append(headerDecoder.decode(getBytes(header, 1)), headerDecoder.decode(getBytes(header, 2)));
+          }
           chunk = getBytes(response, 3); end = Boolean(getNumber(response, 4));
         } else if (responseFrame.has(4)) {
           const response = fields(getBytes(responseFrame, 4)); chunk = getBytes(response, 1); end = Boolean(getNumber(response, 2));
@@ -283,7 +290,7 @@ export class MuseRpc {
         length += chunk.length; if (length > maxBytes) throw new Error('rpc_body_limit'); chunks.push(chunk);
         if (end) {
           if (status < 200 || status >= 300) throw new Error(`rpc_http_${status}`);
-          return { status, body: length ? join(...chunks) : EMPTY };
+          return { status, body: length ? join(...chunks) : EMPTY, headers: responseHeaders };
         }
       }
       throw new Error('rpc_incomplete_body');

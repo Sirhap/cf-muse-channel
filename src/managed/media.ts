@@ -181,6 +181,13 @@ export async function downloadBounded(url: string, maxBytes = MAX_MEDIA_BYTES, t
   return out;
 }
 
+/** Stable for retries, but never shared between transports, bots or conversations. */
+export async function inboundMediaKey(route: { channel: string; account: string; chat: string; group: boolean }, messageId: string) {
+  const identity = JSON.stringify([route.channel, route.account, route.chat, route.group, messageId]);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 /** 将解密后的入站媒体分片写入 Muse 沙箱（POST /fs/write，单块 <= 512KB，绝不触碰 2MB RPC 上限）。 */
 export async function writeSandboxFile(
   rpc: <T>(operation: (client: MuseRpc) => Promise<T>) => Promise<T>,
@@ -227,12 +234,20 @@ export async function readSandboxFile(
       "/media/raw/" + safe, 0, "GET", { range: `bytes=${offset}-${end}` }, 30_000, SANDBOX_READ_CHUNK + 4096,
     ));
     if (result.status !== 206 && result.status !== 200) throw new Error("sandbox_read_failed_" + result.status);
-    if (!result.body.length) break;
-    const copyLen = Math.min(result.body.length, size - offset);
-    out.set(result.body.subarray(0, copyLen), offset);
-    offset += copyLen;
+    if (result.status === 200) {
+      // A whole-file response can only satisfy the initial request, and it
+      // must match the original stat exactly. Never append its prefix.
+      if (offset !== 0 || result.body.length !== size) throw new Error("sandbox_read_range_mismatch");
+    } else {
+      const expectedRange = "bytes " + offset + "-" + end + "/" + size;
+      if (result.body.length !== end - offset + 1
+          || result.headers?.get("content-range")?.toLowerCase() !== expectedRange) {
+        throw new Error("sandbox_read_range_mismatch");
+      }
+    }
+    out.set(result.body, offset);
+    offset += result.body.length;
   }
-  if (offset !== size) throw new Error("sandbox_read_incomplete");
   const fileName = safe.split("/").pop() || "attachment.bin";
   return { bytes: out, fileName };
 }

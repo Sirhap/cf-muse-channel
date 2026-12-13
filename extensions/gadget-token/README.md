@@ -27,6 +27,8 @@ bun install --cwd extensions/gadget-token --frozen-lockfile
 
 默认的配对目录是 `~/.config/cf-muse-channel/gadget`，可以用 `--credentials <目录>` 指定已有目录。`status` 仅检查本地文件。测试配对需要演练轮换时，先运行 `refresh`，再运行 `verify`；`refresh` 会替换已保存的设备凭证，因此需要所有使用方共用同一份存储。
 
+本版本使用系统文件锁串行化配对、刷新与导出（macOS / glibc Linux）；进程退出时系统会自动释放锁。不要手动删除凭证目录旁的 `.<目录名>.gadget-write.lock`。升级期间不要并行运行旧版本 CLI；旧 `pair.lock` 的进程仍在运行或无法核实时，本工具会停止写入。
+
 `pairing.json`、`identity.json` 和 `sdk_token` 保存在凭证目录中。请把该目录放在仓库外，凭证值只输入控制台、隐藏终端提示或私有文件。
 
 ## 导入 Worker 管理台

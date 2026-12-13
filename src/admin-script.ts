@@ -675,6 +675,8 @@ export const adminScript = String.raw`
       byId("new-account-id").value = "";
       byId("new-account-enabled").checked = true;
       byId("new-account-default").checked = false;
+      byId("new-account-weixin").checked = true;
+      byId("new-account-wecom").checked = true;
     } else if (mode === "batch") {
       if (titleEl) titleEl.textContent = "批量导入 Muse 账号";
       if (badgeEl) {
@@ -953,12 +955,13 @@ export const adminScript = String.raw`
     const cookieText = currentParsed?.header || rawCookieText;
     const enabled = Boolean(enabledInput?.checked ?? true);
     const setDefault = Boolean(defaultInput?.checked);
+    const managedChannels = ["weixin", "wecom"].filter((channel) => byId("new-account-" + channel)?.checked);
     const submitBtn = byId("modal-submit-btn");
     if (submitBtn) submitBtn.disabled = true;
     setModalFeedback(cookieText ? "正在验证新账号 Cookie 并加入多开调度池…" : "正在创建账号槽位…");
     try {
       const ok = await mutateAccount(
-        { action: "create", label: labelText, id: idText || undefined, cookie: cookieText || undefined, enabled, set_default: setDefault },
+        { action: "create", label: labelText, id: idText || undefined, cookie: cookieText || undefined, enabled, set_default: setDefault, managed_channels: managedChannels },
         "已成功创建 Muse 账号 [" + labelText + "]" + (cookieText ? (enabled ? " 并已开启加入多开池。" : "（当前为停用状态）。") : "（请点击「导入 Cookie」完成配置）。"),
       );
       if (ok) {
@@ -1225,6 +1228,70 @@ export const adminScript = String.raw`
     }
   }
 
+  const accountChannelChoices = [["weixin", "微信"], ["wecom", "企微"]];
+  const channelDrafts = new Map();
+  const channelSaves = new Set();
+
+  function accountChannelControl(acc) {
+    const container = document.createElement("div");
+    container.className = "account-channel-options";
+    container.setAttribute("role", "group");
+    container.setAttribute("aria-label", acc.label + " 的可用渠道");
+    const caption = document.createElement("span");
+    caption.className = "account-channel-title";
+    caption.textContent = "渠道";
+    container.appendChild(caption);
+    const saved = Array.isArray(acc.managed_channels) ? acc.managed_channels : ["weixin", "wecom"];
+    const current = channelDrafts.get(acc.id) || saved;
+    const inputs = [];
+    for (const [channel, text] of accountChannelChoices) {
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.value = channel;
+      input.checked = current.includes(channel);
+      label.append(input, document.createTextNode(text));
+      inputs.push(input);
+      container.appendChild(label);
+    }
+    const save = document.createElement("button");
+    save.type = "button";
+    save.className = "quiet btn-sm account-channel-save";
+    save.textContent = "保存";
+    save.setAttribute("aria-label", "保存 " + acc.label + " 的渠道");
+    container.appendChild(save);
+    const selected = () => inputs.filter((input) => input.checked).map((input) => input.value);
+    const isChanged = (values) => values.length !== saved.length || values.some((value) => !saved.includes(value));
+    const sync = () => {
+      const busy = channelSaves.has(acc.id);
+      save.disabled = busy || !isChanged(selected());
+      for (const input of inputs) input.disabled = busy;
+    };
+    for (const input of inputs) input.addEventListener("change", () => {
+      const values = selected();
+      if (isChanged(values)) channelDrafts.set(acc.id, values);
+      else channelDrafts.delete(acc.id);
+      sync();
+    });
+    save.addEventListener("click", async () => {
+      if (save.disabled) return;
+      const values = selected();
+      channelSaves.add(acc.id);
+      sync();
+      const name = accountChannelChoices.filter(([value]) => values.includes(value)).map(([, label]) => label).join("、");
+      try {
+        const ok = await mutateAccount({ action: "set_managed_channels", id: acc.id, managed_channels: values },
+          name ? "已保存 [" + acc.label + "] 的渠道：" + name + "。" : "已取消 [" + acc.label + "] 的渠道分配。");
+        if (ok) channelDrafts.delete(acc.id);
+      } finally {
+        channelSaves.delete(acc.id);
+        renderAccountsTable();
+      }
+    });
+    sync();
+    return container;
+  }
+
   function renderAccountsTable() {
     const tbody = byId("accounts-table-body");
     if (!tbody) return;
@@ -1290,7 +1357,7 @@ export const adminScript = String.raw`
         defTag.textContent = "首选兜底";
         titleRow.appendChild(defTag);
       }
-      tdName.appendChild(titleRow);
+      tdName.append(titleRow, accountChannelControl(acc));
 
       const isVmSleeping = Boolean(
         acc.configured
@@ -1441,6 +1508,7 @@ export const adminScript = String.raw`
     poolStrategy = data.pool_strategy || "failover";
     poolStats = data.stats || null;
     accountList = Array.isArray(data.accounts) ? data.accounts : [];
+    for (const id of channelDrafts.keys()) if (!accountList.some((account) => account.id === id)) channelDrafts.delete(id);
     refreshApprovalAccounts();
     if (!accountList.some((a) => a.id === selectedAccount)) {
       selectedAccount = defaultAccount;

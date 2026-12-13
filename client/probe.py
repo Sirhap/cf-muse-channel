@@ -20,7 +20,8 @@ import uuid
 from curl_cffi import requests
 from curl_cffi.const import CurlHttpVersion
 from curl_cffi.requests import WebSocket
-from muse_cli.gateway import Gateway, GatewayError, ROUTES
+from curl_cffi.requests.websockets import WebSocketTimeout
+from muse_cli.gateway import Gateway, GatewayError, NoiseTransportFrame, ROUTES, ServiceFrame, ServiceResponse
 from noise.connection import Keypair, NoiseConnection
 
 
@@ -81,7 +82,7 @@ class RelayGateway(Gateway):
             self.noise.set_keypair_from_private_bytes(Keypair.STATIC, os.urandom(32))
             self.noise.start_handshake()
             self.ws.send_bytes(bytes(self.noise.write_message(b"")))
-            message, _ = self.ws.recv()
+            message, _ = self.ws.recv(timeout=connect_kwargs["timeout"])
             self.noise.read_message(bytes(message))
             self.ws.send_bytes(bytes(self.noise.write_message(b"")))
             if not self.noise.handshake_finished:
@@ -94,16 +95,55 @@ class RelayGateway(Gateway):
         self._recv_lock = threading.Lock()
         self._chunks = {}
 
+    def _read_frame(self, deadline=None):
+        if deadline is None:
+            # EventGateway owns a separate subscription socket, which may stay quiet.
+            return super()._read_frame()
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self._recv_lock.acquire(timeout=remaining):
+            raise TimeoutError("response body incomplete; no automatic retry")
+        try:
+            # Match the pinned SDK's frame assembly while sharing one deadline
+            # across all WebSocket reads, including split Noise messages.
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("response body incomplete; no automatic retry")
+                try:
+                    data, _ = self.ws.recv(timeout=remaining)
+                except (WebSocketTimeout, TimeoutError):
+                    raise TimeoutError("response body incomplete; no automatic retry") from None
+                record = NoiseTransportFrame()
+                record.ParseFromString(bytes(self.noise.decrypt(bytes(data))))
+                payload = bytes(record.payload)
+                total = record.total_chunks or 1
+                if total == 1:
+                    break
+                parts = self._chunks.setdefault(record.chunk_id, {})
+                parts[record.chunk_index] = payload
+                if len(parts) == total and all(index in parts for index in range(total)):
+                    del self._chunks[record.chunk_id]
+                    payload = b"".join(parts[index] for index in range(total))
+                    break
+        finally:
+            self._recv_lock.release()
+        response = ServiceResponse()
+        response.ParseFromString(payload)
+        frame = ServiceFrame()
+        frame.ParseFromString(response.payload)
+        return frame
+
     def request(self, method, path_params=None, body=None, query=None, timeout=30, route=None):
         """Require an explicit end-of-body; a timed-out HTTP 200 is not a complete artifact."""
         route = route or ROUTES[method]
         if route["http"] == "GET" and body is not None and query is None:
             query, body = body, None
+        deadline = time.monotonic() + timeout
         stream = self._open(method, path_params, body, query, route=route)
         status, chunks, complete = None, [], False
-        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            frame = self._read_frame()
+            frame = self._read_frame(deadline=deadline)
             if frame.stream_id != stream:
                 continue
             kind = frame.WhichOneof("kind")

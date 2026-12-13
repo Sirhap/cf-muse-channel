@@ -1,7 +1,7 @@
 import type { MuseRpc } from "../noise";
 import { normalizeAllowedSandboxPath } from "./media";
 import { MuseOwnerUnavailable, PRIMARY_ACCOUNT_ID, type MuseOwner, type OwnedRpc } from "./muse-owner";
-import { failureCode, object, string, type Channel, type ChannelConfig, type Incoming } from "./protocol";
+import { failureCode, object, string, wecomFallbackTarget, type Channel, type ChannelConfig, type FallbackOrigin, type Incoming } from "./protocol";
 import { channelReply } from "./reply";
 import type { ManagedStore } from "./store";
 
@@ -19,6 +19,7 @@ interface ParsedOutboxItem {
 
 interface MissingWeixinContextItem {
   rowId: string;
+  origin: FallbackOrigin;
   text: string;
   files: string[];
   fingerprint: string;
@@ -186,28 +187,36 @@ export class OutboxRelay {
 
       const key = this.positionKey(channel, owner);
       const position = this.position(channel, owner);
-      this.recordState(channel, "ready");
       // 首次读取或同一 VM 文件截断时保留原有的末尾高水位语义。
       if (!position || size < position.offset) {
         this.commit(() => {
           this.store.set("outbox-source:" + channel, owner);
           this.store.set(key, { offset: size, namespace: position?.namespace ?? crypto.randomUUID() + ":" });
+          this.recordState(channel, "ready");
         });
         continue;
       }
       const saved = position.offset;
-      if (size === saved) continue;
+      if (size === saved) { this.recordState(channel, "ready"); continue; }
 
       const end = Math.min(size - 1, saved + MAX_OUTBOX_CHUNK - 1);
       const result = await client.raw("/media/raw/" + outboxPath(channel), 0, "GET",
         { range: `bytes=${saved}-${end}` }, 15_000, MAX_OUTBOX_CHUNK + 4096);
-      if (result.status !== 206 && result.status !== 200) continue;
-
-      // 服务端忽略 Range 返回整文件(200)时安全跳过，防止重放旧行。
-      if (result.status === 200 && saved > 0) continue;
-
+      if (result.status !== 206 && result.status !== 200) {
+        this.recordState(channel, "outbox_read_http_" + result.status);
+        continue;
+      }
       const bytes = result.body;
-      if (!bytes.length) continue;
+      // Keep the original cursor, but surface the loss of incremental reads to operators.
+      if (result.status === 200 && (saved > 0 || bytes.length > end - saved + 1)) {
+        this.recordState(channel, "range_unsupported");
+        continue;
+      }
+      if (bytes.length !== end - saved + 1) {
+        this.recordState(channel, "range_incomplete");
+        continue;
+      }
+      this.recordState(channel, "ready");
 
       const newline = bytes.lastIndexOf(0x0a);
       if (newline < 0) {
@@ -219,22 +228,23 @@ export class OutboxRelay {
       const textChunk = new TextDecoder().decode(bytes.subarray(0, consumed));
       const { items, missingContext } = this.parseLines(channel, config, textChunk, position);
       if (channel === "wecom") {
-        for (const item of items) wecomFingerprints.add(item.fingerprint);
+        for (const item of items) if (!item.route.group) wecomFingerprints.add(JSON.stringify([item.route.chat, item.fingerprint]));
       } else {
         weixinMissingContext.push(...missingContext);
       }
       batches.push({ channel, start: position, nextOffset, items });
     }
 
-    // 微信缺少 context_token 时，若企微已启用且本轮企微 outbox 未包含相同内容，自动经企微兜底送达。
+    // Only use a separately authorized WeCom destination for the same intended recipient.
     const wecomConfig = configs.wecom;
-    const fallbackItems: ParsedOutboxItem[] = [];
-    if (weixinMissingContext.length && wecomConfig?.enabled && wecomConfig.allowedSenders.length) {
-      const target = wecomConfig.allowedSenders[0];
-      const recentWecom = this.latestRoute("wecom", wecomConfig.account, target, false);
+    const fallbackItems: (ParsedOutboxItem & { origin: FallbackOrigin })[] = [];
+    if (wecomConfig?.enabled) {
       for (const missed of weixinMissingContext) {
-        if (wecomFingerprints.has(missed.fingerprint)) continue;
+        const target = wecomFallbackTarget(configs.weixin, wecomConfig, missed.origin);
+        if (!target || wecomFingerprints.has(JSON.stringify([target, missed.fingerprint]))) continue;
+        const recentWecom = this.latestRoute("wecom", wecomConfig.account, target, false);
         fallbackItems.push({
+          origin: missed.origin,
           text: missed.text,
           files: missed.files,
           fingerprint: missed.fingerprint,
@@ -272,6 +282,7 @@ export class OutboxRelay {
         const task = this.store.ingest(fallback.route);
         if (task) {
           this.store.complete(task, fallback.text ? channelReply(fallback.text) : "");
+          this.store.set("wecom-fallback-origin:" + task.id, fallback.origin);
           if (fallback.files.length) this.store.setOutboundFiles(task.id, fallback.files, owner);
           this.store.set("outbox-fallback:weixin", { at: Date.now(), task_id: task.id, message_id: fallback.route.id });
           queued++;
@@ -322,7 +333,7 @@ export class OutboxRelay {
       const context = channel === "weixin" ? (recent?.context ?? "") : "";
       if (channel === "weixin" && !context) {
         this.store.set("outbox-skip:weixin", { at: Date.now(), reason: "weixin_context_unavailable", id: rowId });
-        missingContext.push({ rowId, text, files, fingerprint });
+        missingContext.push({ rowId, origin: { account: config.account, chat: target }, text, files, fingerprint });
         continue;
       }
 

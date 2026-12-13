@@ -1,3 +1,5 @@
+import { botSlotChannel, type ManagedBot } from "./bots";
+import { WeixinPairing, WEIXIN_PAIRING_PATH } from "./weixin-pairing";
 import { DurableObject } from "cloudflare:workers";
 import { json } from "../http";
 import { APPROVAL_AFTER_HEADER, APPROVAL_COMMAND, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_LIST,
@@ -6,12 +8,12 @@ import { MuseRpc } from "../noise";
 import { ManagedStore, type Task, type Outbound } from "./store";
 import { NativeConversations } from "./native";
 import { OutboxRelay } from "./outbox";
-import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER, MUSE_EXCLUDED_ACCOUNTS_HEADER, MUSE_GADGET_HEADER,
+import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER, MUSE_EXCLUDED_ACCOUNTS_HEADER, MUSE_GADGET_HEADER, MUSE_MANAGED_CHANNEL_HEADER,
   MUSE_VM_HEADER, MuseOwnerUnavailable, PRIMARY_ACCOUNT_ID, museOwnerKey,
   type MuseOwner, type MuseTarget } from "./muse-owner";
 import { readSandboxFile, uploadWecomMedia, uploadWeixinMedia } from "./media";
 import { channelReply } from "./reply";
-import { assertPlatformSuccess, boundedJson, failureCode, object, string, validConfig, wecomMessage, weixinCall, weixinMessages, type Channel, type ChannelConfig, type Incoming } from "./protocol";
+import { assertPlatformSuccess, boundedJson, failureCode, object, string, validConfig, WEIXIN_ORIGIN, wecomFallbackTarget, wecomMessage, weixinCall, weixinMessages, type Channel, type ChannelConfig, type FallbackOrigin, type Incoming } from "./protocol";
 
 const IDLE_HISTORY_SCAN_MS = 60_000;
 const WECOM_UPLOAD_TRANSPORT_ERRORS = new Set([
@@ -56,6 +58,8 @@ export class ManagedChannels extends DurableObject<Env> {
   private delivering?: Promise<void>;
   private polling?: Promise<void>;
   private weixinPollAbort?: AbortController;
+  private weixinPairing = new WeixinPairing();
+  private slot: string | null;
   private health: Record<Channel, Health> = {
     weixin: { connected: false, last_ok: null, error: null },
     wecom: { connected: false, last_ok: null, error: null },
@@ -64,7 +68,8 @@ export class ManagedChannels extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.store = new ManagedStore(ctx.storage.sql);
-    this.native = new NativeConversations(this.store, (operation, target, excluded) => this.rpc(operation, target, excluded),
+    this.slot = this.store.get<string>("managed-bot-scope") ?? null;
+    this.native = new NativeConversations(this.store, (operation, target, excluded, channel) => this.rpc(operation, target, excluded, channel),
       (operation) => ctx.storage.transactionSync(operation),
       (session, owner) => ctx.waitUntil(this.watch(session, owner).catch(() => {})),
       () => this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).managedAccountIds());
@@ -76,9 +81,41 @@ export class ManagedChannels extends DurableObject<Env> {
     ctx.storage.sql.exec("UPDATE outbound SET state='unknown' WHERE state='sending'");
   }
 
+  /** A slot is immutable and always locked to exactly one transport. */
+  setManagedBotScope(slot: string): boolean {
+    if (!botSlotChannel(slot) || !this.ctx.id.equals(this.env.MOBILE.idFromName(slot))) return false;
+    if (this.slot) return this.slot === slot;
+    this.store.set("managed-bot-scope", slot);
+    this.slot = slot;
+    return true;
+  }
+
+  listManagedBots(): ManagedBot[] {
+    if (!this.ctx.id.equals(this.env.MOBILE.idFromName("channels"))) return [];
+    return this.store.get<ManagedBot[]>("managed-bot-list") ?? [];
+  }
+
+  claimManagedBot(bot: ManagedBot): "ok" | "duplicate_bot" | "bot_identity_immutable" | "bot_limit_reached" {
+    const bots = this.listManagedBots();
+    if (!this.ctx.id.equals(this.env.MOBILE.idFromName("channels")) || botSlotChannel(bot.slot) !== bot.channel) return "bot_identity_immutable";
+    const sameSlot = bots.find((entry) => entry.slot === bot.slot);
+    if (sameSlot) return sameSlot.account === bot.account ? "ok" : "bot_identity_immutable";
+    const key = bot.account.toLowerCase();
+    if (this.config(bot.channel)?.account.toLowerCase() === key
+        || bots.some((entry) => entry.channel === bot.channel && entry.account.toLowerCase() === key)) return "duplicate_bot";
+    if (bots.filter((entry) => entry.channel === bot.channel).length >= 20) return "bot_limit_reached";
+    this.store.set("managed-bot-list", [...bots, bot]);
+    return "ok";
+  }
+
   private config(channel: Channel): ChannelConfig | null {
     const row = this.ctx.storage.sql.exec<{ value: string }>("SELECT value FROM config WHERE channel=?", channel).toArray()[0];
     return row ? JSON.parse(row.value) as ChannelConfig : null;
+  }
+
+  private confirmableBubble(row: Pick<Outbound, "task_id" | "text" | "state">): boolean {
+    return ["unknown", "delivered"].includes(row.state) && Boolean(row.text) && Array.from(row.text).length <= 900
+      && !this.store.get<string[]>("outbound-files:" + row.task_id)?.length;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -116,7 +153,7 @@ export class ManagedChannels extends DurableObject<Env> {
         if (task.message_id !== body.message_id) return json({ error: "receipt_binding_mismatch" }, 409);
         const row = this.ctx.storage.sql.exec<Outbound>("SELECT * FROM outbound WHERE task_id=?", task.id).toArray()[0];
         // A recipient's confirmation resolves a single ambiguous bubble; never resend it.
-        if (!row || row.text.length > 900 || !["unknown", "delivered"].includes(row.state)) return json({ error: "delivery_not_confirmable" }, 409);
+        if (!row || !this.confirmableBubble(row)) return json({ error: "delivery_not_confirmable" }, 409);
         this.ctx.storage.transactionSync(() => {
           this.store.set("outbound-receipt:" + row.id, { source: "administrator_recipient_confirmation", at: Date.now(), message_id: task.message_id });
           this.ctx.storage.sql.exec("UPDATE outbound SET state='delivered' WHERE id=?", row.id);
@@ -158,6 +195,7 @@ export class ManagedChannels extends DurableObject<Env> {
           } catch (error) { return { ok: false, error: failureCode(error) }; }
         })(),
         (async () => {
+          if (this.slot && botSlotChannel(this.slot) !== "wecom") return { configured: false };
           try {
             const r = await fetch("https://openws.work.weixin.qq.com", { headers: { Upgrade: "websocket" }, redirect: "manual", signal: AbortSignal.timeout(15000) });
             const upgraded = r.status === 101 && Boolean(r.webSocket);
@@ -216,9 +254,9 @@ export class ManagedChannels extends DurableObject<Env> {
         recent: this.ctx.storage.sql.exec<{ id: number; state: string; channel: string; message_id: string; created_at: number }>(
           "SELECT id,state,json_extract(route,'$.channel') channel,message_id,created_at FROM tasks ORDER BY id DESC LIMIT 10").toArray()
           .map((task) => ({ ...task, error: this.store.get("task-error:" + task.id) })),
-        deliveries: this.ctx.storage.sql.exec<{ id: number; task_id: number; state: string }>(
-          "SELECT id,task_id,state FROM outbound ORDER BY id DESC LIMIT 10").toArray()
-          .map((row) => ({ ...row, error: this.store.get("outbound-error:" + row.id),
+        deliveries: this.ctx.storage.sql.exec<{ id: number; task_id: number; state: string; text: string }>(
+          "SELECT id,task_id,state,text FROM outbound ORDER BY id DESC LIMIT 10").toArray()
+          .map(({ text, ...row }) => ({ ...row, confirmable: this.confirmableBubble({ ...row, text }), error: this.store.get("outbound-error:" + row.id),
             media_sent: this.store.get<number>("outbound-media-sent:" + row.id) ?? 0,
             media_sent_as_file: this.store.get<number>("outbound-media-fallback:" + row.id) ?? 0 })),
         native_sessions: this.ctx.storage.sql.exec(`SELECT COUNT(*) count,COALESCE(SUM(awaiting),0) active,
@@ -292,6 +330,7 @@ export class ManagedChannels extends DurableObject<Env> {
           account: this.config("weixin")!.account,
           allowedSenders: this.config("weixin")!.allowedSenders,
           approvalSenders: this.config("weixin")!.approvalSenders,
+          wecomFallbacks: this.config("weixin")!.wecomFallbacks,
           hasSecret: Boolean(this.config("weixin")!.secret),
         } : null,
         wecom: this.config("wecom") ? {
@@ -304,32 +343,54 @@ export class ManagedChannels extends DurableObject<Env> {
         } : null,
       });
     }
+    if (request.method === "POST" && path === WEIXIN_PAIRING_PATH && (!this.slot || botSlotChannel(this.slot) === "weixin")) {
+      return this.weixinPairing.handle(request, () => this.config("weixin"),
+        (data, previous) => this.saveChannelConfig("weixin", data, previous));
+    }
     if (request.method === "POST" && (path === "/admin/managed/weixin" || path === "/admin/managed/wecom")) {
       const channel: Channel = path.endsWith("/weixin") ? "weixin" : "wecom";
       try {
         const previous = this.config(channel);
         const data = await this.readConfig(request, channel, previous);
-        if (data.enabled && this.env.MANAGED_CHANNELS_ENABLED !== "true") return json({ error: "staging_channels_disabled" }, 409);
-        const replacing = !previous || previous.account !== data.account || previous.secret !== data.secret
-          || JSON.stringify(previous.allowedSenders) !== JSON.stringify(data.allowedSenders) || data.initialCursor !== undefined;
-        const outstanding = this.ctx.storage.sql.exec<{ count: number }>(
-          `SELECT COUNT(*) count FROM tasks WHERE json_extract(route,'$.channel')=? AND
-          (state IN ('queued','submitting','running','unknown') OR id IN (SELECT task_id FROM outbound WHERE state<>'delivered'))`, channel).one().count;
-        const nativeActive = this.ctx.storage.sql.exec<{ count: number }>(
-          "SELECT COUNT(*) count FROM native_sessions WHERE awaiting=1 AND json_extract(route,'$.channel')=?", channel).one().count;
-        if (replacing && (outstanding || nativeActive)) return json({ error: "tasks_must_be_reconciled_before_configuration_change" }, 409);
-        if (channel === "weixin" && (!previous || previous.account !== data.account || data.initialCursor !== undefined)) {
-          this.store.set("weixin_cursor", data.initialCursor ?? "");
-        }
-        delete data.initialCursor;
-        this.ctx.storage.sql.exec("INSERT INTO config VALUES (?,?) ON CONFLICT(channel) DO UPDATE SET value=excluded.value", channel, JSON.stringify(data));
-        if (channel === "wecom") this.closeWecom();
-        if (channel === "weixin" && (replacing || !data.enabled)) this.weixinPollAbort?.abort();
-        await this.ctx.storage.setAlarm(Date.now() + 100);
-        return json({ ok: true, enabled: data.enabled });
+        return await this.saveChannelConfig(channel, data, previous);
       } catch { return json({ error: "invalid_channel_configuration" }, 400); }
     }
     return json({ error: "not_found" }, 404);
+  }
+
+  private async saveChannelConfig(channel: Channel, data: ChannelConfig, previous: ChannelConfig | null) {
+    if (JSON.stringify(this.config(channel)) !== JSON.stringify(previous)) return json({ error: "channel_configuration_changed" }, 409);
+    if (data.enabled && this.env.MANAGED_CHANNELS_ENABLED !== "true") return json({ error: "staging_channels_disabled" }, 409);
+    if (this.slot && (botSlotChannel(this.slot) !== channel || previous && previous.account !== data.account)) {
+      return json({ error: "bot_identity_immutable" }, 409);
+    }
+    if (this.slot && data.wecomFallbacks?.length) return json({ error: "fallback_requires_default_channels" }, 409);
+    if (!this.slot && this.listManagedBots().some((bot) => bot.channel === channel && bot.account.toLowerCase() === data.account.toLowerCase())) {
+      return json({ error: "duplicate_bot" }, 409);
+    }
+    const weixinOriginChanged = channel === "weixin" && (previous?.weixinApiOrigin ?? WEIXIN_ORIGIN) !== (data.weixinApiOrigin ?? WEIXIN_ORIGIN);
+    const replacing = !previous || previous.account !== data.account || previous.secret !== data.secret || weixinOriginChanged
+      || JSON.stringify(previous.allowedSenders) !== JSON.stringify(data.allowedSenders) || data.initialCursor !== undefined;
+    const outstanding = this.ctx.storage.sql.exec<{ count: number }>(
+      `SELECT COUNT(*) count FROM tasks WHERE json_extract(route,'$.channel')=? AND
+      (state IN ('queued','submitting','running','unknown') OR id IN (SELECT task_id FROM outbound WHERE state NOT IN ('delivered','cancelled')))`, channel).one().count;
+    const nativeActive = this.ctx.storage.sql.exec<{ count: number }>(
+      "SELECT COUNT(*) count FROM native_sessions WHERE awaiting=1 AND json_extract(route,'$.channel')=?", channel).one().count;
+    if (replacing && (outstanding || nativeActive)) return json({ error: "tasks_must_be_reconciled_before_configuration_change" }, 409);
+    if (this.slot && !previous) {
+      const claim = await this.env.MOBILE.getByName("channels").claimManagedBot({ slot: this.slot, channel, account: data.account });
+      if (claim !== "ok") return json({ error: claim }, 409);
+      if (this.config(channel)) return json({ error: "channel_configuration_changed" }, 409);
+    }
+    if (channel === "weixin" && (!previous || previous.account !== data.account || weixinOriginChanged || data.initialCursor !== undefined)) {
+      this.store.set("weixin_cursor", data.initialCursor ?? "");
+    }
+    delete data.initialCursor;
+    this.ctx.storage.sql.exec("INSERT INTO config VALUES (?,?) ON CONFLICT(channel) DO UPDATE SET value=excluded.value", channel, JSON.stringify(data));
+    if (channel === "wecom") this.closeWecom();
+    if (channel === "weixin" && (replacing || !data.enabled)) this.weixinPollAbort?.abort();
+    await this.ctx.storage.setAlarm(Date.now() + 100);
+    return json({ ok: true, enabled: data.enabled });
   }
 
   private async readConfig(request: Request, channel: Channel, previous: ChannelConfig | null) {
@@ -357,7 +418,17 @@ export class ManagedChannels extends DurableObject<Env> {
         raw.secret = previous.secret;
       }
     }
+    // The region comes only from the verified iLink QR flow, never from a form or API override.
+    delete raw.weixinApiOrigin;
     const config = validConfig(raw);
+    if (channel === "weixin" && previous?.account === config.account && previous.weixinApiOrigin) {
+      config.weixinApiOrigin = previous.weixinApiOrigin;
+    }
+    if (channel !== "weixin" && config.wecomFallbacks !== undefined) throw new Error("invalid_channel_configuration");
+    if (channel === "weixin" && config.wecomFallbacks === undefined && previous?.account === config.account
+        && previous.secret === config.secret && previous.wecomFallbacks) {
+      config.wecomFallbacks = previous.wecomFallbacks.filter((rule) => config.allowedSenders.includes(rule.weixinChat));
+    }
     // Existing clients may omit the field. Retain only operators still allowed on the same bot.
     if (config.approvalSenders === undefined && previous?.account === config.account && previous.approvalSenders) {
       config.approvalSenders = previous.approvalSenders.filter((sender) => config.allowedSenders.includes(sender));
@@ -383,24 +454,32 @@ export class ManagedChannels extends DurableObject<Env> {
       return json({ error: "invalid_push_payload" }, 400);
     }
     const pushId = rawId || crypto.randomUUID();
-    const resolved = this.resolvePushRoute(rawChannel as Channel | "auto", pushId, text, rawChat, rawGroup as boolean | undefined);
-    if ("error" in resolved) return json({ error: resolved.error }, resolved.status);
-    const route = resolved.route;
-    let taskId = 0;
-    let deduplicated = false;
-    this.ctx.storage.transactionSync(() => {
-      const created = this.store.ingest(route);
-      if (created) {
-        this.store.complete(created, channelReply(text));
-        taskId = created.id;
-        return;
-      }
-      const conversation = JSON.stringify([route.channel, route.account, route.group, route.chat]);
+    const identity = "push:" + pushId;
+    const intent = JSON.stringify([rawChannel, rawChat ?? null, rawGroup ?? null, text]);
+    const accepted = this.ctx.storage.transactionSync(() => {
+      // Resolve IDs before choosing a route so retries return the first receipt.
       const existing = this.ctx.storage.sql.exec<Task>(
-        "SELECT * FROM tasks WHERE message_id=? AND conversation=?", route.id, conversation).toArray()[0];
-      taskId = existing?.id ?? 0;
-      deduplicated = true;
+        "SELECT t.* FROM tasks t JOIN outbound o ON o.task_id=t.id WHERE t.message_id=? ORDER BY t.id LIMIT 1",
+        identity).toArray()[0];
+      if (existing) {
+        const route = JSON.parse(existing.route) as Incoming;
+        const saved = this.store.get<string>("push-intent:" + existing.id);
+        const conflicts = saved !== null ? saved !== intent
+          : existing.text !== text || (rawChannel !== "auto" && rawChannel !== route.channel)
+            || (rawChat !== undefined && rawChat !== route.chat) || (rawGroup !== undefined && rawGroup !== route.group);
+        if (conflicts) return { error: "idempotency_key_conflict", status: 409 } as const;
+        return { route, taskId: existing.id, deduplicated: true } as const;
+      }
+      const resolved = this.resolvePushRoute(rawChannel as Channel | "auto", pushId, text, rawChat, rawGroup as boolean | undefined);
+      if ("error" in resolved) return resolved;
+      const created = this.store.ingest(resolved.route);
+      if (!created) return { error: "idempotency_key_conflict", status: 409 } as const;
+      this.store.complete(created, channelReply(text));
+      this.store.set("push-intent:" + created.id, intent);
+      return { route: resolved.route, taskId: created.id, deduplicated: false } as const;
     });
+    if ("error" in accepted) return json({ error: accepted.error }, accepted.status);
+    const { route, taskId, deduplicated } = accepted;
     if (!deduplicated) {
       await this.deliver();
       await this.ctx.storage.setAlarm(Date.now() + 15000);
@@ -431,16 +510,13 @@ export class ManagedChannels extends DurableObject<Env> {
       const config = this.config(channel);
       if (!config?.enabled) return { error: "channel_not_enabled", status: 409 };
       if (channel === "weixin" && group === true) return { error: "invalid_push_payload", status: 400 };
-      const recent = this.native.latestRoute(channel, config.account, chat, group);
-      if (chat !== undefined) {
-        if (group === true) {
-          if (!recent) return { error: "recipient_not_allowed", status: 403 };
-        } else if (!config.allowedSenders.includes(chat)) {
-          return { error: "recipient_not_allowed", status: 403 };
-        }
+      const requestedGroup = group ?? (chat === undefined ? undefined : false);
+      const recent = this.native.latestRoute(channel, config.account, chat, requestedGroup);
+      if (requestedGroup === true ? !recent : chat !== undefined && !config.allowedSenders.includes(chat)) {
+        return { error: "recipient_not_allowed", status: 403 };
       }
       const targetChat = chat ?? recent?.chat ?? config.allowedSenders[0];
-      const targetGroup = group ?? (recent ? Boolean(recent.group) : false);
+      const targetGroup = requestedGroup ?? (recent ? Boolean(recent.group) : false);
       const targetSender = recent?.sender ?? config.allowedSenders[0];
       const context = channel === "weixin" ? (recent?.context ?? "") : "";
       if (channel === "weixin" && !context) return { error: "weixin_context_unavailable", status: 409 };
@@ -458,8 +534,18 @@ export class ManagedChannels extends DurableObject<Env> {
       };
     };
     if (preferred !== "auto") return pick(preferred);
-    const candidates: Channel[] = [];
+    if (group === true) return pick("wecom");
     const wx = this.config("weixin"), wc = this.config("wecom");
+    if (chat !== undefined) {
+      // The same literal identifier does not identify the same person on two platforms.
+      const matchesWx = wx?.allowedSenders.includes(chat) === true;
+      const matchesWc = wc?.allowedSenders.includes(chat) === true;
+      if (matchesWx && matchesWc) return { error: "explicit_channel_required", status: 409 };
+      if (matchesWx) return pick("weixin");
+      if (matchesWc) return pick("wecom");
+      return { error: "recipient_not_allowed", status: 403 };
+    }
+    const candidates: Channel[] = [];
     if (wx?.enabled) candidates.push("weixin");
     if (wc?.enabled) candidates.push("wecom");
     if (!candidates.length) return { error: "no_push_channel_available", status: 409 };
@@ -481,13 +567,14 @@ export class ManagedChannels extends DurableObject<Env> {
   private requestMuseSocket(warm: boolean,
                             target: MuseTarget | undefined,
                             excluded: Set<string>,
-                            gadgetOnly: boolean): Promise<Response> {
+                            gadgetOnly: boolean, channel?: Channel): Promise<Response> {
     const headers = new Headers({ Upgrade: "websocket" });
     if (warm) headers.set(APPROVAL_EVENTS_HEADER, "1");
     if (target) headers.set(MUSE_ACCOUNT_HEADER, target.account);
     if (target && "vm" in target) headers.set(MUSE_VM_HEADER, target.vm);
     if (excluded.size) headers.set(MUSE_EXCLUDED_ACCOUNTS_HEADER, [...excluded].join(","));
     if (gadgetOnly) headers.set(MUSE_GADGET_HEADER, "1");
+    if (channel) headers.set(MUSE_MANAGED_CHANNEL_HEADER, channel);
     return this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).fetch(new Request("https://internal" + MANAGED_MUSE_SOCKET, { headers }));
   }
 
@@ -496,6 +583,7 @@ export class ManagedChannels extends DurableObject<Env> {
     if (response.status === 409) return new MuseOwnerUnavailable("muse_account_unavailable", target?.account);
     const detail = await boundedJson(new Response(response.body), 2048).catch(() => ({}));
     const failure = object(detail);
+    if (failure.error === "no_enabled_accounts_for_channel") return new MuseOwnerUnavailable("no_enabled_accounts_for_channel");
     if (failure.error === "cookie_not_configured") return new MuseOwnerUnavailable("muse_account_unconfigured", target?.account);
     if (target && "vm" in target) {
       if (failure.error === "managed_gadget_temporary") return new MuseOwnerUnavailable("muse_gadget_retryable", target.account);
@@ -515,12 +603,12 @@ export class ManagedChannels extends DurableObject<Env> {
   /** Exhaust transports for one owner before moving to another pooled account. No RPC is submitted here. */
   private async socket(warm: boolean,
                        target?: MuseTarget,
-                       excludeAccount?: string): Promise<MuseConnection> {
+                       excludeAccount?: string, channel?: Channel): Promise<MuseConnection> {
     const excluded = new Set(excludeAccount ? [excludeAccount] : []);
     let gadgetTarget: MuseOwner | undefined;
     for (;;) {
       const candidate = gadgetTarget ?? target;
-      const response = await this.requestMuseSocket(warm, candidate, excluded, Boolean(gadgetTarget)).catch(() =>
+      const response = await this.requestMuseSocket(warm, candidate, excluded, Boolean(gadgetTarget), channel).catch(() =>
         new Response(null, { status: 502 }));
       if (response.status !== 101 || !response.webSocket) {
         const error = await this.connectionError(response, candidate);
@@ -610,9 +698,9 @@ export class ManagedChannels extends DurableObject<Env> {
   }
 
   private async connectMuse(target?: MuseTarget,
-                            excludeAccount?: string): Promise<MuseConnection> {
+                            excludeAccount?: string, channel?: Channel): Promise<MuseConnection> {
     const epoch = this.museEpoch;
-    const conn = await this.socket(true, target, excludeAccount);
+    const conn = await this.socket(true, target, excludeAccount, channel);
     if (epoch !== this.museEpoch) {
       conn.client.close();
       throw new MuseOwnerUnavailable("muse_connection_replaced");
@@ -625,14 +713,14 @@ export class ManagedChannels extends DurableObject<Env> {
     }
     previous?.client.close();
     this.muse.set(key, conn);
-    if (conn.approvalEvents) this.followApprovals(conn.client);
+    if (conn.approvalEvents && !this.slot) this.followApprovals(conn.client);
     return conn;
   }
 
   /** Only session creation uses the pool. Other operations reuse an exact account connection. */
   private async rpc<T>(operation: (client: MuseRpc, owner: MuseOwner) => Promise<T>,
                        target?: MuseTarget,
-                       excludeAccount?: string): Promise<T> {
+                       excludeAccount?: string, channel?: Channel): Promise<T> {
     let conn = target && "vm" in target ? this.muse.get(museOwnerKey(target)) : undefined;
     if (conn?.client.alive === false) {
       conn.client.close();
@@ -650,7 +738,7 @@ export class ManagedChannels extends DurableObject<Env> {
       }
       conn = await pending;
     }
-    conn ??= await this.connectMuse(undefined, excludeAccount);
+    conn ??= await this.connectMuse(undefined, excludeAccount, channel);
     const { client, owner } = conn;
     if (target && "vm" in target && target.vm !== owner.vm) throw new MuseOwnerUnavailable("muse_owner_mismatch");
     const key = museOwnerKey(owner);
@@ -733,7 +821,8 @@ export class ManagedChannels extends DurableObject<Env> {
         }, 45000, signal);
         const messages = weixinMessages(data, config);
         const current = this.config("weixin");
-        if (signal.aborted || !current?.enabled || current.account !== config.account || current.secret !== config.secret) return;
+        if (signal.aborted || !current?.enabled || current.account !== config.account || current.secret !== config.secret
+            || (current.weixinApiOrigin ?? WEIXIN_ORIGIN) !== (config.weixinApiOrigin ?? WEIXIN_ORIGIN)) return;
         // No await between ingest and cursor commit. Both share one synchronous SQLite transaction.
         this.ctx.storage.transactionSync(() => {
           for (const message of messages) this.ingest(message);
@@ -753,7 +842,8 @@ export class ManagedChannels extends DurableObject<Env> {
     }
     // 消除 120 秒长轮询退出到下一次 30 秒 alarm 之间的微信收消息空窗期。
     const still = this.config("weixin");
-    if (!signal.aborted && still?.enabled && still.account === config.account && still.secret === config.secret) {
+    if (!signal.aborted && still?.enabled && still.account === config.account && still.secret === config.secret
+        && (still.weixinApiOrigin ?? WEIXIN_ORIGIN) === (config.weixinApiOrigin ?? WEIXIN_ORIGIN)) {
       const target = Date.now() + (failed ? 3000 : 50);
       const scheduled = await this.ctx.storage.getAlarm();
       if (scheduled === null || scheduled > target) await this.ctx.storage.setAlarm(target);
@@ -965,6 +1055,11 @@ export class ManagedChannels extends DurableObject<Env> {
           this.ctx.storage.sql.exec("DELETE FROM metadata WHERE key=?", "task-error:" + task.id);
         }
         catch (error) {
+          if (error instanceof MuseOwnerUnavailable && error.message === "no_enabled_accounts_for_channel") {
+            this.ctx.storage.transactionSync(() =>
+              this.store.complete(task, "当前渠道没有可调度的 Muse 账号，这条消息未提交。请在管理台分配账号后再发送。", "failed"));
+            continue;
+          }
           if (error instanceof MuseOwnerUnavailable && error.account && ["muse_account_auth_expired", "muse_gadget_retryable"].includes(error.message)) {
             const temporary = error.message === "muse_gadget_retryable";
             this.ctx.storage.transactionSync(() => this.store.waitForFailover(task, error.account!, temporary));
@@ -1000,7 +1095,7 @@ export class ManagedChannels extends DurableObject<Env> {
           }
         } catch (error) { this.store.set("native-error:" + binding.session, { code: failureCode(error), at: Date.now() }); }
       }
-      if (fullScan && Date.now() - this.lastOutboxSync >= 10_000) {
+      if (!this.slot && fullScan && Date.now() - this.lastOutboxSync >= 10_000) {
         this.lastOutboxSync = Date.now();
         try {
           const pulled = await this.outbox.sync({ weixin: this.config("weixin"), wecom: this.config("wecom") });
@@ -1066,11 +1161,14 @@ export class ManagedChannels extends DurableObject<Env> {
   /** 当微信主动推送收到腾讯明确业务拒收（如 context_token 失效）时，安全回退到已启用的企微渠道。 */
   private queueWecomFallback(row: Outbound, files: string[]): boolean {
     const wecom = this.config("wecom");
-    if (!wecom?.enabled || !wecom.allowedSenders.length) return false;
+    const route = JSON.parse(row.route) as Incoming;
+    if (!wecom || route.channel !== "weixin" || route.group) return false;
     const task = this.store.task(row.task_id);
     if (!task.message_id.startsWith("push:") && !task.message_id.startsWith("outbox:")) return false;
+    const origin: FallbackOrigin = { account: route.account, chat: route.chat };
+    const target = wecomFallbackTarget(this.config("weixin"), wecom, origin);
+    if (!target) return false;
     const fallbackId = "fallback:" + task.message_id;
-    const target = wecom.allowedSenders[0];
     const recent = this.native.latestRoute("wecom", wecom.account, target, false);
     const fallbackRoute: Incoming = {
       id: fallbackId,
@@ -1087,6 +1185,7 @@ export class ManagedChannels extends DurableObject<Env> {
       const next = this.store.ingest(fallbackRoute);
       if (next) {
         this.store.complete(next, row.text);
+        this.store.set("wecom-fallback-origin:" + next.id, origin);
         if (files.length) {
           const owner = this.store.get<MuseOwner>("outbound-owner:" + row.task_id);
           if (owner) this.store.setOutboundFiles(next.id, files, owner);
@@ -1119,12 +1218,31 @@ export class ManagedChannels extends DurableObject<Env> {
 
   private async deliverPending() {
     let fallbackCreated = false;
-    const rows = this.ctx.storage.sql.exec<Outbound>(`SELECT o.* FROM outbound o LEFT JOIN metadata m ON m.key='outbound-error:' || o.id
+    const rows = this.ctx.storage.sql.exec<Outbound>(`SELECT o.* FROM outbound o
+      JOIN config c ON c.channel=json_extract(o.route,'$.channel') AND json_extract(c.value,'$.enabled')=1
+        AND json_extract(c.value,'$.account')=json_extract(o.route,'$.account')
+      LEFT JOIN metadata m ON m.key='outbound-error:' || o.id
       WHERE o.state='pending' AND COALESCE(json_extract(m.value,'$.retry_after'),0)<=? ORDER BY o.id LIMIT 10`, Date.now()).toArray();
     for (const row of rows) {
       const route = JSON.parse(row.route) as Incoming;
       const config = this.config(route.channel);
       if (!config?.enabled || config.account !== route.account) continue;
+      const task = this.store.task(row.task_id);
+      const fallback = route.channel === "wecom" && /^(?:fallback:(?:push|outbox):|outbox:wx-fallback:)/.test(task.message_id);
+      const fallbackAllowed = () => {
+        if (!fallback) return true;
+        const origin = this.store.get<FallbackOrigin>("wecom-fallback-origin:" + task.id);
+        const current = this.config("wecom");
+        if (origin && !route.group && current?.account === route.account
+            && wecomFallbackTarget(this.config("weixin"), current, origin) === route.chat) return true;
+        // Never send legacy or revoked fallbacks without a verifiable recipient binding.
+        this.ctx.storage.transactionSync(() => {
+          this.store.set("outbound-error:" + row.id, { code: "fallback_recipient_unverified", at: Date.now() });
+          this.ctx.storage.sql.exec("UPDATE outbound SET state='cancelled' WHERE id=?", row.id);
+        });
+        return false;
+      };
+      if (!fallbackAllowed()) continue;
       const files = this.store.get<string[]>("outbound-files:" + row.task_id) ?? [];
       // Each chunk has its own persisted send boundary. Ambiguous chunks are never replayed.
       const parts = this.store.get<number>("outbound-part:" + row.id) ?? 0;
@@ -1139,6 +1257,7 @@ export class ManagedChannels extends DurableObject<Env> {
           try { await this.ensureWecom(config); }
           catch { this.healthResult("wecom", "gateway_connect_failed"); failed = true; break; }
         }
+        if (!fallbackAllowed()) { failed = true; break; }
         this.ctx.storage.sql.exec("UPDATE outbound SET state='sending' WHERE id=?", row.id);
         try {
           await this.sendTextBubble(route, config, "cf-" + identity + "-" + i, chunks[i]);
@@ -1186,6 +1305,7 @@ export class ManagedChannels extends DurableObject<Env> {
           const reason = error instanceof Error && error.message === "media_too_large"
             ? `附件 ${sandboxPath.split("/").pop()} 超过 CF 托管 6MB 单文件上限，已保留在沙箱：/home/hatch/${sandboxPath}`
             : `附件 ${sandboxPath.split("/").pop()} 暂时无法读取（/home/hatch/${sandboxPath}）`;
+          if (!fallbackAllowed()) break attachments;
           this.ctx.storage.sql.exec("UPDATE outbound SET state='sending' WHERE id=?", row.id);
           try {
             await this.sendTextBubble(route, config, "cf-" + identity + "-fn-" + f, reason);
@@ -1226,6 +1346,7 @@ export class ManagedChannels extends DurableObject<Env> {
             break attachments;
           }
 
+          if (!fallbackAllowed()) break attachments;
           this.ctx.storage.sql.exec("UPDATE outbound SET state='sending' WHERE id=?", row.id);
           try {
             if (route.channel === "weixin") {

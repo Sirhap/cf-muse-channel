@@ -1,3 +1,5 @@
+import { MANAGED_BOTS_PATH, botActionAllowed, managedBotRoute } from "./managed/bots";
+import { WEIXIN_PAIRING_PATH } from "./managed/weixin-pairing";
 import { AdminInputError, readAdminLogin } from "./admin-input";
 import { adminLoginPage, adminPage } from "./admin-page";
 import { adminSessionHash, adminSessionRedirect, adminSessionToken, newAdminSessionToken, type AdminSessions } from "./admin-session";
@@ -44,8 +46,9 @@ export async function handleAdminRoute(request: Request, env: Env & RelayKeyBind
     return adminSessionRedirect("/admin", newToken);
   }
 
-  if (path === "/admin/managed" && request.method === "GET") {
-    return await signedIn() ? managedPage(local) : adminSessionRedirect("/admin/login");
+  const bot = managedBotRoute(path);
+  if ((path === "/admin/managed" || (bot && !bot.action)) && request.method === "GET") {
+    return await signedIn() ? managedPage(local, bot ?? undefined) : adminSessionRedirect("/admin/login");
   }
 
   if (path === "/admin/logout" && request.method === "POST") {
@@ -54,7 +57,9 @@ export async function handleAdminRoute(request: Request, env: Env & RelayKeyBind
     return adminSessionRedirect("/admin/login", "");
   }
 
-  const allowed = (request.method === "GET" && ["/admin/managed/status", "/admin/managed/probe", "/admin/managed/probe-native"].includes(path))
+  const allowed = (request.method === "GET" && path === MANAGED_BOTS_PATH)
+    || (bot !== null && botActionAllowed(request.method, bot.channel, bot.action))
+    || (request.method === "GET" && ["/admin/managed/status", "/admin/managed/probe", "/admin/managed/probe-native"].includes(path))
     || (request.method === "GET" && path === MANUAL_APPROVAL_LIST)
     || (request.method === "POST" && MANUAL_APPROVAL_ALLOW.test(path))
     || (request.method === "POST" && ["/admin/managed/probe", "/admin/managed/probe-native"].includes(path))
@@ -63,7 +68,7 @@ export async function handleAdminRoute(request: Request, env: Env & RelayKeyBind
     || (["GET", "POST"].includes(request.method) && path === "/admin/managed/outbox/adopt")
     || (request.method === "POST" && path === "/admin/managed/push")
     || (request.method === "POST" && ["/admin/managed/toggle", "/admin/managed/wake", "/admin/managed/reveal"].includes(path))
-    || (request.method === "POST" && ["/admin/managed/weixin", "/admin/managed/wecom"].includes(path))
+    || (request.method === "POST" && [WEIXIN_PAIRING_PATH, "/admin/managed/weixin", "/admin/managed/wecom"].includes(path))
     || (request.method === "POST" && ["/admin/renew", "/admin/approvals/poll", "/admin/probe-rpc"].includes(path))
     || (["GET", "POST"].includes(request.method) && path === "/admin/accounts")
     || request.method === "GET" && path === "/admin/channels"

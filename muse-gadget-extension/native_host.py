@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -112,7 +113,48 @@ def run_cli(action, config, sdk_token, directory=PAIRING_DIR):
     return response
 
 
+def legacy_writer_unresolved(directory):
+    try:
+        fd = os.open(directory / 'pair.lock', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= 32:
+            return True
+        content = os.read(fd, 32).strip()
+        if not content.isdigit():
+            return True
+        pid = int(content)
+        if not 1 <= pid <= 0x7fff_ffff:
+            return True
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return True
+
+
 def replace_pairing(config, sdk_token):
+    # The same sibling inode is held by standalone pair/refresh/export and
+    # remains stable while the credential directory itself is replaced.
+    lock_path = PAIRING_DIR.parent / ('.' + PAIRING_DIR.name + '.gadget-write.lock')
+    with os.fdopen(os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), 'r+b') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {'ok': False, 'reason': 'already_running'}
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode) or legacy_writer_unresolved(PAIRING_DIR):
+            return {'ok': False, 'reason': 'already_running'}
+        return replace_pairing_locked(config, sdk_token)
+
+
+def replace_pairing_locked(config, sdk_token):
     with tempfile.TemporaryDirectory(prefix='gadget-next-', dir=APP) as temporary:
         candidate = Path(temporary) / 'gadget'
         result = run_cli('pair', config, sdk_token or (PAIRING_DIR / 'sdk_token').read_text().strip(), candidate)

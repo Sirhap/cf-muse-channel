@@ -13,9 +13,19 @@
 切换 CF 托管后原虚机 `weixin-bot` / `wecom-bot` 已停用，`ManagedChannels` 通过以下两种方式支持定时任务推送：
 
 1. **零改虚机自动追踪（默认开启）**：固定从主账号 `primary-account` 的 Muse 虚机读取，不随新会话账号池切换。通过同一条 Noise 连接用 `POST /fs/stats` 检查 `workspace/<channel>-bot/state/outbox.jsonl` 大小，用 HTTP Range 读取新增完整行。合规的待发记录与新偏移在同一 SQLite 事务提交。全新来源首次从文件末尾接续。暂时断连或发现虚机变化时保留原进度。
-2. **直推接口（可选）**：定时任务或脚本也可直接调用 `POST /managed/push`（`Authorization: Bearer <DEMO_KEY>`，JSON `{"id":"可选幂等键","channel":"auto|weixin|wecom","chat":"可选白名单接收者","text":"正文"}`）秒级送达；`channel` 为 `auto` 时优先最新活跃渠道，微信无可用 `context_token` 时自动回退到已启用的企微，相同 `id` 严格幂等去重。
+2. **直推接口（可选）**：定时任务或脚本也可直接调用 `POST /managed/push`（`Authorization: Bearer <DEMO_KEY>`，JSON `{"id":"可选幂等键","channel":"auto|weixin|wecom","chat":"可选白名单接收者","text":"正文"}`）秒级送达；`channel` 为 `auto` 且未指定收件人时优先最新活跃渠道；指定私聊 ID 时仅在其所属渠道内解析，若两个渠道的白名单均包含该 ID，须明确指定渠道。群聊只走企微，并须有已验证的会话。相同 `id` 严格幂等去重。
 
 升级已有分离部署时，先发布凭证 Worker，再发布渠道 Worker。旧发件箱偏移只有渠道归属，升级后在 `/admin/managed/status` 显示 `legacy_offset_unverified` 并等待核对。以主账号的实际发件箱与已有投递台账确定最后已处理的完整行，再用管理员权限读取 `GET /admin/managed/outbox/adopt`，取得当前主虚机 `vm_id` 和每个渠道的 `expected_offset`、文件大小。向同一路径 POST 提交 `channel`、`expected_offset`、核对后的字节 `offset` 和 `vm_id`。已核实来自同一虚机的旧待发附件可通过 `file_task_ids` 认领，每次最多 100 条。游标认领后，使用相同的 `vm_id`，将 `expected_offset` 和 `offset` 都设为当前游标，即可补录下一批。遇到 409 重新对账，保留原通知和投递记录。未核实归属前保持该渠道补扫暂停。
+
+### 为 Muse 账号分配渠道
+
+在「管理台 → Muse 账号池」的账号行内勾选微信、企微后点保存；新增账号时也可直接选择。可以多选，也可以一项不选。未设置过的账号和默认新增账号仍可用于两个渠道。筛选在选取新会话账号和查找备用账号之前进行；已绑定的会话不转绑，要按新配置选账号可发 `/new` 后再聊。未选任何渠道的账号仍可被非托管客户端使用。回复始终发回原渠道，渠道分配不等于跨渠道转发。
+
+### 微信到企微的收件人绑定
+
+已选定收件人的微信主动推送或发件箱消息，需要改走企微时，必须在「微信渠道 → 企微兜底的收件人绑定」显式填写同一人的微信 ID、企微机器人 ID 和企微收件人 ID。也可在微信渠道配置 JSON 中填写 `wecomFallbacks: [{weixinChat, wecomAccount, wecomChat}]`。源与目标都须在对应白名单，机器人 ID 必须匹配当前配置。没有有效绑定时不会猜测收件人；旧的未发送兜底记录也不会重放。未指定收件人的 `auto` 请求仍按系统配置选择初始渠道。
+
+同一主动推送 `id` 在托管实例内返回原始投递回执，不随路由变化再发送；同一 ID 不能用于不同的推送内容或目标。
 
 ## 部署
 
@@ -25,7 +35,7 @@
 
 现有两个自定义域名可以指向同一个 Worker。两域名已有不同的客户端密钥时，在合并后的 Worker 设置 `MANAGED_PUBLIC_HOST` 为渠道域名，并把渠道原 `DEMO_KEY` 保存到 `MANAGED_DEMO_KEY` Secret。迁移存量部署时，通过 Cloudflare 的转移迁移保留 `ManagedChannels` 原有命名空间，再切换域名。 [Durable Object 转移迁移](https://developers.cloudflare.com/durable-objects/reference/durable-object-class-migrations-legacy/#transfer-migration)
 
-登录 `/admin/login` 后进入 `/admin/managed`，配置机器人账号、Token/Secret、允许的发送者 ID 和启用开关。配置保存在 SQLite DO，不在页面回显 Secret。`/admin/managed/status` 显示连接回包、任务与投递状态；这里只显示连接情况，手机收到正式回复才算端到端成功。
+登录 `/admin/login` 后进入 `/admin/managed`，配置机器人账号、Token/Secret、允许的发送者 ID 和启用开关。配置保存在 SQLite DO，Secret 默认遮盖，管理员可主动点击小眼查看。`/admin/managed/status` 显示连接回包、任务与投递状态；这里只显示连接情况，手机收到正式回复才算端到端成功。
 
 隔离的 `POST /admin/managed/probe-native` 使用单独的 DO 实例，连续提交三条输入到同一个 Muse 会话，不接收腾讯消息；GET 返回原生输入回执与输出记录。重复 POST 返回同一记录，不重提。它验证输入到达先后和回复同步，不校验回答内容质量，也不要求恰好回复三次。
 
@@ -58,3 +68,11 @@ CF 发生重启、网络断开或维护时，持久化 alarm 会重新连接渠�
 部署时还需核对实际 DO 运行版本：Cloudflare 默认可能让活跃对象继续运行旧代码最多 5 分钟。参见 [官方代码更新策略](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)。不要仅凭 Worker 部署成功就进入账号切换；需要立即更新时，先确认没有在途提交/投递，再使用平台支持的 immediate 策略。当前固定 Wrangler 版本尚未实现该参数，可等待对象更新或使用官方 REST 部署接口，避免无依据升级依赖。
 
 已有管理域名也可将 `MOBILE` 绑定到独立渠道 Worker 的 `ManagedChannels` 类（使用 `script_name`），并设置 `MANAGED_CHANNELS_ENABLED=true`，让原 `/admin` 与 `/channel-health` 直接读取同一份 CF 渠道状态。凭证 DO 保持原命名空间，Cron 与自动审批继续由原凭证 Worker 执行；托管开启后停止采样虚机中的旧渠道状态文件。
+
+### 微信扫码配置
+
+在「Admin → 渠道托管 → 微信渠道」点击「微信扫码配置」，用自己的微信扫一扫，按微信提示确认（如出现配对码，在页面输入手机上显示的数字），然后点击「保存扫码配置」。扫码和保存是两步；临时授权过期或 Worker 重启后可重新生成。首次配置只允许扫码人，并保持暂停，核对后再点击启用。同一机器人重新授权会保留已配置的权限；扫到另一机器人时不会覆盖现有配置，请返回账号列表添加。手动填 Token 仍可用。
+
+「机器人账号」可以分别添加多个微信和企业微信机器人。新微信机器人用自己的扫码授权，企微填写机器人 ID、Secret 和白名单。旧配置仍是默认渠道；附加机器人各自保存凭证、白名单、连接、会话、队列和手动推送目标。暂停、续配和发送都在对应机器人的页面操作；已经配置的机器人 ID、白名单会回填，凭证默认遮盖，扫码不会自动开始。系统级 Outbox 和跨渠道企微兜底继续由默认渠道处理，避免多个机器人重复取件或向错误收件人发送。
+
+入站附件的文件名按渠道、机器人、会话与完整消息 ID 生成，同一个消息重试仍使用原文件名。多个机器人若共用一个 Muse 虚机，仍共享该虚机的文件访问权限；需要权限隔离时应分开使用 Muse 账号。已保存的 Token / Secret 只在点击小眼后只读显示，不作为配置表单的值返回；手动填入新值才会替换。微信扫码返回受支持的腾讯区域节点时，收发消息也使用该节点。

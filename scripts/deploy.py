@@ -640,7 +640,7 @@ def check_managed_safe_for_reset(status_body: Mapping[str, Any], mode: str = "se
 
     if mode == "settled":
         outbound_ok = all(
-            isinstance(o, dict) and o.get("state") in ("delivered", "unknown") for o in outbound
+            isinstance(o, dict) and o.get("state") in ("delivered", "unknown", "cancelled") for o in outbound
         )
         tasks_ok = all(
             isinstance(t, dict) and t.get("state") in ("succeeded", "failed", "cancelled") for t in tasks
@@ -650,7 +650,7 @@ def check_managed_safe_for_reset(status_body: Mapping[str, Any], mode: str = "se
         return True, "settled_ok"
 
     if mode == "recover":
-        outbound_ok = all(isinstance(o, dict) and o.get("state") == "delivered" for o in outbound)
+        outbound_ok = all(isinstance(o, dict) and o.get("state") in ("delivered", "cancelled") for o in outbound)
         tasks_ok = all(
             isinstance(t, dict)
             and t.get("state") in ("queued", "running", "succeeded", "failed", "cancelled")
@@ -907,16 +907,30 @@ def verify_target(
             error=f"managed_status_http_{m_code}",
         )
 
-    channels = m_body.get("channels") if isinstance(m_body.get("channels"), dict) else {}
-    tasks = m_body.get("tasks") if isinstance(m_body.get("tasks"), list) else []
-    outbound = m_body.get("outbound") if isinstance(m_body.get("outbound"), list) else []
+    channels = m_body.get("channels")
+    tasks = m_body.get("tasks")
+    outbound = m_body.get("outbound")
+
+    def grouped_counts_valid(rows: Any) -> bool:
+        return isinstance(rows, list) and all(
+            isinstance(row, dict) and isinstance(row.get("state"), str)
+            and type(row.get("count")) is int and row["count"] >= 0
+            for row in rows
+        )
+
+    if not isinstance(channels, dict) or not grouped_counts_valid(tasks) or not grouped_counts_valid(outbound):
+        return VerifyResult(
+            name=target.name,
+            origin=origin,
+            ok=False,
+            elapsed_sec=round(time.monotonic() - started, 2),
+            health_ok=True,
+            managed_checked=True,
+            error="invalid_managed_status_payload",
+        )
     enabled_count = sum(1 for v in channels.values() if isinstance(v, dict) and v.get("enabled"))
-    active_tasks = sum(
-        1 for t in tasks if isinstance(t, dict) and t.get("state") in ("queued", "running")
-    )
-    pending_out = sum(
-        1 for o in outbound if isinstance(o, dict) and o.get("state") in ("pending", "sending")
-    )
+    active_tasks = sum(t["count"] for t in tasks if t["state"] in ("queued", "submitting", "running", "unknown"))
+    pending_out = sum(o["count"] for o in outbound if o["state"] in ("pending", "sending"))
     pump_err = m_body.get("last_pump_error")
     runtime_ver = m_body.get("runtime_version")
 
@@ -1022,6 +1036,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL 配置解析失败: {exc}", file=sys.stderr)
         return 2
 
+    if args.verify and not args.dry_run:
+        missing_origins = [target.name for target in targets if not target.custom_domain]
+        if missing_origins:
+            print(f"FAIL --verify 缺少可验证的 Worker 域名: {', '.join(missing_origins)}", file=sys.stderr)
+            return 2
+
     secrets: list[str] = []
     admin_key: str | None = None
     try:
@@ -1125,8 +1145,6 @@ def main(argv: list[str] | None = None) -> int:
     verify_results: list[VerifyResult] = []
     if args.verify and not args.dry_run and all_deployed_ok:
         for target in targets:
-            if not target.custom_domain:
-                continue
             ver = verify_target(target, admin_key=admin_key)
             verify_results.append(ver)
             tag = "PASS" if ver.ok else "FAIL"

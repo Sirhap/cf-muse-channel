@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { readGadgetInput } from '../../src/gadget';
+import { withGadgetWriteLock } from './write-lock';
 
 const sdkRoot = fileURLToPath(new URL('../../.local/reference/wong2-muse-client/', import.meta.url));
 const sdkRevision = '1043c1687234593d1308245c62afcfe23be37b91';
@@ -65,8 +66,12 @@ async function main() {
   let stage = 'load_sdk';
   try {
     if (command === 'export') {
-      stage = 'export';
-      console.log(JSON.stringify({ ok: true, ...await exportCredentials(directory) }));
+      stage = 'acquire_refresh_lock';
+      const exported = await withGadgetWriteLock(directory, async () => {
+        stage = 'export';
+        return exportCredentials(directory);
+      });
+      console.log(JSON.stringify({ ok: true, ...exported }));
       return;
     }
     const revision = execFileSync('git', ['-C', sdkRoot, 'rev-parse', 'HEAD'], {
@@ -75,11 +80,15 @@ async function main() {
     if (revision !== sdkRevision) throw new Error('Unexpected SDK revision');
 
     if (command === 'pair') {
-      stage = 'pair';
-      const { runPairCommand } = await import(join(sdkRoot, 'examples/pair-command.ts'));
-      await runPairCommand(directory, values['sdk-token-file']);
-      stage = 'export';
-      console.log(JSON.stringify({ ok: true, paired: true, ...await exportCredentials(directory) }));
+      stage = 'acquire_refresh_lock';
+      const exported = await withGadgetWriteLock(directory, async () => {
+        stage = 'pair';
+        const { runPairCommand } = await import(join(sdkRoot, 'examples/pair-command.ts'));
+        await runPairCommand(directory, values['sdk-token-file']);
+        stage = 'export';
+        return exportCredentials(directory);
+      }, true);
+      console.log(JSON.stringify({ ok: true, paired: true, ...exported }));
       return;
     }
 
@@ -87,23 +96,18 @@ async function main() {
     const { MuseAccount } = await import(join(sdkRoot, 'src/api.ts'));
     if (command === 'refresh') {
       stage = 'acquire_refresh_lock';
-      const lockPath = join(directory, 'pair.lock');
-      const lock = await open(lockPath, 'wx', 0o600);
-      try {
+      const exported = await withGadgetWriteLock(directory, async () => {
         stage = 'load_pairing';
-        await lock.writeFile(String(process.pid));
         const credentials = await loadCredentials(directory);
         stage = 'refresh';
         await new MuseAccount({ credentials, onCredentials: async (next: typeof credentials) => {
           stage = 'save_rotation';
           await saveCredentials(next, directory);
         } }).refresh();
-      } finally {
-        await lock.close();
-        await unlink(lockPath);
-      }
-      stage = 'export';
-      console.log(JSON.stringify({ ok: true, refreshed: true, ...await exportCredentials(directory) }));
+        stage = 'export';
+        return exportCredentials(directory);
+      });
+      console.log(JSON.stringify({ ok: true, refreshed: true, ...exported }));
       return;
     }
 
