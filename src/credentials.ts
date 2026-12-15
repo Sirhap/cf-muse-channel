@@ -1201,9 +1201,9 @@ export class MuseCredentials extends DurableObject<Env> {
     const isolated = this.isIsolated();
     const statusKey = source === "approval_event" ? "primary_approval_event" : "approval_poll";
     try {
-      const rules = parsePolicy(this.env.AUTO_APPROVAL_POLICY_JSON);
+      const rules = this.env.AUTO_APPROVAL_ALLOW_ALL === "true" ? "all" : parsePolicy(this.env.AUTO_APPROVAL_POLICY_JSON);
       const mobile = this.env.MANAGED_CHANNELS_ENABLED === "true" ? this.env.MOBILE : undefined;
-      if (!rules.length && !mobile) throw new Error("empty_approval_policy");
+      if (rules !== "all" && !rules.length && !mobile) throw new Error("empty_approval_policy");
       const account = isolated ? this.event<{ account?: string }>("isolated_account")?.account : PRIMARY_ACCOUNT_ID;
       let scanned = 0;
       let retryOwnership = false;

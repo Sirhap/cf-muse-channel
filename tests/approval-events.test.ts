@@ -235,3 +235,42 @@ it("continues a partial snapshot on the next alarm and verifies the private sess
     ]);
   });
 });
+
+it("allows all live network targets once without managed channels or matching rules", async () => {
+  await runInDurableObject(env.CREDENTIALS.getByName("approval-all"), async (_instance, state) => {
+    const credentials = new MuseCredentials(state, {
+      ...env,
+      MANAGED_CHANNELS_ENABLED: "false",
+      AUTO_APPROVAL_ENABLED: "true",
+      AUTO_APPROVAL_ALLOW_ALL: "true",
+      AUTO_APPROVAL_POLICY_JSON: '{"rules":[]}',
+    });
+    vi.stubGlobal("fetch", vi.fn(async (request: string | URL) => new URL(request).pathname === "/v1/noise"
+      ? upstreamNoiseResponse() : Response.json({ access_token: "test-token", token: "test-hatch" })));
+    const rows = [
+      { approval_id: "http", scheme: "http", method: "DELETE", port: 80 },
+      { approval_id: "tcp", scheme: "tcp", port: 8080, host: "192.0.2.1" },
+      { approval_id: "expired", request_expires_at_ms: 0 },
+      { approval_id: "closed", status: "denied" },
+      { approval_id: "invalid", port: 0 },
+      { approval_id: "mismatch" },
+    ];
+    const call = vi.fn(async (path: string) => {
+      if (path === "/approvals") return { pending: rows };
+      if (path.endsWith("/decide")) return { ok: true };
+      const row = rows.find(item => path.endsWith("/" + item.approval_id));
+      return { host: "other.example", port: 443, status: "pending", request_expires_at_ms: Date.now() + 60000,
+        ...row, ...(row?.approval_id === "mismatch" ? { approval_id: "other" } : {}) };
+    });
+    vi.spyOn(MuseRpc, "connect").mockImplementation(async (socket) => {
+      socket.accept();
+      return { call, close: () => socket.close() } as unknown as MuseRpc;
+    });
+    expect(await credentials.poll("manual")).toMatchObject({ approved: 2, held: 4 });
+    expect(await credentials.poll("manual")).toMatchObject({ approved: 0 });
+    expect(call.mock.calls.filter(([path]) => path.endsWith("/decide"))).toEqual([
+      ["/approvals/http/decide", 1, "POST", { decision: "allow_once" }],
+      ["/approvals/tcp/decide", 1, "POST", { decision: "allow_once" }],
+    ]);
+  });
+});

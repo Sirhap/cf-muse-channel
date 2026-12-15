@@ -2,6 +2,12 @@
 
 生产审批由 Worker 自己完成：专用 Durable Object alarm 定时唤醒，经 Noise 读取 Muse 审批，再按精确规则提交 `allow_once`。优先使用 Cookie，连接失败时尝试同账号的 Gadget。不依赖本机 Python 监听器、虚机 approval-relay、SSH 或 CF 管理令牌。首次启用后由一次已鉴权请求或 Cron 安排 alarm，初始约10秒、每轮结束后约30秒再次检查；平台调度可能延迟。
 
+### 全部网络请求自动放行
+
+凭证 Worker 同时设置 `AUTO_APPROVAL_ENABLED="true"` 和 `AUTO_APPROVAL_ALLOW_ALL="true"` 后，对所有参与审批的账号跳过域名、端口、协议、方法和会话来源限制。群聊、后台进程、来源不明的请求和内网地址也在范围内。每条有效网络审批仍只提交一次 `allow_once`，保留详情、有效期和重复提交检查。此开关不影响独立 Python 客户端或非网络操作。将 `AUTO_APPROVAL_ALLOW_ALL` 改回 `"false"` 并重新部署即可恢复原规则。
+
+### 按规则放行（默认模式）
+
 部署配置用 `AUTO_APPROVAL_ENABLED="true"` 和 `AUTO_APPROVAL_POLICY_JSON`。仓库示例默认关闭，真实授权规则放在私有生产配置中。示例结构：
 
 ```json

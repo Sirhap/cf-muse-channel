@@ -178,4 +178,4 @@ npx wrangler secret bulk .local/worker-secrets.json --config wrangler.production
 
 Muse 的进度消息也可能标为 `completed`，默认短回复模式不能据此认定后台任务已经结束。受控长任务可传 `--completion-marker LONGRUN_FINISHED:唯一编号`，并在任务要求里约定最终回复以该标记独占一行；回执会保存它，`result` 重连查询继续等待。客户端只在最新完成消息中找到独占行标记时结束，不接受进度文本中引用未来标记。标记仅用于等待结束，任务是否成功仍要独立核查文件、运行时间、检查点和错误数。等待上限支持3600秒，超时不重发或取消远程任务。
 
-自动审批支持见 [APPROVALS.md](APPROVALS.md)：通过 CF 读取 Muse 网络审批，按用户授权的精确站点/端口/任务来源规则提交 `allow_once`，审计先落盘、超时不重放。生产运行由 Worker 的 Durable Object alarm 自主完成，不依赖本机监听器。仓库默认关闭。启用自动审批和渠道托管时，微信或企微白名单成员的活跃私聊会话也可自动放行其他域名的安全连接。未匹配的请求继续待审。
+自动审批支持见 [APPROVALS.md](APPROVALS.md)：通过 CF 读取 Muse 网络审批，按用户授权的精确站点/端口/任务来源规则提交 `allow_once`，审计先落盘、超时不重放。生产运行由 Worker 的 Durable Object alarm 自主完成，不依赖本机监听器。仓库默认关闭。启用自动审批和渠道托管时，微信或企微白名单成员的活跃私聊会话也可自动放行其他域名的安全连接。按规则模式下未匹配的请求继续待审。凭证 Worker 可另设 `AUTO_APPROVAL_ALLOW_ALL="true"`，让所有参与审批的账号自动放行每条有效网络请求一次，包括任意端口和未知来源。

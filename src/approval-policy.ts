@@ -106,7 +106,9 @@ export async function pendingApprovalRows(rpc: ApprovalRpc): Promise<unknown[]> 
   return rows;
 }
 /** Only trusted Sentinel trace fields can link an approval to a managed private chat. */
-async function canApprove(detail: Record<string, unknown>, rules: ApprovalRule[], audit: DecisionAudit) {
+async function canApprove(detail: Record<string, unknown>, rules: ApprovalRule[] | "all", audit: DecisionAudit) {
+  // All targets still require a live network approval with a valid ID, host and port.
+  if (rules === "all") return pendingApproval(detail) !== null;
   if (approvalMatch(detail, rules)) return true;
   const trace = detail.runtime_request_trace as { thread_id?: unknown; session_id?: unknown } | undefined;
   const thread = trace?.thread_id ?? trace?.session_id;
@@ -120,8 +122,8 @@ async function canApprove(detail: Record<string, unknown>, rules: ApprovalRule[]
     && item.expiresAt > Date.now();
 }
 
-/** Fresh detail, exact rule, durable unknown-before-send. There is deliberately no replay branch. */
-export async function pollApprovals(rpc: ApprovalRpc, rules: ApprovalRule[], audit: DecisionAudit, cursor = 0) {
+/** Fresh detail, configured policy, durable unknown-before-send. There is deliberately no replay branch. */
+export async function pollApprovals(rpc: ApprovalRpc, rules: ApprovalRule[] | "all", audit: DecisionAudit, cursor = 0) {
   const rows = await pendingApprovalRows(rpc);
   const outcome = { pending: rows.length, approved: 0, held: 0, unknown: 0 };
   const deadline = Date.now() + 40000;
