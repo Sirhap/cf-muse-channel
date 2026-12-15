@@ -223,3 +223,26 @@ it("leaves a legacy session unbound until every candidate returns a definitive r
     expect(native.session("legacy")).toMatchObject({ muse_account: "secondary", muse_vm: "known-vm", cursor: 10 });
   });
 });
+
+it.each(["weixin", "wecom"] as const)("checks current %s private sender, active generation, account and VM for approvals", async (channel) => {
+  await runInDurableObject(env.MOBILE.getByName("private-approval-" + channel), async (instance, state) => {
+    const f = fixture(state);
+    const owner = { account: "primary-account", vm: "fixture-vm" };
+    const configure = (allowedSenders: string[]) => state.storage.sql.exec("INSERT OR REPLACE INTO config VALUES (?,?)",
+      channel, JSON.stringify({ enabled: true, account: "bot", allowedSenders }));
+    configure(["alice", "bob"]);
+    const task = f.store.ingest({ ...incoming("private"), channel })!;
+    await f.native.forward(task);
+    expect(instance.hasPrivateApprovalTurn("session-1", owner)).toBe(true);
+    expect(instance.hasPrivateApprovalTurn("session-1", { ...owner, vm: "other" })).toBe(false);
+    expect(instance.hasPrivateApprovalTurn("session-1", { ...owner, account: "other" })).toBe(false);
+    configure(["bob"]);
+    expect(instance.hasPrivateApprovalTurn("session-1", owner)).toBe(false);
+    configure(["alice"]);
+    const group = f.store.ingest({ ...incoming("group"), channel, chat: "room", group: true })!;
+    await f.native.forward(group);
+    expect(instance.hasPrivateApprovalTurn("session-2", owner)).toBe(false);
+    state.storage.sql.exec("UPDATE conversations SET generation=generation+1");
+    expect(instance.hasPrivateApprovalTurn("session-1", owner)).toBe(false);
+  });
+});

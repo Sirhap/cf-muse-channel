@@ -353,7 +353,7 @@ export class CookieController {
   }
 
   /** Worker-owned RPC：仅在 Cookie 换证阶段持有串行锁，WS 握手与业务 RPC 在锁外执行避免阻塞其他连接。 */
-  async useRpc<T>(operation: (rpc: MuseRpc) => Promise<T>): Promise<T> {
+  async useRpc<T>(operation: (rpc: MuseRpc, vm: string) => Promise<T>): Promise<T> {
     const prepared = await this.exclusive(async () => {
       let state: CredentialState | undefined;
       try {
@@ -380,7 +380,7 @@ export class CookieController {
     try {
       const upstream = await openNoiseWithAutoWake(prepared.url, prepared.vmId, prepared.cookieHeader, prepared.accessToken);
       rpc = await MuseRpc.connect(upstream.webSocket!);
-      const outcome = await operation(rpc);
+      const outcome = await operation(rpc, prepared.vmId);
       await this.recordExternalSuccess(prepared.seed);
       return outcome;
     } catch (error) {

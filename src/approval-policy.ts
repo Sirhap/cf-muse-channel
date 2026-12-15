@@ -62,6 +62,8 @@ export interface HeldApproval {
 export interface DecisionAudit {
   claim(id: string, host: string, port: number): boolean;
   accepted(id: string): void;
+  advance?(next: number): void;
+  ownsThread?(thread: string): Promise<boolean>;
   held?(approval: HeldApproval): void;
 }
 export type ApprovalDecisionState = 'rpc_accepted' | 'decision_unknown';
@@ -103,17 +105,35 @@ export async function pendingApprovalRows(rpc: ApprovalRpc): Promise<unknown[]> 
   if (!Array.isArray(rows)) throw new Error('invalid_approval_response');
   return rows;
 }
+/** Only trusted Sentinel trace fields can link an approval to a managed private chat. */
+async function canApprove(detail: Record<string, unknown>, rules: ApprovalRule[], audit: DecisionAudit) {
+  if (approvalMatch(detail, rules)) return true;
+  const trace = detail.runtime_request_trace as { thread_id?: unknown; session_id?: unknown } | undefined;
+  const thread = trace?.thread_id ?? trace?.session_id;
+  const item = pendingApproval(detail);
+  if (!audit.ownsThread || !item || !validApprovalId(thread)
+    || (trace?.session_id !== undefined && trace.session_id !== thread)) return false;
+  const host = item.host.toLowerCase().replace(/\.$/, '');
+  if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/.test(host)) return false;
+  const privateRule: ApprovalRule = { host, port: 443, methods: ['GET', 'HEAD', 'CONNECT', 'POST'] };
+  return approvalMatch(detail, [privateRule]) && await audit.ownsThread(thread)
+    && item.expiresAt > Date.now();
+}
+
 /** Fresh detail, exact rule, durable unknown-before-send. There is deliberately no replay branch. */
-export async function pollApprovals(rpc: ApprovalRpc, rules: ApprovalRule[], audit: DecisionAudit) {
+export async function pollApprovals(rpc: ApprovalRpc, rules: ApprovalRule[], audit: DecisionAudit, cursor = 0) {
   const rows = await pendingApprovalRows(rpc);
   const outcome = { pending: rows.length, approved: 0, held: 0, unknown: 0 };
   const deadline = Date.now() + 40000;
-  for (const row of rows.slice(0, 10)) {
+  for (let i = 0; i < Math.min(rows.length, 10); i++) {
     if (Date.now() > deadline) break;
-    const id = unwrapRecord(row).approval_id;
+    const index = (cursor + i) % rows.length;
+    // Advance before the detail RPC so a repeatedly failing row cannot block its successors.
+    audit.advance?.((index + 1) % rows.length);
+    const id = unwrapRecord(rows[index]).approval_id;
     if (!validApprovalId(id)) { outcome.held++; continue; }
     const detail = unwrapRecord(await rpc.call(`/approvals/${encodeURIComponent(id)}`, 1));
-    if (detail.approval_id !== id || !approvalMatch(detail, rules)) {
+    if (detail.approval_id !== id || !await canApprove(detail, rules, audit)) {
       outcome.held++;
       // The notification may be used for manual approval, so display the same validated target as the admin page.
       const held = pendingApproval(detail);

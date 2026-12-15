@@ -194,3 +194,44 @@ it("event wakeups use the approval audit, with bounded reconciliation and fallba
     expect(call.mock.calls.filter(([path]) => path.endsWith("/decide"))).toHaveLength(1);
   });
 });
+
+it("continues a partial snapshot on the next alarm and verifies the private session on the connected VM", async () => {
+  await runInDurableObject(env.CREDENTIALS.getByName("approval-backlog"), async (_instance, state) => {
+    const ownsPrivateApproval = vi.fn(async () => true);
+    const credentials = new MuseCredentials(state, {
+      ...env,
+      MANAGED_CHANNELS_ENABLED: "true",
+      AUTO_APPROVAL_ENABLED: "true",
+      AUTO_APPROVAL_EVENTS_ENABLED: "true",
+      AUTO_APPROVAL_POLICY_JSON: '{"rules":[]}',
+      MOBILE: { getByName: () => ({
+        primaryApprovalSubscriptionReady: async () => true,
+        ownsPrivateApproval,
+        fetch: async () => Response.json({ ok: true }),
+      }) },
+    } as unknown as Env);
+    vi.stubGlobal("fetch", vi.fn(async (request: string | URL) => new URL(request).pathname === "/v1/noise"
+      ? upstreamNoiseResponse() : Response.json({ access_token: "test-token", token: "test-hatch" })));
+    const pending = Array.from({ length: 11 }, (_, i) => ({ approval_id: "req-" + i }));
+    const call = vi.fn(async (path: string) => {
+      if (path === "/approvals") return { pending };
+      if (path.endsWith("/decide")) return { ok: true };
+      return {
+        approval_id: path.split("/").pop(), status: "pending", method: "POST", scheme: "https", port: 443,
+        host: "private.example", request_expires_at_ms: Date.now() + 60_000,
+        runtime_request_trace: path.endsWith("/req-10") ? { thread_id: "managed-session" } : undefined,
+      };
+    });
+    vi.spyOn(MuseRpc, "connect").mockImplementation(async (socket) => {
+      socket.accept();
+      return { call, close: () => socket.close() } as unknown as MuseRpc;
+    });
+    await credentials.checkApprovalEvent();
+    expect(ownsPrivateApproval).not.toHaveBeenCalled();
+    expect(await credentials.poll("durable_object_alarm")).toMatchObject({ approved: 1 });
+    expect(ownsPrivateApproval).toHaveBeenCalledWith("managed-session", { account: PRIMARY_ACCOUNT_ID, vm: "vm-test" });
+    expect(call.mock.calls.filter(([path]) => path.endsWith("/decide"))).toEqual([
+      ["/approvals/req-10/decide", 1, "POST", { decision: "allow_once" }],
+    ]);
+  });
+});

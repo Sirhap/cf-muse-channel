@@ -52,3 +52,36 @@ it('requires fresh detail identity and expiry before deciding', async () => {
  const call=vi.fn(async(path:string)=>path==='/approvals'?{pending:[{approval_id:'request-1'}]}:{approval:record({approval_id:'other'})});
  expect((await pollApprovals({call},rules,{claim,accepted:vi.fn()})).held).toBe(1);expect(claim).not.toHaveBeenCalled();
 });
+
+it('reaches approvals behind ten persistent holds while respecting the batch limit', async () => {
+ const pending = Array.from({length: 11}, (_, i) => ({approval_id: 'id-' + i}));
+ const call = vi.fn(async (path: string) => {
+  if (path === '/approvals') return {pending};
+  if (path.endsWith('/decide')) return {ok: true};
+  const id = path.split('/').pop();
+  return record({approval_id: id, host: id === 'id-10' ? 'parity.example.com' : 'held.example.com'});
+ });
+ let cursor = 0;
+ const poll = () => pollApprovals({call}, rules, {
+  claim: () => true, accepted: vi.fn(), advance: (next: number) => { cursor = next; },
+ }, cursor);
+ expect((await poll()).held).toBe(10);
+ expect((await poll()).approved).toBe(1);
+});
+
+it('permits a verified private task on another HTTPS host and rechecks expiry after lookup', async () => {
+ const verify = vi.fn(async () => true);
+ const claim = vi.fn(() => true);
+ const detail = record({host: 'other.example.com'});
+ const call = async (path: string) => path === '/approvals' ? {pending: [detail]}
+  : path.endsWith('/decide') ? {ok: true} : detail;
+ const poll = () => pollApprovals({call}, rules, {claim, accepted: vi.fn(), ownsThread: verify});
+ expect((await poll()).approved).toBe(1);
+ expect(verify).toHaveBeenCalledWith('authorized-task');
+ const now = vi.spyOn(Date, 'now');
+ try {
+  verify.mockImplementationOnce(async () => { now.mockReturnValue(detail.request_expires_at_ms); return true; });
+  expect((await poll()).held).toBe(1);
+ } finally { now.mockRestore(); }
+ expect(claim).toHaveBeenCalledTimes(1);
+});

@@ -20,7 +20,7 @@ class PolicyTests(unittest.TestCase):
  def test_description_does_not_authorize_host(self):
   self.assertFalse(approvals.evaluate(record(host='evil.test',rich_explanation='Visit parity.example.com'),RULES,NOW*1000)[0])
  def test_case_and_trailing_dot(self):
-  self.assertTrue(approvals.evaluate(record(host='PARITY.SIRHAO.TOP.',port='443'),RULES,NOW*1000)[0])
+  self.assertTrue(approvals.evaluate(record(host=RULES[0]['host'].upper()+'.',port='443'),RULES,NOW*1000)[0])
  def test_real_muse_tcp_connect_shape_and_task_binding(self):
   rules=[{**RULES[0],'thread_ids':['task-session']}]
   r=record(scheme='tcp',runtime_request_trace={'thread_id':'task-session'})

@@ -129,7 +129,7 @@ export function managedPage(local = false, bot?: { slot: string }) {
               </div>
             </label>
             <code class="stored-secret-preview" id="stored-secret-${channel}" hidden></code>
-            <label>允许的发送者 ID<textarea name="senders" required placeholder="每行一个发送者 ID（保存后默认回显）"></textarea></label>
+            <label>允许的发送者 ID<textarea name="senders" required placeholder="每行一个发送者 ID（保存后默认回显）"></textarea><span class="muted">开启自动审批后，名单内所有成员的私聊任务可自动访问未列入域名白名单的 HTTPS 站点。群聊不享受此权限。</span></label>
             <label>手动审批人员 ID<textarea name="approvers" placeholder="填写上方名单中的发送者 ID，每行一个"></textarea><span class="muted">这些人员可在私聊中发送 /approvals 和 /approve。</span></label>
             ${channel === "weixin" && !scope ? '<label>企微兜底的收件人绑定（可选）<textarea name="fallbacks" placeholder="每行：微信 ID  企业微信机器人 ID  企业微信收件人 ID"></textarea><span class="muted">只给同一位接收人建立绑定；留空不跨渠道转发。</span></label>' : ""}
             <label class="toggle"><input name="enabled" type="checkbox" checked>保存后立即启用此渠道</label>

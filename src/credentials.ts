@@ -1066,12 +1066,12 @@ export class MuseCredentials extends DurableObject<Env> {
   }
 
   /** Changing transport is safe only before the approval operation starts. Keep the audit on its own account DO. */
-  private async useApprovalRpc<T>(operation: (rpc: MuseRpc) => Promise<T>): Promise<T> {
+  private async useApprovalRpc<T>(operation: (rpc: MuseRpc, vm?: string) => Promise<T>): Promise<T> {
     let started = false;
     try {
-      return await this.controller.useRpc((rpc) => {
+      return await this.controller.useRpc((rpc, vm) => {
         started = true;
-        return operation(rpc);
+        return operation(rpc, vm);
       });
     } catch (error) {
       if (started) throw error;
@@ -1092,7 +1092,7 @@ export class MuseCredentials extends DurableObject<Env> {
         throw error;
       }
       const rpc = await MuseRpc.connect(response.webSocket);
-      try { return await operation(rpc); }
+      try { return await operation(rpc, response.headers.get(MUSE_VM_HEADER) || undefined); }
       finally { rpc.close(); }
     }
   }
@@ -1202,12 +1202,32 @@ export class MuseCredentials extends DurableObject<Env> {
     const statusKey = source === "approval_event" ? "primary_approval_event" : "approval_poll";
     try {
       const rules = parsePolicy(this.env.AUTO_APPROVAL_POLICY_JSON);
-      if (!rules.length) throw new Error("empty_approval_policy");
-      const result = await this.useApprovalRpc(async (rpc) => {
+      const mobile = this.env.MANAGED_CHANNELS_ENABLED === "true" ? this.env.MOBILE : undefined;
+      if (!rules.length && !mobile) throw new Error("empty_approval_policy");
+      const account = isolated ? this.event<{ account?: string }>("isolated_account")?.account : PRIMARY_ACCOUNT_ID;
+      let scanned = 0;
+      let retryOwnership = false;
+      const result = await this.useApprovalRpc(async (rpc, vm) => {
         const result = await pollApprovals(rpc, rules, {
           ...this.decisionAudit(),
+          advance: (next) => {
+            scanned++;
+            this.record("approval_cursor", next);
+          },
+          ownsThread: async (thread) => {
+            if (!mobile || !account || !vm) return false;
+            try {
+              const verified = await mobile.getByName("channels").ownsPrivateApproval(thread, { account, vm });
+              // A snapshot can arrive before the channel finishes recording the submitted turn.
+              if (!verified) retryOwnership = true;
+              return verified;
+            } catch {
+              retryOwnership = true;
+              return false;
+            }
+          },
           held: (item) => { heldItems.push(item); },
-        });
+        }, this.event<number>("approval_cursor") ?? 0);
         // Piggyback on the existing scheduled session. Anonymous reads can never start one.
         if (!isolated && this.env.MANAGED_CHANNELS_ENABLED !== "true" && source === "durable_object_alarm"
           && Date.now() - (this.channelSnapshot()?.at ?? 0) >= 60_000) {
@@ -1229,7 +1249,7 @@ export class MuseCredentials extends DurableObject<Env> {
           const command = commandAccount ? `\n授权成员可在私聊发送：/approve ${commandAccount} ${item.id}` : "";
           const pushId = isolated && commandAccount ? `approval:${commandAccount}:${item.id}` : `approval-${item.id}`;
           await this.pushAlert(pushId,
-            `⚠️ Muse 有待人工确认的外网访问审批${labelSuffix}\n目标：${item.method} ${item.host}:${item.port} (${item.scheme})\n剩余约 ${remainMin} 分钟过期，未在自动放行白名单内。可在管理界面放行一次。${command}`);
+            `⚠️ Muse 有待人工确认的外网访问审批${labelSuffix}\n目标：${item.method} ${item.host}:${item.port} (${item.scheme})\n剩余约 ${remainMin} 分钟过期，未匹配自动放行规则。可在管理界面放行一次。${command}`);
         }
       }
       await this.checkCookieExpiryAlert(accountLabel);
@@ -1244,7 +1264,7 @@ export class MuseCredentials extends DurableObject<Env> {
       };
       this.record(statusKey, status);
       if (!isolated && this.approvalEventsEnabled()) {
-        this.record("primary_approval_checked", status.completed_at);
+        this.record("primary_approval_checked", retryOwnership || scanned < result.pending ? 0 : status.completed_at);
       }
       return status;
     } catch {
