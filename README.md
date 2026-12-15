@@ -106,11 +106,11 @@ export DEMO_KEY
 
 ## 手动更换 Cookie
 
-在 Worker 的 Secret 中设置独立的 `MUSE_ADMIN_KEY`（12–512 个可打印 ASCII 字符，不含空格，且与 `DEMO_KEY` 不同），然后打开自定义域名的 `/admin`。点击「登录管理」进入独立登录页，使用管理密钥登录后可查询当前状态，或粘贴 Muse 请求头的 `name=value; name2=value2` 并点 **验证并保存**。可带开头的 `Cookie:`；不要粘贴整个导出文件。管理台支持中文和手机布局。登录后可查看最近一次每日 Cron 的实际结果和 Worker 审批轮询状态；渠道卡片打开即显示，无需管理密钥，并在页面可见时自动刷新。公开接口只返回两个状态标签，读取的是 Worker 既有审批轮询顺带采集的快照，访问页面不会触发 Muse 请求。登录后会显示每条渠道的最近信号时间。150 秒内收到腾讯成功回包才显示「网关正常」；还未发布回包时间的旧网关最多显示「近期已连接」。超时、断开和无法读取分别显示，不用历史成功冒充在线。未设置有效管理密钥时，管理路由返回 404。
+在 Worker 的 Secret 中设置独立的 `MUSE_ADMIN_KEY`（12–512 个可打印 ASCII 字符，不含空格，且与 `DEMO_KEY` 不同），然后打开自定义域名的 `/admin`。点击「登录管理」进入独立登录页，使用管理密钥登录后可查询当前状态，或粘贴 Muse 请求头的 `name=value; name2=value2` 并点 **验证并保存**。可带开头的 `Cookie:`；也可使用本项目扩展导出的 cookies.json，优先读取明细中的 Muse 域名、路径和过期时间。单行请求头缺少这些信息，只能按根路径会话 Cookie 导入。管理台支持中文和手机布局。登录后可查看最近一次每日 Cron 的实际结果和 Worker 审批轮询状态；渠道卡片打开即显示，无需管理密钥，并在页面可见时自动刷新。公开接口只返回两个状态标签，读取的是 Worker 既有审批轮询顺带采集的快照，访问页面不会触发 Muse 请求。登录后会显示每条渠道的最近信号时间。150 秒内收到腾讯成功回包才显示「网关正常」；还未发布回包时间的旧网关最多显示「近期已连接」。超时、断开和无法读取分别显示，不用历史成功冒充在线。未设置有效管理密钥时，管理路由返回 404。
 
 Worker 使用候选 Cookie 换证、建立 Noise 连接并调用只读 `sessions.list`。成功时才将候选及服务端轮换结果一次写入已有 Durable Object；失败不覆盖当前凭证记录。保存和定时续期共用串行更新，之后的新建连和自动续期会使用更新后保存的 Cookie。现有连接不主动断开。保持种子 Secret 和 VM ID 不变时，重启或代码部署会继续使用已保存值；重新上传不同的 Cookie 种子或更改 VM ID 会按原规则重新初始化。
 
-首页自动显示最近一次 Cookie 验证结果。登录后，点「当前 Cookie」旁的「显示」可查看并复制当前供新连接使用的 Cookie 请求头。60 秒后或切换页面时自动隐藏。状态接口只返回状态，页面不会回显管理密钥或网关令牌，登录会话通过 Secure、HttpOnly、SameSite=Strict Cookie 保存，8 小时后过期。服务端只保存随机会话令牌与管理密钥绑定的哈希，退出登录会立即注销当前会话，更换管理密钥会使原会话失效。无须让 Worker 持有 Cloudflare 管理令牌。停用管理入口时移除 `MUSE_ADMIN_KEY`，已保存的 Cookie 和原有续期不受影响。
+首页自动显示最近一次 Cookie 验证结果。登录后，点「当前 Cookie」旁的「显示」可查看并复制根路径 Cookie 请求头。仅用于特定 API 路径的 Cookie 不包含在内，不能用该请求头完整备份会话。60 秒后或切换页面时自动隐藏。状态接口只返回状态，页面不会回显管理密钥或网关令牌，登录会话通过 Secure、HttpOnly、SameSite=Strict Cookie 保存，8 小时后过期。服务端只保存随机会话令牌与管理密钥绑定的哈希，退出登录会立即注销当前会话，更换管理密钥会使原会话失效。无须让 Worker 持有 Cloudflare 管理令牌。停用管理入口时移除 `MUSE_ADMIN_KEY`，已保存的 Cookie 和原有续期不受影响。
 
 ## 本地 Gadget 配对
 
@@ -162,7 +162,7 @@ npx wrangler secret bulk .local/worker-secrets.json --config wrangler.production
 - `GET /credentials/status`、`POST /credentials/refresh`：需要相同鉴权，提供脱敏状态与手动续期。
 - `GET /approvals/status`、`POST /approvals/poll`、`POST /probe/worker-rpc`、`GET /renewal/scheduled-status`：同样鉴权，分别提供自主审批审计、手动轮询、Worker 自己执行的 Noise RPC 和 Cron 触发记录。
 - `GET /ws`：需要相同鉴权和 WebSocket Upgrade，固定连接 Muse，不接受自定义目标或 URL 凭证。
-- Cookie 换证保持与固定 SDK 一致的请求头；拒绝跨站重定向，认证 JSON 限制大小。
+- Cookie 换证使用统一的浏览器请求头。Worker 按账号保存会话，按请求路径发送 Cookie，先发送更具体的路径。认证和唤醒虚机时仅采纳成功响应的 Cookie 更新，拒绝跨站重定向。Worker 不运行浏览器或网页脚本。
 - 上游原始响应和可能包含 token 的异常不返回、不记录，错误只给阶段、HTTP 状态和固定代码。
 
 持有 `DEMO_KEY` 就能通过你的 Muse 账号调用 RPC，不能公开分享。Cookie 认证失败时先区分网络、HTTP 拒绝和凭证问题，不能仅凭 403 就判断过期。

@@ -256,3 +256,15 @@ describe("durable Cookie renewal", () => {
     }
   });
 });
+
+it("keeps a scoped rotation from a successful response with unreadable JSON for the next auth check after restart", async () => {
+  const store = memory();
+  const upstream = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+    Response.json({ access_token: "test" }));
+  upstream.mockResolvedValueOnce(new Response("invalid", { headers: { "Set-Cookie": "ticket=next; HttpOnly" } }));
+  vi.stubGlobal("fetch", upstream);
+  expect(await new CookieController(bindings, store).refresh()).toMatchObject({ ok: false, needs_login: false });
+  expect(cookieHeader(store.load()!.cookies)).toBe(bindings.MUSE_COOKIE);
+  expect(await new CookieController(bindings, store).refresh()).toMatchObject({ ok: true });
+  expect(new Headers(upstream.mock.calls[1][1]?.headers).get("Cookie")).toBe("ticket=next; " + bindings.MUSE_COOKIE);
+});

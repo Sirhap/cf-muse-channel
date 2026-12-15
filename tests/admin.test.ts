@@ -1,5 +1,6 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { cookieHeader } from "../src/cookies";
 import { readCookieInput } from "../src/admin-input";
 import { MuseCredentials } from "../src/credentials";
 import { handleRequest } from "../src/index";
@@ -256,7 +257,7 @@ describe("Worker Cookie management", () => {
         if (url.endsWith("/api/hatch/vm/wake")) {
           wakeCalled = true;
           expect(JSON.parse(String(init?.body))).toEqual({ vm_id: "vm-discovered" });
-          return Response.json({ status: "wake_requested" });
+          return Response.json({ status: "wake_requested" }, { headers: { "Set-Cookie": "hatch_sess=awake; Path=/" } });
         }
         if (url.startsWith("https://hatch.metaaivm.com/v1/noise?")) {
           wsAttempts += 1;
@@ -281,6 +282,7 @@ describe("Worker Cookie management", () => {
       expect(body).toMatchObject({ ok: true, vm_id: "vm-discovered" });
       const { value } = state.storage.sql.exec<{ value: string }>("SELECT value FROM credential_state WHERE id=1").one();
       expect(JSON.parse(value).vmId).toBe("vm-discovered");
+      expect(cookieHeader(JSON.parse(value).cookies)).toBe("hatch_sess=awake");
     });
   });
 
@@ -516,3 +518,19 @@ function mockUpstream(socket: WebSocket, headers?: HeadersInit) {
     throw new Error("unexpected upstream");
   });
 }
+
+it("imports extension metadata without broadening scoped, foreign or expired cookies", async () => {
+  const now = Date.now();
+  const items = [
+    { name: "sid", value: "root", domain: ".muse.ai", path: "/" },
+    { name: "sid", value: "auth", domain: "muse.ai", path: "/api/auth", expirationDate: now / 1000 + 60 },
+    { name: "other", value: "foreign", domain: "other.example" },
+    { name: "old", value: "expired", expirationDate: 1 },
+  ];
+  const jar = await readCookieInput(request(JSON.stringify({ cookie: "sid=flattened", cookie_items: items })));
+  expect(cookieHeader(jar, now)).toBe("sid=root");
+  expect(cookieHeader(jar, now, "/api/auth/check")).toBe("sid=auth; sid=root");
+  expect(cookieHeader(jar, now + 61000, "/api/auth/check")).toBe("sid=root");
+  await expect(readCookieInput(request(JSON.stringify([{ name: "sid", value: "x; forged=1" }]))))
+    .rejects.toMatchObject({ status: 400 });
+});

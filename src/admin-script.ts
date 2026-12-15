@@ -283,6 +283,12 @@ export const adminScript = String.raw`
     return items;
   }
 
+  // Keep browser scope without forwarding unrelated tokens from a credentials bundle.
+  function cookieItemsPayload(items) {
+    return JSON.stringify(items.map(({ name, value, domain, path, expirationDate }) =>
+      ({ name, value, domain, path, expirationDate })));
+  }
+
   function parseCookieCandidate(rawInput) {
     const text = String(rawInput ?? "").trim();
     if (!text) return null;
@@ -312,6 +318,7 @@ export const adminScript = String.raw`
           return {
             kind: "json",
             sourceLabel: "Cookie 数组 JSON",
+            payload: cookieItemsPayload(parsed),
             header: items.map((i) => i.name + "=" + i.value).join("; "),
             items,
             httpOnlyCount: items.filter((i) => i.httpOnly).length,
@@ -369,6 +376,7 @@ export const adminScript = String.raw`
           const tokenObj = parsed.token && typeof parsed.token === "object" ? parsed.token : parsed;
           return {
             kind: "json",
+            payload: rawItems.length ? cookieItemsPayload(rawItems) : header,
             sourceLabel: isBundle ? "扩展全量 JSON (muse-credentials.json)" : "扩展 Cookie JSON (cookies.json)",
             header,
             items,
@@ -412,7 +420,8 @@ export const adminScript = String.raw`
           const item = arr[idx];
           if (!item || typeof item !== "object") continue;
           const labelName = String(item.label || item.name || ("账号-" + (idx + 1))).trim();
-          const parsedCookie = item.cookie ? parseCookieCandidate(typeof item.cookie === "string" ? item.cookie : JSON.stringify(item.cookie)) : parseCookieCandidate(JSON.stringify(item));
+          const source = item.items || item.cookie_items ? item : item.cookie || item;
+          const parsedCookie = parseCookieCandidate(typeof source === "string" ? source : JSON.stringify(source));
           entries.push({
             label: labelName,
             id: typeof item.id === "string" ? item.id.trim().toLowerCase() : "",
@@ -878,7 +887,7 @@ export const adminScript = String.raw`
       return;
     }
     const rawCandidate = save ? cookie.value.trim() : null;
-    const candidate = save ? (currentParsed?.header || rawCandidate) : null;
+    const candidate = save ? (currentParsed?.payload || currentParsed?.header || rawCandidate) : null;
     if (save && !candidate) {
       setModalFeedback("请先在左侧粘贴扩展复制的 JSON 或新 Cookie。", "warning");
       cookie.focus();
@@ -952,7 +961,7 @@ export const adminScript = String.raw`
     }
     const idText = idInput?.value.trim().toLowerCase() || "";
     const rawCookieText = cookie.value.trim();
-    const cookieText = currentParsed?.header || rawCookieText;
+    const cookieText = currentParsed?.payload || currentParsed?.header || rawCookieText;
     const enabled = Boolean(enabledInput?.checked ?? true);
     const setDefault = Boolean(defaultInput?.checked);
     const managedChannels = ["weixin", "wecom"].filter((channel) => byId("new-account-" + channel)?.checked);
@@ -982,7 +991,7 @@ export const adminScript = String.raw`
     const items = currentBatchParsed.map((e) => ({
       label: e.label,
       id: e.id || undefined,
-      cookie: e.parsed.header,
+      cookie: e.parsed.payload || e.parsed.header,
       enabled: true,
     }));
     const submitBtn = byId("modal-submit-btn");

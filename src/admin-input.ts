@@ -1,4 +1,4 @@
-import { initialCookies, type CookieJar } from "./cookies";
+import { initialCookies, storageKey, type CookieJar } from "./cookies";
 
 export const MAX_COOKIE_LENGTH = 16_384;
 const MAX_BODY_BYTES = MAX_COOKIE_LENGTH * 4 + 1024;
@@ -39,29 +39,39 @@ export async function readAdminLogin(request: Request): Promise<string> {
   return new URLSearchParams(body).get("password")?.trim() ?? "";
 }
 
-/** 从 JSON 对象或数组中提取单行 Cookie 请求头，支持直接粘贴浏览器扩展导出的 JSON。 */
-function extractCookieHeader(value: unknown, depth = 0): string | null {
+/** Prefer extension metadata over its flattened header, which loses path and expiry. */
+function extractCookies(value: unknown, depth = 0): string | CookieJar | null {
   if (depth > 2 || !value) return null;
   if (Array.isArray(value)) {
-    const byName = new Map<string, { value: string; root: boolean }>();
+    const jar: CookieJar = Object.create(null);
+    const now = Date.now();
+    let size = 0;
     for (const item of value) {
       if (!item || typeof item !== "object") return null;
-      const rec = item as Record<string, unknown>;
-      if (typeof rec.name !== "string" || typeof rec.value !== "string") return null;
-      const name = rec.name.trim();
-      if (!name || !rec.value) continue;
-      const root = rec.path === "/" || rec.path === undefined;
-      const prev = byName.get(name);
-      if (!prev || (root && !prev.root)) byName.set(name, { value: rec.value, root });
+      const { name, value: raw, domain, path = "/", expirationDate } = item;
+      if (domain && (typeof domain !== "string" || domain.toLowerCase().replace(/^\./, "") !== "muse.ai")) continue;
+      if (typeof name !== "string" || typeof raw !== "string" || typeof path !== "string"
+          || !path.startsWith("/") || /[^\x20-\x7e]|;/.test(path) || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)
+          || !COOKIE_PAIR.test(name + "=" + raw) || /[^\x20-\x7e]/.test(raw)) return null;
+      const expiresAt = expirationDate == null ? null : Math.floor(expirationDate * 1000);
+      if (expiresAt !== null) {
+        if (typeof expirationDate !== "number" || !Number.isSafeInteger(expiresAt)) return null;
+        if (expiresAt <= now) continue;
+      }
+      size += name.length + raw.length + 3;
+      if (size - 2 > MAX_COOKIE_LENGTH) throw new AdminInputError("cookie_too_large", 413);
+      jar[storageKey(name, path)] = path === "/" ? { value: raw, expiresAt } : { value: raw, expiresAt, path };
     }
-    return byName.size ? Array.from(byName.entries()).map(([k, v]) => `${k}=${v.value}`).join("; ") : null;
+    return Object.values(jar).some(item => item.value) ? jar : null;
   }
   if (typeof value !== "object") return null;
   const obj = value as Record<string, unknown>;
+  const items = Array.isArray(obj.items) ? obj.items : obj.cookie_items;
+  if (Array.isArray(items) && items.length) return extractCookies(items, depth + 1);
   if (typeof obj.cookie === "string") {
     const raw = obj.cookie.trim();
     if (raw.startsWith("{") || raw.startsWith("[")) {
-      return extractCookieHeader(JSON.parse(raw), depth + 1);
+      return extractCookies(JSON.parse(raw), depth + 1);
     }
     return raw;
   }
@@ -70,8 +80,6 @@ function extractCookieHeader(value: unknown, depth = 0): string | null {
     if (!entries.length) return null;
     return entries.map(([k, v]) => `${k}=${v as string}`).join("; ");
   }
-  const items = Array.isArray(obj.items) ? obj.items : Array.isArray(obj.cookie_items) ? obj.cookie_items : null;
-  if (items) return extractCookieHeader(items, depth + 1);
   return null;
 }
 
@@ -80,7 +88,8 @@ export async function readCookieInput(request: Request): Promise<CookieJar> {
   if (mediaType(request) !== "application/json") throw new AdminInputError("json_required", 415);
   try {
     const payload: unknown = JSON.parse(await readBoundedBody(request, MAX_BODY_BYTES, "cookie_too_large"));
-    const extracted = extractCookieHeader(payload);
+    const extracted = extractCookies(payload);
+    if (extracted && typeof extracted === "object") return extracted;
     if (typeof extracted !== "string") {
       throw new AdminInputError("invalid_cookie", 400);
     }

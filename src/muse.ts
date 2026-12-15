@@ -44,8 +44,8 @@ export interface CredentialStore {
 }
 
 interface CookieSession {
-  header(): string;
-  apply(headers: string[]): void;
+  header(path: string): string;
+  apply(headers: string[], path: string): void;
   verified(): void;
   setVmId?(vmId: string): void;
 }
@@ -118,9 +118,9 @@ export class CookieController {
 
   private session(state: CredentialState, checkpoint = (next: CredentialState) => this.persist(next)): CookieSession {
     return {
-      header: () => cookieHeader(state.cookies),
-      apply: (headers) => {
-        const cookies = applySetCookies(state.cookies, headers);
+      header: (path) => cookieHeader(state.cookies, Date.now(), path),
+      apply: (headers, path) => {
+        const cookies = applySetCookies(state.cookies, headers, Date.now(), path);
         if (JSON.stringify(cookies) === JSON.stringify(state.cookies)) return;
         const next = { ...state, cookies, lastRotatedAt: Date.now() };
         checkpoint(next);
@@ -167,18 +167,18 @@ export class CookieController {
     this.persist(state);
   }
 
-  private async recordExternalFailure(seed: string, failure: ProbeError): Promise<void> {
+  private async recordExternalFailure(connection: Pick<CredentialState, "seed" | "importedAt">, failure: ProbeError): Promise<void> {
     await this.exclusive(async () => {
       const current = this.store.load();
-      if (!current || current.seed !== seed) return;
+      if (!current || current.needsLogin || current.seed !== connection.seed || current.importedAt !== connection.importedAt) return;
       this.failed(current, failure);
     });
   }
 
-  private async recordExternalSuccess(seed: string): Promise<void> {
+  private async recordExternalSuccess(connection: Pick<CredentialState, "seed" | "importedAt">): Promise<void> {
     await this.exclusive(async () => {
       const current = this.store.load();
-      if (!current || current.seed !== seed || !current.lastError) return;
+      if (!current || current.needsLogin || current.seed !== connection.seed || current.importedAt !== connection.importedAt || !current.lastError) return;
       const now = Date.now();
       this.persist({ ...current, lastCheckedAt: now, lastVerifiedAt: now, lastError: null, needsLogin: false });
     });
@@ -190,7 +190,7 @@ export class CookieController {
     seed: string,
     allowAccessCache: boolean,
     persistedVmId?: string,
-  ): Promise<{ url: URL; vmId: string; accessToken: string; cookieHeader: string }> {
+  ): Promise<{ url: URL; vmId: string; accessToken: string }> {
     const envVmId = this.isIsolated() ? "" : (this.env.MUSE_VM_ID ?? "");
     let vmId = envVmId || persistedVmId || (this.cachedVmId?.seed === seed ? this.cachedVmId.id : "");
     let fromCache = Boolean(vmId && !envVmId);
@@ -246,7 +246,7 @@ export class CookieController {
     const url = new URL("/v1/noise", GATEWAY_ORIGIN);
     url.searchParams.set("vm_id", vmId);
     url.searchParams.set("auth_token", requiredString(hatch, "token", "/api/hatch/token"));
-    return { url, vmId, accessToken, cookieHeader: session.header() };
+    return { url, vmId, accessToken };
   }
 
   /** Verify the candidate in memory. Publish the entire new jar in one write after a real RPC. */
@@ -259,10 +259,11 @@ export class CookieController {
           seed, cookies, lastCheckedAt: Date.now(), lastVerifiedAt: null,
           lastRotatedAt: null, lastError: null, needsLogin: false,
         };
-        const prepared = await this.prepareNoiseUrl(this.session(candidate, () => {}), seed, false);
+        const session = this.session(candidate, () => {});
+        const prepared = await this.prepareNoiseUrl(session, seed, false);
         let vmSleeping = false;
         try {
-          const upstream = await openNoiseWithAutoWake(prepared.url, prepared.vmId, prepared.cookieHeader, prepared.accessToken);
+          const upstream = await openNoiseWithAutoWake(prepared.url, () => wakeMuseVm(prepared.vmId, session, prepared.accessToken));
           try {
             rpc = await MuseRpc.connect(upstream.webSocket!);
             await rpc.call("/api/session/list", 0);
@@ -310,7 +311,7 @@ export class CookieController {
     const saved = this.store.load();
     if (!saved || saved.seed !== seed) return cookie ? "unverified" : "unconfigured";
     if (saved.needsLogin) return "needs_login";
-    return this.status(saved).ok && cookieHeader(saved.cookies) ? "healthy" : "unverified";
+    return this.status(saved).ok && cookieHeader(saved.cookies, Date.now(), "/api/auth/check") ? "healthy" : "unverified";
   }
 
   /** Only the dedicated administrator route may export the Cookie used by the next connection. */
@@ -352,6 +353,16 @@ export class CookieController {
     });
   }
 
+  /** After a failed upgrade, re-read the latest jar under the rotation lock. */
+  private wakeCurrentVm(connection: { seed: string; importedAt?: number; vmId: string; accessToken: string }) {
+    return this.exclusive(async () => {
+      const current = this.store.load();
+      if (!current || current.needsLogin || current.seed !== connection.seed ||
+          current.importedAt !== connection.importedAt || (current.vmId && current.vmId !== connection.vmId)) return false;
+      return wakeMuseVm(connection.vmId, this.session(current), connection.accessToken);
+    });
+  }
+
   /** Worker-owned RPC：仅在 Cookie 换证阶段持有串行锁，WS 握手与业务 RPC 在锁外执行避免阻塞其他连接。 */
   async useRpc<T>(operation: (rpc: MuseRpc, vm: string) => Promise<T>): Promise<T> {
     const prepared = await this.exclusive(async () => {
@@ -365,7 +376,7 @@ export class CookieController {
         return {
           url: result.url,
           vmId: result.vmId,
-          cookieHeader: result.cookieHeader,
+          importedAt: state.importedAt,
           accessToken: result.accessToken,
           seed: state.seed,
         };
@@ -378,13 +389,13 @@ export class CookieController {
     });
     let rpc: MuseRpc | undefined;
     try {
-      const upstream = await openNoiseWithAutoWake(prepared.url, prepared.vmId, prepared.cookieHeader, prepared.accessToken);
+      const upstream = await openNoiseWithAutoWake(prepared.url, () => this.wakeCurrentVm(prepared));
       rpc = await MuseRpc.connect(upstream.webSocket!);
       const outcome = await operation(rpc, prepared.vmId);
-      await this.recordExternalSuccess(prepared.seed);
+      await this.recordExternalSuccess(prepared);
       return outcome;
     } catch (error) {
-      await this.recordExternalFailure(prepared.seed, this.failure(error));
+      await this.recordExternalFailure(prepared, this.failure(error));
       throw new Error("worker_rpc_failed");
     } finally { rpc?.close(); }
   }
@@ -395,7 +406,7 @@ export class CookieController {
       return this.refresh().then((status) => json(status, status.ok ? 200 : 502));
     }
     const isProbe = pathname === "/probe/cookie";
-    const step = await this.exclusive(async (): Promise<{ response: Response } | { url: URL; vmId: string; cookieHeader: string; accessToken: string; seed: string }> => {
+    const step = await this.exclusive(async (): Promise<{ response: Response } | { url: URL; vmId: string; accessToken: string; seed: string; importedAt?: number }> => {
       let state: CredentialState | undefined;
       try {
         state = await this.state();
@@ -407,7 +418,7 @@ export class CookieController {
         return {
           url: result.url,
           vmId: result.vmId,
-          cookieHeader: result.cookieHeader,
+          importedAt: state.importedAt,
           accessToken: result.accessToken,
           seed: state.seed,
         };
@@ -420,8 +431,8 @@ export class CookieController {
     });
     if ("response" in step) return step.response;
     try {
-      const upstream = await openNoiseWithAutoWake(step.url, step.vmId, step.cookieHeader, step.accessToken);
-      await this.recordExternalSuccess(step.seed);
+      const upstream = await openNoiseWithAutoWake(step.url, () => this.wakeCurrentVm(step));
+      await this.recordExternalSuccess(step);
       if (isProbe) {
         upstream.webSocket!.accept();
         upstream.webSocket!.close(1000, "Probe complete");
@@ -432,7 +443,7 @@ export class CookieController {
       return new Response(null, { status: 101, webSocket: upstream.webSocket, headers });
     } catch (error) {
       const failure = this.failure(error);
-      await this.recordExternalFailure(step.seed, failure);
+      await this.recordExternalFailure(step, failure);
       return json({ ok: false, stage: failure.stage, error: failure.code, upstream_status: failure.upstreamStatus },
         failure.stage === "configuration" ? 503 : 502);
     }
@@ -467,7 +478,7 @@ function museRequestHeaders(cookieHeaderValue: string, extra?: HeadersInit): Hea
 
 /** Read bounded auth JSON. Upstream payloads and exception messages never leave this boundary. */
 async function authJson(path: string, session: CookieSession, init: RequestInit = {}): Promise<Record<string, unknown>> {
-  const headers = museRequestHeaders(session.header(), init.headers);
+  const headers = museRequestHeaders(session.header(path), init.headers);
   const controller = new AbortController();
   // Keep the deadline through the body read and release it when the request is done.
   const timeout = setTimeout(() => controller.abort(), 20_000);
@@ -484,8 +495,8 @@ async function authJson(path: string, session: CookieSession, init: RequestInit 
       await response.body?.cancel();
       throw new ProbeError(path, "upstream_http_error", response.status);
     }
-    // Persist rotation immediately: a later JSON/read failure must not lose a new ticket.
-    session.apply(response.headers.getSetCookie());
+    // Only commit successful responses, before a body read failure can lose the ticket.
+    session.apply(response.headers.getSetCookie(), path);
     const reader = response.body?.getReader();
     if (!reader) throw new ProbeError(path, "empty_response");
     let size = 0;
@@ -558,23 +569,27 @@ function requestHatchToken(session: CookieSession, vmId: string, accessToken: st
 }
 
 /** 触发 Muse 官方休眠 VM 唤醒接口（POST /api/hatch/vm/wake）。 */
-async function wakeMuseVm(vmId: string, cookieHeaderValue: string, accessToken?: string): Promise<boolean> {
+async function wakeMuseVm(vmId: string, session: CookieSession, accessToken?: string): Promise<boolean> {
+  const path = "/api/hatch/vm/wake";
+  const cookieHeaderValue = session.header(path);
   if (!vmId || !cookieHeaderValue) return false;
   const headers = museRequestHeaders(cookieHeaderValue);
   if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
-    const resp = await fetch(`${MUSE_ORIGIN}/api/hatch/vm/wake`, {
+    const resp = await fetch(`${MUSE_ORIGIN}${path}`, {
       method: "POST",
       headers,
       body: JSON.stringify({ vm_id: vmId }),
       redirect: "manual",
       signal: controller.signal,
     });
+    if (resp.ok) session.apply(resp.headers.getSetCookie(), path);
     await resp.body?.cancel();
     return resp.ok;
-  } catch {
+  } catch (error) {
+    if (error instanceof ProbeError) throw error;
     return false;
   } finally {
     clearTimeout(timeout);
@@ -616,15 +631,13 @@ export async function openNoiseWebSocket(url: URL,
 /** 建立 Noise WebSocket 连接；当检测到休眠 VM (502/503/504) 时自动调用官方 /api/hatch/vm/wake 唤醒并重试。 */
 async function openNoiseWithAutoWake(
   url: URL,
-  vmId: string,
-  cookieHeaderValue: string,
-  accessToken?: string,
+  wake: () => Promise<boolean>,
 ): Promise<Response> {
   try {
     return await openNoiseWebSocket(url);
   } catch (error) {
     if (!isVmSleepingError(error)) throw error;
-    const woke = await wakeMuseVm(vmId, cookieHeaderValue, accessToken);
+    const woke = await wake();
     if (!woke) throw error;
     let lastError: unknown = error;
     for (const delayMs of [2000, 3000]) {

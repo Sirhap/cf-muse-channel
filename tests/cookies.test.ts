@@ -66,3 +66,15 @@ describe("Cookie syntax, scope and expiration boundaries", () => {
     },
   );
 });
+
+it("preserves same-name cookies across paths and only deletes the matching scope", () => {
+  const jar = applySetCookies(initialCookies("sid=root"), [
+    "sid=api; Path=/api", "sid=auth; HttpOnly", "sid=ignored; Domain=other.test",
+  ], 1000, "/api/auth/check");
+  const saved = JSON.parse(JSON.stringify(jar));
+  expect(cookieHeader(saved, 1001, "/api/auth/check")).toBe("sid=auth; sid=api; sid=root");
+  expect(cookieHeader(saved, 1001, "/api/authentication")).toBe("sid=api; sid=root");
+  expect(cookieHeader(saved, 1001, "/apix")).toBe("sid=root");
+  const deleted = applySetCookies(saved, ["sid=; Max-Age=0"], 1002, "/api/auth/check");
+  expect(cookieHeader(deleted, 1003, "/api/auth/check")).toBe("sid=api; sid=root");
+});
