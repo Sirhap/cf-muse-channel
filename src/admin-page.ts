@@ -1,3 +1,4 @@
+import { installHead } from "./admin-install";
 import { mobileConsole } from "./mobile-console";
 import { mobileAccounts } from "./mobile-accounts";
 import { mobileStyles } from "./mobile-styles";
@@ -52,6 +53,7 @@ export function adminPage(local = false, signedIn = false): Response {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${installHead}
 <title>Cookie 账号池 · Muse Relay</title>
 <style nonce="${nonce}">${adminStyles}${signedIn ? mobileStyles : ""}</style>
 </head>
@@ -294,6 +296,7 @@ export function adminLoginPage(error = "", status = 200): Response {
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+${installHead}
 <title>登录管理台 · Muse Relay</title>
 <style nonce="${nonce}">${adminStyles}</style>
 </head>
@@ -323,7 +326,7 @@ function htmlResponse(html: string, nonce: string, status = 200): Response {
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "same-origin",
-      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; manifest-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
     },
   });
 }

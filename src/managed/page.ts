@@ -1,3 +1,4 @@
+import { installHead } from "../admin-install";
 import { mobileConsole } from "../mobile-console";
 import { mobileManaged } from "./mobile";
 import { mobileStyles } from "../mobile-styles";
@@ -16,6 +17,7 @@ export function managedPage(local = false, bot?: { slot: string }) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+${installHead}
 <title>CF 渠道托管 · Muse Relay</title>
 <style nonce="${nonce}">${adminStyles}${weixinPairingStyle}${botAdminStyles}${mobileStyles}</style>
 </head>
@@ -761,7 +763,7 @@ setInterval(() => { if (!document.hidden) void refresh(); }, 20000);
       "Referrer-Policy": "same-origin",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
-      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; img-src data:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`,
+      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; img-src data: 'self'; manifest-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`,
     },
   });
 }

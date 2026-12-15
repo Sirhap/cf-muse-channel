@@ -1,3 +1,4 @@
+import { installAsset } from "./admin-install";
 import { MANAGED_BOTS_PATH, botActionAllowed, managedBotRoute } from "./managed/bots";
 import { WEIXIN_PAIRING_PATH } from "./managed/weixin-pairing";
 import { AdminInputError, readAdminLogin } from "./admin-input";
@@ -18,6 +19,10 @@ export async function handleAdminRoute(request: Request, env: Env & RelayKeyBind
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if ((!local && url.protocol !== "https:") || !validAdminKey(key) || key === env.DEMO_KEY || key === env.MANAGED_DEMO_KEY) {
     return json({ error: "not_found" }, 404);
+  }
+  if (request.method === "GET") {
+    const asset = installAsset(path);
+    if (asset) return asset;
   }
   if (path === "/channel-health" || path === "/cookie-health") {
     if (request.method !== "GET") return json({ error: "not_found" }, 404);

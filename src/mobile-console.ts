@@ -1,6 +1,9 @@
+import { installScript } from "./admin-install";
 /** Shared mobile navigation. The desktop DOM stays in place until the breakpoint matches. */
 export const mobileConsole = String.raw`
+${installScript}
 function mobileConsole(setup) {
+  const install = homeScreenInstall();
   const narrow = matchMedia("(max-width: 720px)");
   let dispose;
   const icons = {
@@ -93,10 +96,12 @@ function mobileConsole(setup) {
       card.append(main.querySelector(".relay-lines").cloneNode(true));
       return card;
     }
+    const addInstallAction = install({sheet,el,action,dialog,undo});
     const more = action("•••", () => {
       const panel = sheet("控制台");
       const logout = document.querySelector(".account-actions form").cloneNode(true);
       logout.querySelector("button").className = "secondary";
+      addInstallAction(panel);
       panel.append(el("p","muted","所有时间均为北京时间"),logout);
     });
     more.setAttribute("aria-label","控制台菜单");

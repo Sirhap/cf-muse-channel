@@ -81,6 +81,16 @@ export const mobileStyles = `
   .m-sheet[open] { display: grid; gap: 12px; }
   .m-sheet::before { content: ""; margin: auto; width: 46px; height: 5px; border-radius: 4px; background: #b9c9cb; }
   .m-sheet::backdrop { background: #071d2573; }
+  .install-intro { display: flex; align-items: center; gap: 14px; padding: 14px; background: white; border-radius: 16px; }
+  .install-intro img { width: 56px; height: 56px; border-radius: 13px; }
+  .install-intro strong { font: 700 18px/1.4 var(--display); }
+  .install-intro p { margin-top: 3px; }
+  .install-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .install-steps { list-style: none; margin: 0; padding: 0; counter-reset: install; }
+  .install-steps li { display: flex; align-items: flex-start; gap: 12px; padding: 10px 0; font-size: 14px; }
+  .install-steps li .m-icon { margin-left: auto; }
+  .install-steps li::before { counter-increment: install; content: counter(install); flex: none;
+    background: #d8f0e9; color: var(--accent); text-align: center; font-weight: 700; width: 24px; line-height: 24px; border-radius: 50%; }
   .m-sheet h2 { font-size: 22px; }
   .m-sheet h3 { margin: 4px 0 0; font-size: 17px; }
   .m-sheet button.m-close { font-size: 24px; width: 44px; color: var(--muted); }
