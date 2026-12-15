@@ -1,15 +1,19 @@
-# CF Muse Channel · Cookie 连接版
+# CF Muse Channel · 微信与企业微信托管
 
-这个仓库提供 CF 独立渠道托管、Cookie 中转和 Python 验证客户端，替换原来的网页聊天、Durable Object 房间、MCP 与 hook 接入器实现。旧代码保留在 Git 历史中，替换前基线为 `43ea75f`。
+把 Muse 接入微信和企业微信，由 Cloudflare Workers 负责收发文字与媒体、排队执行任务和投递回复。独立托管模式无需在电脑上常驻 Python 客户端。部署后打开 `/admin`，即可在手机或桌面浏览器中管理多个 Muse 账号、机器人、网络审批和消息推送。
+
+[快速开始](#快速开始) · [管理台](#管理台) · [渠道托管](MANAGED_CHANNELS.md) · [网络审批](APPROVALS.md) · [Gadget 配对](#本地-gadget-配对)
+
+托管渠道和审批优先使用 Cookie，连接失败时尝试同一账号已配置的 Gadget。Worker 自动保存轮换后的凭证。Cookie 被撤销或失效时，需要重新登录 Muse 并导入新 Cookie。长连接断开且执行结果未知时，系统不会自动重发任务。
+
+如果已有 Python 适配器，也可以只用 Worker 中转连接。客户端使用独立的 `DEMO_KEY`，Cookie 留在 Worker 端。接入补丁见 [CHANNEL_INTEGRATION.md](CHANNEL_INTEGRATION.md)。
 
 ```text
 Python 客户端 ── HTTPS / WSS ── CF Worker ── Cookie 换证 / WSS ── Muse
        └──────────────── Noise 加密协议 ────────────────────────┘
 ```
 
-CF 可直接负责微信/企微文字收发、会话队列、Muse 执行和回复投递，见 [MANAGED_CHANNELS.md](MANAGED_CHANNELS.md)。原 Python 适配模式继续可用。CF 同时负责 Cookie 认证、WebSocket 中转和自主网络审批。Cookie 放在 CF Secret，客户端使用独立 `DEMO_KEY`，只连接配置好的 Worker。
-
-当前版本提供微信、企业微信的连接适配器和最小接入补丁，见 [CHANNEL_INTEGRATION.md](CHANNEL_INTEGRATION.md)；实际部署与手机收发验收分别记录，不包含聊天网页。Worker 会接收服务端返回的新 Cookie，并自动续期；会话被服务端撤销或已失效时仍需重新登录导入。长连接断开或结果未知时不会自动重发任务。
+旧版网页聊天、Durable Object 房间、MCP 和 hook 接入器保留在历史基线 `43ea75f`。当前网页用于运维管理。
 
 ## 快速开始
 
@@ -104,9 +108,28 @@ export DEMO_KEY
 
 部署需要 SQLite Durable Objects；默认配置创建独立的 `MuseCredentials` 类和命名空间，只用于本账号凭证，与旧项目的聊天房间无关。
 
-## 手动更换 Cookie
+## 管理台
 
-在 Worker 的 Secret 中设置独立的 `MUSE_ADMIN_KEY`（12–512 个可打印 ASCII 字符，不含空格，且与 `DEMO_KEY` 不同），然后打开自定义域名的 `/admin`。点击「登录管理」进入独立登录页，使用管理密钥登录后可查询当前状态，或粘贴 Muse 请求头的 `name=value; name2=value2` 并点 **验证并保存**。可带开头的 `Cookie:`；也可使用本项目扩展导出的 cookies.json，优先读取明细中的 Muse 域名、路径和过期时间。单行请求头缺少这些信息，只能按根路径会话 Cookie 导入。管理台支持中文和手机布局。登录后可查看最近一次每日 Cron 的实际结果和 Worker 审批轮询状态；渠道卡片打开即显示，无需管理密钥，并在页面可见时自动刷新。公开接口只返回两个状态标签，读取的是 Worker 既有审批轮询顺带采集的快照，访问页面不会触发 Muse 请求。登录后会显示每条渠道的最近信号时间。150 秒内收到腾讯成功回包才显示「网关正常」；还未发布回包时间的旧网关最多显示「近期已连接」。超时、断开和无法读取分别显示，不用历史成功冒充在线。未设置有效管理密钥时，管理路由返回 404。
+在 Worker 的 Secret 中设置独立的 `MUSE_ADMIN_KEY`，使用 12–512 个不含空格的可打印 ASCII 字符，与 `DEMO_KEY` 和 `MANAGED_DEMO_KEY` 分开。打开自定义域名的 `/admin`，点击「登录管理」并输入管理密钥。未设置有效管理密钥时，管理路由返回 404。
+
+登录后，浏览器视口宽度 **不超过 720px** 时显示手机界面，可通过底部导航切换四个页面。更宽的窗口沿用桌面布局，在顶部「Cookie 管理」和「渠道托管」之间切换。
+
+| 手机入口 | 主要操作 | 桌面入口 |
+| --- | --- | --- |
+| 渠道 `/admin/managed` | 查看网关、会话与队列，打开机器人详情管理扫码授权、凭证和白名单。在「运行工具」中诊断网关、同步 Outbox、查看任务和投递记录。 | 渠道托管 |
+| 账号 `/admin` | 新增或批量导入账号，测活、续期、调整调度策略。点账号卡片的「更多」可更换凭证、测试 Gadget 或分配渠道。 | Cookie 管理 → 账号管理 |
+| 审批 `/admin#approvals` | 查看自动审批状态，选择账号后点「查询待审批」，核对目标和到期时间后可逐条「放行一次」。 | Cookie 管理 → 待人工审批 |
+| 推送 `/admin/managed#push` | 选择自动优选、仅微信或仅企业微信，指定目标会话并发送消息。从附加机器人详情进入推送时，只使用该机器人。 | 渠道托管 → 主动消息推送 / 渠道测试台 |
+
+「查询待审批」只读取列表。「立即轮询」会执行已启用的自动审批规则。渠道分配只影响新会话，已有会话继续使用原账号和虚机。
+
+未登录时，概览页展示最近的 Cookie 验证结果和渠道状态，页面可见时自动刷新。公开渠道接口只返回两个状态标签，读取已有快照，不会触发 Muse 请求。登录后可查看各渠道最近信号时间。150 秒内收到腾讯成功回包才显示「网关正常」，旧网关缺少回包时间时最多显示「近期已连接」。
+
+### 手动更换 Cookie
+
+在「账号」中选择目标账号，点击「更多」→「更换 Cookie」。需要重新登录的账号可直接点卡片上的「更换 Cookie」。桌面端在账号所在行操作。
+
+粘贴 Muse 请求头 `name=value; name2=value2`（可带 `Cookie:` 前缀），或导入浏览器扩展导出的 `cookies.json`，再点「验证并保存」。当前仓库版本优先读取 JSON 明细中的 Muse 域名、路径和过期时间。单行请求头缺少这些信息，只能按根路径会话 Cookie 导入。
 
 Worker 使用候选 Cookie 换证、建立 Noise 连接并调用只读 `sessions.list`。成功时才将候选及服务端轮换结果一次写入已有 Durable Object；失败不覆盖当前凭证记录。保存和定时续期共用串行更新，之后的新建连和自动续期会使用更新后保存的 Cookie。现有连接不主动断开。保持种子 Secret 和 VM ID 不变时，重启或代码部署会继续使用已保存值；重新上传不同的 Cookie 种子或更改 VM ID 会按原规则重新初始化。
 
@@ -116,9 +139,9 @@ Worker 使用候选 Cookie 换证、建立 Noise 连接并调用只读 `sessions
 
 项目提供 [Muse Gadget 浏览器扩展](muse-gadget-extension/README.md)和[命令行工具](extensions/gadget-token/README.md)。配对后可以在本机验证设备凭证、Noise 连接和订阅。微信、企微托管和 Worker 审批优先使用 Cookie，连接失败时尝试对应账号的 Gadget。已有会话只接续原虚机。通用 `/ws` 使用 Cookie。
 
-执行 `bun extensions/gadget-token/cli.ts export`，然后在管理台对应账号下点「添加 Gadget」。粘贴导出的 `gadget-credentials.json` 全文，或选择该文件，再点「验证并保存」。Worker 会验证设备访问令牌能否发现 Muse VM。若 Muse 拒绝令牌，先用本地工具刷新、重新导出，再导入。
+执行 `bun extensions/gadget-token/cli.ts export`。手机端进入「账号」→ 目标账号的「更多」→「添加 Gadget」，桌面端直接点账号所在行的「添加 Gadget」。粘贴导出的 `gadget-credentials.json` 全文，或选择该文件，再点「验证并保存」。Worker 会验证设备访问令牌能否发现 Muse VM。若 Muse 拒绝令牌，先用本地工具刷新、重新导出，再导入。
 
-已配置的账号可在管理台点击「更换 Gadget」→「Gadget 独立测试」。测试使用该账号已保存的设备访问令牌，发现默认虚机、建立 WebSocket 和 Noise 连接、检查 `/chat/subscribe` 返回成功后立即关闭。不会使用 Cookie、刷新设备令牌、发送消息或读取聊天历史。订阅通过不代表消息发送或历史读取权限已验证。
+已配置的账号可在手机端点「账号」→「更多」→「Gadget 独立测试」，桌面端点「更换 Gadget」→「Gadget 独立测试」。测试使用该账号已保存的设备访问令牌，发现默认虚机、建立 WebSocket 和 Noise 连接、检查 `/chat/subscribe` 返回成功后立即关闭。不会使用 Cookie、刷新设备令牌、发送消息或读取聊天历史。订阅通过不代表消息发送或历史读取权限已验证。
 
 导入成功后，由 Worker 负责轮换这一份 Gadget 凭证。每五分钟检查到期记录，成功续期后约两小时再续期。网络或服务异常会重试，Muse 明确返回 401 时暂停这一账号的续期。管理台在「更换 Gadget」中显示最近续期结果。同一个 Gadget 的刷新令牌会在续期时轮换，导入后请让 Worker 独占续期，避免同时从 Mac 扩展刷新同一份凭证。
 
