@@ -304,6 +304,21 @@ export class MuseRpc {
     return this.sendRequest(stream, path, service, method, body);
   }
 
+  /** Check only the subscription response on a dedicated socket. Caller closes it immediately. */
+  async probeSubscription(): Promise<number> {
+    if (this.closedError) throw this.closedError;
+    const stream = this.stream++;
+    this.streams.set(stream, { queue: [] });
+    try {
+      await this.sendRequest(stream, '/chat/subscribe', 0, 'POST', {});
+      const frame = await this.readStream(stream, 15_000);
+      if (!frame.has(3) || frame.has(5)) throw new Error('subscription_no_response');
+      return Number(getNumber(fields(getBytes(frame, 3)), 1));
+    } finally {
+      this.streams.delete(stream);
+    }
+  }
+
   /** Register before sending. A zero idle timeout ties the stream to the socket lifetime. */
   async subscribe(path: string, body: unknown, onEvent: (event: unknown) => void, idleTimeout = 120_000) {
     if (this.closedError) throw this.closedError;

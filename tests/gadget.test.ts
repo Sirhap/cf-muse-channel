@@ -1,3 +1,4 @@
+import { MuseRpc } from "../src/noise";
 import { createScheduledController, env, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import worker, { handleRequest } from "../src/index";
@@ -168,5 +169,50 @@ describe("Worker Gadget credential import", () => {
       "https://api.muse.ai/fetch_vms", "https://api.muse.ai/device_token/refresh",
     ]);
     expect(await (await stub.fetch(request("/admin/gadget"))).json()).toMatchObject({ last_refreshed_at: expect.any(Number) });
+  });
+});
+
+it("probes only the selected Gadget, checks the subscription response and closes without rotating", async () => {
+  await runInDurableObject(env.CREDENTIALS.getByName("gadget-independent-probe"), async (instance, state) => {
+    const account = { "X-Muse-Account": "primary-account" };
+    const call = (headers: HeadersInit) => handleRequest(request("/admin/gadget/probe", {}, headers), bindings, req => instance.fetch(req));
+    expect((await call({ ...account, Authorization: "Bearer invalid" })).status).toBe(401);
+    expect((await call({ ...account, Origin: "https://other.test" })).status).toBe(403);
+    expect((await call({})).status).toBe(404);
+    expect(await (await call(account)).json()).toEqual({ ok: false, stage: "credentials" });
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const headers = new Headers(init?.headers);
+      if (headers.has("Cookie")) throw new Error("unexpected cookie");
+      if (url.pathname === "/fetch_vms" && headers.get("Authorization") === "Bearer synthetic-device-access") {
+        return Response.json({ vm_list: [{ vm_id: "test-vm", vm_auth_token: "test-gateway" }] });
+      }
+      if (url.pathname === "/v1/noise" && headers.get("Authorization") === "Bearer test-gateway") {
+        const [client, server] = Object.values(new WebSocketPair());
+        server.accept();
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      throw new Error("unexpected endpoint");
+    });
+    vi.stubGlobal("fetch", fetcher);
+    expect((await instance.fetch(request("/admin/gadget", fixture, account))).ok).toBe(true);
+    const snapshot = () => state.storage.sql.exec("SELECT * FROM gadget_credentials").toArray();
+    const before = snapshot();
+    const close = vi.fn();
+    const probeSubscription = vi.fn().mockResolvedValueOnce(200).mockResolvedValueOnce(403).mockRejectedValueOnce(new Error("private"));
+    const connect = vi.spyOn(MuseRpc, "connect").mockImplementation(async socket => {
+      socket.accept();
+      return { probeSubscription, close: () => { close(); socket.close(); } } as unknown as MuseRpc;
+    });
+    try {
+      expect(await (await call(account)).json()).toEqual({ ok: true, stage: "subscription", status: 200 });
+      expect(await (await call(account)).json()).toEqual({ ok: false, stage: "subscription", status: 403 });
+      expect(await (await call(account)).json()).toEqual({ ok: false, stage: "subscription" });
+      fetcher.mockResolvedValueOnce(new Response(null, { status: 401 }));
+      expect(await (await call(account)).json()).toEqual({ ok: false, stage: "discovery", error: "access_rejected" });
+      expect(close).toHaveBeenCalledTimes(3);
+      expect(fetcher).toHaveBeenCalledTimes(8);
+      expect(snapshot()).toEqual(before);
+    } finally { connect.mockRestore(); }
   });
 });

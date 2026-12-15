@@ -446,6 +446,11 @@ export class MuseCredentials extends DurableObject<Env> {
       }
       return this.gadgetSocket(requestedAccount, request.headers.get(MUSE_VM_HEADER) || undefined);
     }
+    if (path === "/admin/gadget/probe" && request.method === "POST") {
+      if (!requestedAccount || !this.hasAccount(requestedAccount)) return json({ error: "account_not_found" }, 404);
+      const result = await this.gadgets.exclusive(requestedAccount, () => this.gadgets.probe(requestedAccount));
+      return result ? json(result) : json({ error: "gadget_credentials_busy" }, 409);
+    }
     if (path === "/admin/gadget") return this.manageGadget(request, requestedAccount);
     if (path === MANUAL_APPROVAL_LIST || MANUAL_APPROVAL_ALLOW.test(path)) {
       // A manual decision must stay on the account that owns the approval ID.

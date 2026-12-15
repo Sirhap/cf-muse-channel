@@ -249,6 +249,8 @@ export function adminPage(local = false, signedIn = false): Response {
         <div class="heading-with-badge"><h2 id="gadget-title">添加 Gadget 凭证</h2><span class="tag" id="gadget-account"></span></div>
       </div>
       <p class="muted" id="gadget-status">验证设备令牌能否发现 Muse VM。</p>
+      <button type="button" class="secondary" id="gadget-probe" hidden>Gadget 独立测试</button>
+      <output class="status-banner" id="gadget-probe-result" role="status" aria-live="polite" hidden></output>
       <form id="gadget-editor" method="post" autocomplete="off" data-max-bytes="${MAX_GADGET_BODY_BYTES}" aria-describedby="gadget-status">
         <label for="gadget-json">粘贴 Gadget 凭证 JSON</label>
         <textarea id="gadget-json" maxlength="${MAX_GADGET_BODY_BYTES}" placeholder="粘贴 gadget-credentials.json 的完整内容" spellcheck="false" autocapitalize="off"></textarea>

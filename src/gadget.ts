@@ -98,7 +98,7 @@ export type GadgetSocket = { kind: "ready"; socket: Response }
 
 /** Use the VM token for the gateway upgrade. A pinned session requires that exact VM. */
 export async function openGadgetSocket(accessToken: string,
-                                       expectedVm?: string): Promise<GadgetSocket> {
+                                       expectedVm?: string, onVmSelected?: () => void): Promise<GadgetSocket> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = await discoverGadgetVms(accessToken);
     if (!result.ok) return { kind: result.error === "gadget_token_rejected" ? "access_rejected" : "temporary" };
@@ -113,6 +113,7 @@ export async function openGadgetSocket(accessToken: string,
       const listed = expectedVm ? result.vms.some((value) => object(value)?.vm_id === expectedVm) : result.vms.length > 0;
       return { kind: listed ? "temporary" : "unavailable" };
     }
+    onVmSelected?.();
     const url = new URL(`https://${GADGET_NOISE_HOST}/v1/noise`);
     url.searchParams.set("vm_id", vm.id);
     try {

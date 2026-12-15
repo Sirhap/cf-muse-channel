@@ -734,6 +734,8 @@ export const adminScript = String.raw`
     if (!signedIn || !dialog || !editor) return;
     editor.reset();
     editor.dataset.account = account.id;
+    byId("gadget-probe").hidden = !hasTime(account.gadget_verified_at);
+    byId("gadget-probe-result").hidden = true;
     label("gadget-account", account.label);
     byId("gadget-feedback").hidden = true;
     const states = {
@@ -753,6 +755,33 @@ export const adminScript = String.raw`
     if (!dialog) return;
     const editor = byId("gadget-editor");
     const submit = byId("gadget-submit");
+    const probe = byId("gadget-probe");
+    probe.addEventListener("click", async () => {
+      const account = editor.dataset.account;
+      const output = byId("gadget-probe-result");
+      const report = (text, tone = "") => {
+        if (editor.dataset.account !== account || !dialog.open) return;
+        output.hidden = false;
+        label(output.id, text, tone);
+      };
+      probe.disabled = submit.disabled = true;
+      report("正在用已保存的 Gadget 连接 Muse，不使用 Cookie，不发送消息…");
+      try {
+        const response = await fetch("/admin/gadget/probe", {
+          method: "POST", headers: { "X-Muse-Account": account },
+          cache: "no-store", credentials: "same-origin", redirect: "error",
+        });
+        if (response.status === 401) { location.assign("/admin/login"); return; }
+        const result = await response.json();
+        const stages = { credentials: "读取设备凭证", discovery: "发现虚机", websocket: "连接 WebSocket",
+          noise: "Noise 握手", subscription: "订阅事件" };
+        if (response.ok && result.ok) report("测试通过。已发现虚机、完成 Noise 握手并成功订阅事件，测试连接已关闭。", "good");
+        else if (result.error === "access_rejected") report("Muse 拒绝了设备访问令牌，请检查自动续期状态。", "warning");
+        else if (response.status === 409) report("设备凭证正在更新，请稍后重试。", "warning");
+        else report((stages[result.stage] || "Gadget 测试") + "失败" + (result.status ? "（HTTP " + result.status + "）" : "") + "。", "warning");
+      } catch { report("未取得测试结果，请稍后重试。", "warning"); }
+      finally { probe.disabled = submit.disabled = false; }
+    });
     const cancel = byId("gadget-cancel");
     const fileInput = byId("gadget-file");
     const jsonInput = byId("gadget-json");
@@ -781,7 +810,7 @@ export const adminScript = String.raw`
         return;
       }
       const account = editor.dataset.account;
-      submit.disabled = cancel.disabled = fileInput.disabled = jsonInput.disabled = true;
+      probe.disabled = submit.disabled = cancel.disabled = fileInput.disabled = jsonInput.disabled = true;
       showFeedback("正在验证 Gadget 凭证…");
       try {
         const response = await fetch("/admin/gadget", {
@@ -812,7 +841,7 @@ export const adminScript = String.raw`
         label("feedback", "Gadget 凭证已验证并保存。", "good");
         void loadAccounts();
       } catch { showFeedback("连接管理台失败，请稍后重试。", "warning"); }
-      finally { submit.disabled = cancel.disabled = fileInput.disabled = jsonInput.disabled = false; }
+      finally { probe.disabled = submit.disabled = cancel.disabled = fileInput.disabled = jsonInput.disabled = false; }
     });
   }
 

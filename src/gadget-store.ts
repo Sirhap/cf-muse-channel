@@ -1,3 +1,4 @@
+import { MuseRpc } from "./noise";
 import { openGadgetSocket, refreshGadget, type GadgetCredentials, type GadgetSocket } from "./gadget";
 
 const FIRST_REFRESH_MS = 5 * 60_000;
@@ -65,6 +66,28 @@ export class GadgetStore {
       last_refreshed_at: row?.last_refreshed_at ?? null, refresh_error: row?.refresh_error ?? null,
       next_refresh_at: row ? row.next_refresh_at ?? (row.refresh_error === "refresh_token_rejected" ? null : row.verified_at) : null,
     };
+  }
+
+  /** Read only the selected Gadget. Never fall back to Cookie or rotate device credentials. */
+  async probe(id: string) {
+    const row = this.sql.exec<{ value: string }>("SELECT value FROM gadget_credentials WHERE account_id=?", id).toArray()[0];
+    if (!row) return { ok: false, stage: "credentials" };
+    let stage = "discovery";
+    let rpc: MuseRpc | undefined;
+    try {
+      const { accessToken } = JSON.parse(row.value) as GadgetCredentials;
+      const result = await openGadgetSocket(accessToken, undefined, () => { stage = "websocket"; });
+      if (result.kind !== "ready") return { ok: false, stage, error: result.kind };
+      stage = "noise";
+      rpc = await MuseRpc.connect(result.socket.webSocket!);
+      stage = "subscription";
+      const status = await rpc.probeSubscription();
+      return { ok: status >= 200 && status < 300, stage, status };
+    } catch {
+      return { ok: false, stage };
+    } finally {
+      rpc?.close();
+    }
   }
 
   /** Keep device and VM tokens inside the credential coordinator. Retry rotation only after explicit rejection. */

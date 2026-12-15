@@ -69,7 +69,7 @@ export async function handleAdminRoute(request: Request, env: Env & RelayKeyBind
     || (request.method === "POST" && path === "/admin/managed/push")
     || (request.method === "POST" && ["/admin/managed/toggle", "/admin/managed/wake", "/admin/managed/reveal"].includes(path))
     || (request.method === "POST" && [WEIXIN_PAIRING_PATH, "/admin/managed/weixin", "/admin/managed/wecom"].includes(path))
-    || (request.method === "POST" && ["/admin/renew", "/admin/approvals/poll", "/admin/probe-rpc"].includes(path))
+    || (request.method === "POST" && ["/admin/gadget/probe", "/admin/renew", "/admin/approvals/poll", "/admin/probe-rpc"].includes(path))
     || (["GET", "POST"].includes(request.method) && path === "/admin/accounts")
     || request.method === "GET" && path === "/admin/channels"
     || request.method === "POST" && path === "/admin/current-cookie"

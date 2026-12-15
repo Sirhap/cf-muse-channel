@@ -118,6 +118,8 @@ Worker 使用候选 Cookie 换证、建立 Noise 连接并调用只读 `sessions
 
 执行 `bun extensions/gadget-token/cli.ts export`，然后在管理台对应账号下点「添加 Gadget」。粘贴导出的 `gadget-credentials.json` 全文，或选择该文件，再点「验证并保存」。Worker 会验证设备访问令牌能否发现 Muse VM。若 Muse 拒绝令牌，先用本地工具刷新、重新导出，再导入。
 
+已配置的账号可在管理台点击「更换 Gadget」→「Gadget 独立测试」。测试使用该账号已保存的设备访问令牌，发现默认虚机、建立 WebSocket 和 Noise 连接、检查 `/chat/subscribe` 返回成功后立即关闭。不会使用 Cookie、刷新设备令牌、发送消息或读取聊天历史。订阅通过不代表消息发送或历史读取权限已验证。
+
 导入成功后，由 Worker 负责轮换这一份 Gadget 凭证。每五分钟检查到期记录，成功续期后约两小时再续期。网络或服务异常会重试，Muse 明确返回 401 时暂停这一账号的续期。管理台在「更换 Gadget」中显示最近续期结果。同一个 Gadget 的刷新令牌会在续期时轮换，导入后请让 Worker 独占续期，避免同时从 Mac 扩展刷新同一份凭证。
 
 ## 部署独立 Worker
