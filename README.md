@@ -15,6 +15,23 @@ Python 客户端 ── HTTPS / WSS ── CF Worker ── Cookie 换证 / WSS 
 
 旧版网页聊天、Durable Object 房间、MCP 和 hook 接入器保留在历史基线 `43ea75f`。当前网页用于运维管理。
 
+## 管理台截图
+
+以下截图来自本地预览，使用模拟账号和请求。点击图片可查看大图。
+
+| 渠道托管 | 账号池 | 网络审批 | 消息推送 |
+| :---: | :---: | :---: | :---: |
+| ![手机端渠道网关与机器人列表](docs/screenshots/phone-channels.png) | ![手机端账号状态与调度策略](docs/screenshots/phone-accounts.png) | ![手机端待审批请求与到期时间](docs/screenshots/phone-approvals.png) | ![手机端推送渠道与消息编辑](docs/screenshots/phone-push.png) |
+
+<details>
+<summary>展开桌面端截图 · 账号池与渠道托管</summary>
+
+![桌面端账号池、自动续期和人工审批](docs/screenshots/wide-accounts.png)
+
+![桌面端渠道网关、机器人账号和运行诊断](docs/screenshots/wide-channels.png)
+
+</details>
+
 ## 快速开始
 
 需要 Node.js 22+、Python 3.12+，以及你自己的 Muse 凭证。依赖固定版本，协议 SDK 固定到 Git 提交。
