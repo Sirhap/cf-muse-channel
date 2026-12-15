@@ -1,3 +1,6 @@
+import { mobileConsole } from "../mobile-console";
+import { mobileManaged } from "./mobile";
+import { mobileStyles } from "../mobile-styles";
 import { botAdminStyles } from "./bot-admin-styles";
 import { ADMIN_EDITOR_HEADER, botSlotChannel, MANAGED_BOTS_PATH } from "./bots";
 import { consoleHeader, icon, relayLines } from "../admin-page";
@@ -14,7 +17,7 @@ export function managedPage(local = false, bot?: { slot: string }) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CF 渠道托管 · Muse Relay</title>
-<style nonce="${nonce}">${adminStyles}${weixinPairingStyle}${botAdminStyles}</style>
+<style nonce="${nonce}">${adminStyles}${weixinPairingStyle}${botAdminStyles}${mobileStyles}</style>
 </head>
 <body data-authenticated="true">
 <div class="shell">
@@ -209,6 +212,7 @@ const saveErrors = {
 const apiPath = (action) => apiBase + "/" + action;
 
 let latestStatus = null;
+let mobileChannelStatus = null;
 const dirtyForms = { weixin: false, wecom: false };
 const secretMaskTimers = { weixin: null, wecom: null };
 const MASKED_SENTINEL = "••••••••••••••••";
@@ -442,6 +446,7 @@ async function refresh(forceDefaults = false) {
     if (!r.ok) { showBanner(byId("ops-feedback"), "状态读取失败（HTTP " + r.status + "）", "warning"); return; }
     const statusData = await r.json();
     renderStatus(statusData);
+    mobileChannelStatus?.();
     if (statusData.editor_configs) renderChannelDefaults(statusData.editor_configs);
     // Old active objects can continue responding during an ordinary rollout.
     else if (forceDefaults) await loadChannelDefaults(true);
@@ -744,6 +749,8 @@ byId("refresh").addEventListener("click", () => { void refresh(); void loadExtra
 void loadExtraBots();
 void refresh();
 ${weixinPairingScript}
+${mobileConsole}
+${mobileManaged}
 setInterval(() => { if (!document.hidden) void refresh(); }, 20000);
 </script>
 </body>

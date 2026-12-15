@@ -1,3 +1,6 @@
+import { mobileConsole } from "./mobile-console";
+import { mobileAccounts } from "./mobile-accounts";
+import { mobileStyles } from "./mobile-styles";
 import { MAX_COOKIE_LENGTH } from "./admin-input";
 import { MAX_GADGET_BODY_BYTES } from "./gadget";
 import { adminScript } from "./admin-script";
@@ -50,7 +53,7 @@ export function adminPage(local = false, signedIn = false): Response {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cookie 账号池 · Muse Relay</title>
-<style nonce="${nonce}">${adminStyles}</style>
+<style nonce="${nonce}">${adminStyles}${signedIn ? mobileStyles : ""}</style>
 </head>
 <body data-authenticated="${signedIn}">
 <div class="shell">
@@ -277,7 +280,9 @@ export function adminPage(local = false, signedIn = false): Response {
     <footer class="footer"><span>${icon("lock")}凭证仅用于 Muse 验证与连接</span><span>所有时间均为北京时间</span></footer>
   </main>
 </div>
-<script nonce="${nonce}">${adminScript}</script>
+<script nonce="${nonce}">${adminScript}
+${signedIn ? mobileConsole + mobileAccounts : ""}
+</script>
 </body>
 </html>`, nonce);
 }

@@ -1337,11 +1337,13 @@ export const adminScript = String.raw`
     return container;
   }
 
+  let mobileAccountView = null;
   function renderAccountsTable() {
     const tbody = byId("accounts-table-body");
     if (!tbody) return;
     updatePoolHeader();
     tbody.innerHTML = "";
+    mobileAccountView?.start();
     if (!accountList.length) {
       tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无账号数据</td></tr>';
       return;
@@ -1491,8 +1493,9 @@ export const adminScript = String.raw`
       gadgetBtn.addEventListener("click", () => openGadgetDialog(acc));
       actionWrap.appendChild(gadgetBtn);
 
+      let probeBtn, renewBtn, actBtn, delBtn;
       if (acc.configured) {
-        const probeBtn = document.createElement("button");
+        probeBtn = document.createElement("button");
         probeBtn.type = "button";
         probeBtn.className = "secondary btn-sm";
         probeBtn.textContent = "测活";
@@ -1511,7 +1514,7 @@ export const adminScript = String.raw`
         });
         actionWrap.appendChild(probeBtn);
 
-        const renewBtn = document.createElement("button");
+        renewBtn = document.createElement("button");
         renewBtn.type = "button";
         renewBtn.className = "secondary btn-sm";
         renewBtn.textContent = "续期";
@@ -1527,7 +1530,7 @@ export const adminScript = String.raw`
       }
 
       if (!acc.is_default && hasTransportCredential) {
-        const actBtn = document.createElement("button");
+        actBtn = document.createElement("button");
         actBtn.type = "button";
         actBtn.className = "quiet btn-sm";
         actBtn.textContent = "设为首选";
@@ -1536,7 +1539,7 @@ export const adminScript = String.raw`
       }
 
       if (acc.id !== "primary-account" && !acc.is_default) {
-        const delBtn = document.createElement("button");
+        delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "quiet btn-sm btn-danger-quiet";
         delBtn.textContent = "删除";
@@ -1547,6 +1550,11 @@ export const adminScript = String.raw`
 
       tr.append(tdToggle, tdName, tdHealth, tdStat, tdActions);
       tbody.appendChild(tr);
+      mobileAccountView?.add(acc, {
+        toggle: swLabel, health: tdHealth.firstElementChild, cookie: replaceBtn, gadget: gadgetBtn,
+        rename: renameBtn, probe: probeBtn, renew: renewBtn, prefer: actBtn, remove: delBtn,
+        stats: statTop.textContent, detail: subParts.join(" · "),
+      });
     }
   }
 
@@ -1568,9 +1576,9 @@ export const adminScript = String.raw`
     try {
       const response = await fetch("/admin/accounts", { cache: "no-store", credentials: "same-origin" });
       if (response.status === 401) { clearStatus(); location.assign("/admin/login"); return; }
-      if (!response.ok) return;
+      if (!response.ok) { mobileAccountView?.error(); return; }
       applyAccountsData(await response.json());
-    } catch { /* ignore background account poll failure */ }
+    } catch { mobileAccountView?.error(); }
   }
 
   async function mutateAccount(payload, successMessage) {
