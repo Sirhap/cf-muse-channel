@@ -22,7 +22,7 @@ export const weixinPairingPanel = `
 
 export const weixinPairingStyle = `
   .wx-pairing { display:grid; gap:9px; margin:15px 0 13px; padding:13px;
-    border-radius:10px; border:1px solid #d9e1d4; background:#f1f5ed; }
+    border-radius:10px; border:1px solid #c8e4dd; background:#f0faf6; }
   .wx-pairing__header { display:flex; align-items:center; gap:8px; color:#345540; font-size:13px; }
   .wx-pairing__header span { padding:1px 7px; border-radius:999px; background:#dce9d9; font-size:10px; font-weight:700; }
   .wx-pairing > p { margin:0; }

@@ -19,6 +19,29 @@ export function icon(name: keyof typeof paths) {
   return `<svg class="icon" viewBox="0 0 26 26" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${paths[name]}</svg>`;
 }
 
+/** Both consoles use the same navigation and environment marker. */
+export function consoleHeader(local: boolean, signedIn: boolean, page: "accounts" | "managed") {
+  return `<header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand">${icon("relay")}<span>Muse Relay</span></div>
+      <nav aria-label="控制台导航">
+        <a href="/admin"${page === "accounts" ? ' aria-current="page"' : ""}>${icon("key")}Cookie 管理</a>
+        <a href="/admin/managed"${page === "managed" ? ' aria-current="page"' : ""}>${icon("wechat")}渠道托管</a>
+      </nav>
+      <div class="account-actions">
+        <span class="environment"><span aria-hidden="true"></span>${local ? "本地预览" : "生产环境"}</span>
+        ${signedIn ? '<form action="/admin/logout" method="post"><button class="quiet" type="submit">退出登录</button></form>' : '<a class="login-link" href="/admin/login">登录管理</a>'}
+      </div>
+    </div>
+  </header>`;
+}
+
+/** Decorative relay lines, independent of account data. */
+export const relayLines = `<svg class="relay-lines" viewBox="0 0 500 180" fill="none" stroke="currentColor" aria-hidden="true">
+  ${Array.from({ length: 23 }, (_, i) =>
+    `<path d="M0 ${195 + i * 3} C210 ${12 + i * 10} 306 ${298 - i * 4} 515 ${5 + i * 6}"/>`).join("")}
+</svg>`;
+
 export function adminPage(local = false, signedIn = false): Response {
   const nonce = crypto.randomUUID();
   return htmlResponse(`<!doctype html>
@@ -31,27 +54,12 @@ export function adminPage(local = false, signedIn = false): Response {
 </head>
 <body data-authenticated="${signedIn}">
 <div class="shell">
-  <aside class="sidebar" aria-label="控制台导航">
-    <div class="brand">${icon("relay")}<span>Muse Relay</span></div>
-    <div class="sidebar-label">运行控制台</div>
-    <nav>
-      <a href="/admin" aria-current="page">${icon("key")}<span>Cookie 管理</span></a>
-      <a href="/admin/managed">${icon("wechat")}<span>渠道托管</span></a>
-    </nav>
-    <div class="sidebar-footer">${icon("cloud")}<span>Cloudflare Worker</span></div>
-  </aside>
-
+  ${consoleHeader(local, signedIn, "accounts")}
   <main class="main">
-    <div class="topbar">
-      <div class="breadcrumb"><span>控制台</span><span aria-hidden="true">/</span><strong>Cookie 账号池</strong></div>
-      <div class="account-actions">${signedIn ? '<a class="login-link" href="/admin/managed">渠道托管</a>' : ""}<span class="environment"><span aria-hidden="true"></span>${local ? "本地预览" : "生产环境"}</span>
-      ${signedIn ? '<form action="/admin/logout" method="post"><button class="quiet" type="submit">退出登录</button></form>' : '<a class="login-link" href="/admin/login">登录管理</a>'}</div>
-    </div>
-
     <header class="heading heading-bar">
       <div>
         <h1>Cookie 账号池</h1>
-        <p>支持同时开启多个 Muse 账号加入调度池，自动负载均衡、故障冷却切换与每日保活续期</p>
+        <p>管理 Muse 账号、分配渠道并设置故障切换策略。</p>
       </div>
       <div class="heading-actions">
         <button class="secondary" id="open-batch-import" type="button" ${signedIn ? "" : "disabled"}>批量导入</button>
@@ -60,10 +68,11 @@ export function adminPage(local = false, signedIn = false): Response {
     </header>
 
     <section class="metrics" aria-label="凭证与续期概览">
+      ${relayLines}
       <article class="panel metric">
         <div class="metric-top">
-          <div class="metric-label">账号池状态</div>
-          <span class="tag" id="selected-account-badge">主账号 (primary-account)</span>
+          <div class="metric-label">Cookie 状态</div>
+          <span class="tag" id="selected-account-badge">主账号</span>
         </div>
         <div class="metric-value"><span id="cookie-icon" class="health-icon" hidden>${icon("check")}</span><span id="cookie-state">查询中</span></div>
         <div class="metric-note" id="cookie-note">最近一次验证结果</div>
@@ -87,37 +96,18 @@ export function adminPage(local = false, signedIn = false): Response {
       </article>
     </section>
 
-    ${signedIn ? `<section class="panel overview section-block" aria-labelledby="manual-approvals-title">
-      <div class="pool-toolbar">
-        <h2 id="manual-approvals-title">待人工审批</h2>
-        <div class="pool-controls">
-          <label class="strategy-picker"><span>Muse 账号</span><select id="manual-approval-account"><option value="primary-account">主账号</option></select></label>
-          <button class="secondary btn-sm" id="manual-approvals-load" type="button">查询待审批</button>
-          <button class="secondary btn-sm" id="manual-approvals-more" type="button" hidden>加载更多</button>
-        </div>
-      </div>
-      <p class="muted" id="manual-approval-list-note" role="status"></p>
-      <p id="manual-approval-feedback" role="status"></p>
-      <div class="table-wrap" id="manual-approval-table" hidden>
-        <table class="data-table">
-          <thead><tr><th scope="col">请求</th><th scope="col">过期时间</th><th scope="col">操作</th></tr></thead>
-          <tbody id="manual-approval-rows"></tbody>
-        </table>
-      </div>
-    </section>` : ""}
-
     <section class="panel overview section-block" id="accounts-panel" aria-labelledby="accounts-title">
       <div class="pool-toolbar">
         <div class="pool-title-group">
           <div class="heading-with-badge">
-            <h2 id="accounts-title">Muse 账号池（多开调度）</h2>
+            <h2 id="accounts-title">账号管理</h2>
             <div class="pool-stats-pills" id="pool-stats-pills" ${signedIn ? "" : "hidden"}>
               <span class="tag" id="pool-stat-enabled">已开启 —</span>
               <span class="tag" id="pool-stat-healthy">健康可用 —</span>
               <span class="tag" id="pool-stat-alert" hidden></span>
             </div>
           </div>
-          <p class="muted">打开任意多个账号开关即可同时启用并加入调度池；遇连接异常或冷却会自动故障切换到下一个已开启账号。</p>
+          <p class="muted">启用的账号参与调度。遇到连接异常或冷却时，自动切换到其他可用账号。</p>
         </div>
 
         <div class="pool-controls" ${signedIn ? "" : "hidden"}>
@@ -140,7 +130,7 @@ export function adminPage(local = false, signedIn = false): Response {
           <thead>
             <tr>
               <th class="col-toggle">启用</th>
-              <th>账号 / 可用渠道 / VM</th>
+              <th>账号与可用渠道</th>
               <th>健康状态</th>
               <th>调用统计 / 最近验证</th>
               <th class="col-actions">操作</th>
@@ -154,11 +144,30 @@ export function adminPage(local = false, signedIn = false): Response {
       <noscript>请开启 JavaScript 后使用管理页。</noscript>
     </section>
 
+    ${signedIn ? `<section class="panel overview section-block" aria-labelledby="manual-approvals-title">
+      <div class="pool-toolbar">
+        <h2 id="manual-approvals-title">待人工审批</h2>
+        <div class="pool-controls">
+          <label class="strategy-picker"><span>Muse 账号</span><select id="manual-approval-account"><option value="primary-account">主账号</option></select></label>
+          <button class="secondary btn-sm" id="manual-approvals-load" type="button">查询待审批</button>
+          <button class="secondary btn-sm" id="manual-approvals-more" type="button" hidden>加载更多</button>
+        </div>
+      </div>
+      <p class="muted" id="manual-approval-list-note" role="status"></p>
+      <p id="manual-approval-feedback" role="status"></p>
+      <div class="table-wrap" id="manual-approval-table" hidden>
+        <table class="data-table">
+          <thead><tr><th scope="col">请求</th><th scope="col">过期时间</th><th scope="col">操作</th></tr></thead>
+          <tbody id="manual-approval-rows"></tbody>
+        </table>
+      </div>
+    </section>` : ""}
+
     <section class="panel overview section-block" aria-labelledby="channels-title">
       <div class="panel-heading">
         <div>
           <h2 id="channels-title">渠道网关连接状态</h2>
-          <p class="muted">实时展示渠道网关状态。上方账号表中的渠道分配只影响新会话；已有会话继续使用原账号。</p>
+          <p class="muted">渠道分配仅影响新会话，已有会话继续使用原账号。</p>
         </div>
         ${signedIn ? '<a class="secondary btn-sm link-btn" href="/admin/managed">进入渠道托管控制台 →</a>' : `<span class="relay-mark">${icon("relay")}</span>`}
       </div>
@@ -285,9 +294,9 @@ export function adminLoginPage(error = "", status = 200): Response {
 </head>
 <body class="login-page">
 <main class="login-card">
-  <div class="brand">${icon("relay")}<span>Muse Relay</span></div>
+  <div class="login-brand"><div class="brand">${icon("relay")}<span>Muse Relay</span></div>${relayLines}</div>
   <h1>登录管理台</h1>
-  <p>使用管理密钥登录。</p>
+  <p>使用管理密钥访问账号池与渠道托管。</p>
   <form action="/admin/login" method="post">
     <label for="password">管理密钥</label>
     <input id="password" name="password" type="password" maxlength="512" autocomplete="current-password" required autofocus>

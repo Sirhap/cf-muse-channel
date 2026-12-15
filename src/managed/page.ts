@@ -1,6 +1,6 @@
 import { botAdminStyles } from "./bot-admin-styles";
 import { ADMIN_EDITOR_HEADER, botSlotChannel, MANAGED_BOTS_PATH } from "./bots";
-import { icon } from "../admin-page";
+import { consoleHeader, icon, relayLines } from "../admin-page";
 import { adminStyles } from "../admin-styles";
 import { weixinPairingPanel, weixinPairingStyle, weixinPairingScript } from "./weixin-pairing-ui";
 
@@ -18,55 +18,16 @@ export function managedPage(local = false, bot?: { slot: string }) {
 </head>
 <body data-authenticated="true">
 <div class="shell">
-  <aside class="sidebar" aria-label="控制台导航">
-    <div class="brand">${icon("relay")}<span>Muse Relay</span></div>
-    <div class="sidebar-label">运行控制台</div>
-    <nav>
-      <a href="/admin">${icon("key")}<span>Cookie 管理</span></a>
-      <a href="/admin/managed" aria-current="page">${icon("wechat")}<span>渠道托管</span></a>
-    </nav>
-    <div class="sidebar-footer">${icon("cloud")}<span>Cloudflare Worker</span></div>
-  </aside>
-
+  ${consoleHeader(local, true, "managed")}
   <main class="main">
-    <div class="topbar">
-      <div class="breadcrumb"><span>控制台</span><span aria-hidden="true">/</span><strong>渠道托管</strong></div>
-      <div class="account-actions">
-        <a class="login-link" href="/admin">Cookie 管理</a>
-        <span class="environment"><span aria-hidden="true"></span>${local ? "本地预览" : "生产环境"}</span>
-        <form action="/admin/logout" method="post"><button class="quiet" type="submit">退出登录</button></form>
-      </div>
-    </div>
-
     <header class="heading">
       <h1>${scope ? (scope === "weixin" ? "微信机器人" : "企业微信机器人") : "CF 渠道托管"}</h1>
       <p>${scope ? "此机器人拥有独立的凭证、白名单和会话。自动 Outbox 和跨渠道兜底仍由默认渠道处理。"
         : "微信 / 企业微信双向文字与 6MB 媒体原生托管、Outbox 定时推送与网关诊断"}</p>
     </header>
 
-    ${scope ? '<p><a class="secondary btn-sm link-btn" href="/admin/managed">← 返回所有渠道</a></p>' : `
-      <section class="panel overview bot-directory" aria-labelledby="bots-title">
-        <div class="panel-heading">
-          <div>
-            <span class="bot-directory__eyebrow">CHANNEL ACCOUNTS</span>
-            <h2 id="bots-title">机器人账号</h2>
-            <p class="bot-directory__intro">每个账号单独管理凭证和白名单，新增不会覆盖默认渠道。</p>
-          </div>
-        </div>
-        <div class="bot-platforms">
-          ${(["weixin","wecom"] as const).map((kind) => `<article class="bot-platform bot-platform--${kind}">
-            <div class="bot-platform__header">
-              <h3 class="bot-platform__heading"><span class="bot-platform__glyph">${icon(kind === "weixin" ? "wechat" : "wecom")}</span>${kind === "weixin" ? "微信" : "企业微信"}</h3>
-              <button class="bot-platform__add" type="button" data-add-bot="${kind}">${kind === "weixin" ? "＋ 添加微信授权" : "＋ 添加企微机器人"}</button>
-            </div>
-            <ul class="bot-platform__list" id="bot-list-${kind}">
-              <li><a class="bot-platform__row" href="#title-${kind}"><span class="bot-platform__name" id="default-bot-${kind}">默认机器人</span><span class="bot-platform__route"><span class="bot-platform__type">默认</span><span aria-hidden="true">↘</span></span></a></li>
-            </ul>
-          </article>`).join("")}
-        </div>
-        <p id="bot-directory-status" class="bot-platform__empty" role="status"></p>
-      </section>`}
-    <section class="metrics metrics-4" aria-label="托管渠道核心指标">
+    <section class="metrics ${scope ? "metrics-2" : "metrics-4"}" aria-label="托管渠道核心指标">
+      ${relayLines}
       <article class="panel metric ${scope === "wecom" ? "bot-scope-hidden" : ""}">
         <div class="metric-label">微信网关</div>
         <div class="metric-value"><span id="wx-metric-state">查询中</span></div>
@@ -89,6 +50,27 @@ export function managedPage(local = false, bot?: { slot: string }) {
       </article>
     </section>
 
+    ${scope ? '<p><a class="secondary btn-sm link-btn" href="/admin/managed">← 返回所有渠道</a></p>' : `
+      <section class="panel overview bot-directory" aria-labelledby="bots-title">
+        <div class="panel-heading">
+          <div>
+            <h2 id="bots-title">机器人账号</h2>
+            <p class="bot-directory__intro">每个账号单独管理凭证和白名单，新增不会覆盖默认渠道。</p>
+          </div>
+        </div>
+        <div class="bot-platforms">
+          ${(["weixin","wecom"] as const).map((kind) => `<article class="bot-platform bot-platform--${kind}">
+            <div class="bot-platform__header">
+              <h3 class="bot-platform__heading"><span class="bot-platform__glyph">${icon(kind === "weixin" ? "wechat" : "wecom")}</span>${kind === "weixin" ? "微信" : "企业微信"}</h3>
+              <button class="bot-platform__add" type="button" data-add-bot="${kind}">${kind === "weixin" ? "＋ 添加微信授权" : "＋ 添加企微机器人"}</button>
+            </div>
+            <ul class="bot-platform__list" id="bot-list-${kind}">
+              <li><a class="bot-platform__row" href="#title-${kind}"><span class="bot-platform__name" id="default-bot-${kind}">默认机器人</span><span class="bot-platform__route"><span class="bot-platform__type">默认</span><span aria-hidden="true">↘</span></span></a></li>
+            </ul>
+          </article>`).join("")}
+        </div>
+        <p id="bot-directory-status" class="bot-platform__empty" role="status"></p>
+      </section>`}
     <section class="panel overview section-block" aria-labelledby="ops-title">
       <div class="panel-heading">
         <div>
@@ -105,7 +87,7 @@ export function managedPage(local = false, bot?: { slot: string }) {
       <output id="ops-feedback" class="status-banner" role="status" hidden></output>
     </section>
 
-    <div class="grid-2">
+    <div class="grid-2 ${scope ? "single-editor" : ""}">
       ${(["weixin", "wecom"] as const).map((channel) => `<section class="panel editor ${scope && scope !== channel ? "bot-scope-hidden" : ""}" aria-labelledby="title-${channel}">
         <div class="panel-heading">
           <h2 id="title-${channel}">${channel === "weixin" ? icon("wechat") + " 微信渠道" : icon("wecom") + " 企业微信渠道"}</h2>

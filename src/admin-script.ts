@@ -197,7 +197,16 @@ export const adminScript = String.raw`
     } finally { if (channelRequest === request) channelRequest = null; }
   }
 
-  function renderSummary(result) {
+  // The summary describes the last response, even if another row is now selected.
+  let summaryAccount = "primary-account";
+  function renderSummaryAccount() {
+    const owner = accountList.find((account) => account.id === summaryAccount);
+    label("selected-account-badge", owner?.label || (summaryAccount === "primary-account" ? "主账号" : summaryAccount));
+  }
+
+  function renderSummary(result, account) {
+    summaryAccount = account;
+    renderSummaryAccount();
     const state = !result.configured ? "尚未配置" : result.needs_login ? "需要重新登录" : result.ok ? "正常" : "待验证";
     label("cookie-state", state, result.ok ? "good" : result.needs_login ? "warning" : "");
     byId("cookie-icon").hidden = !result.ok;
@@ -736,6 +745,7 @@ export const adminScript = String.raw`
     editor.dataset.account = account.id;
     byId("gadget-probe").hidden = !hasTime(account.gadget_verified_at);
     byId("gadget-probe-result").hidden = true;
+    label("gadget-title", hasTime(account.gadget_verified_at) ? "更换 Gadget 凭证" : "添加 Gadget 凭证");
     label("gadget-account", account.label);
     byId("gadget-feedback").hidden = true;
     const states = {
@@ -958,7 +968,7 @@ export const adminScript = String.raw`
         else label("feedback", message, "warning");
         return;
       }
-      renderSummary(result);
+      renderSummary(result, headers["X-Muse-Account"]);
       void refreshChannels();
       void loadAccounts();
       if (save) {
@@ -1064,8 +1074,9 @@ export const adminScript = String.raw`
     if (pollBtn) pollBtn.disabled = true;
     label("feedback", progressText);
     try {
+      const headers = accountHeaders();
       const response = await fetch(endpoint, {
-        method: "POST", headers: accountHeaders(), cache: "no-store", credentials: "same-origin", redirect: "error",
+        method: "POST", headers, cache: "no-store", credentials: "same-origin", redirect: "error",
       });
       if (response.status === 401) {
         clearStatus();
@@ -1078,7 +1089,7 @@ export const adminScript = String.raw`
         label("feedback", "操作未成功（状态码 " + response.status + "），请检查 Cookie 与上游连接。", "warning");
         return;
       }
-      if ("configured" in data) renderSummary(data);
+      if ("configured" in data) renderSummary(data, headers["X-Muse-Account"]);
       void loadAccounts();
       const msg = formatSuccess(data, response.ok);
       label("feedback", msg.text, msg.tone ?? "good");
@@ -1236,11 +1247,7 @@ export const adminScript = String.raw`
   addEventListener("pageshow", (event) => { if (event.persisted) location.reload(); });
 
   function updatePoolHeader() {
-    const badge = byId("selected-account-badge");
-    if (badge && poolStats) {
-      badge.textContent = "已开启 " + poolStats.enabled + " / " + poolStats.total + " · 可用 " + poolStats.healthy;
-      badge.dataset.tone = poolStats.healthy > 0 ? "good" : "warning";
-    }
+    renderSummaryAccount();
     const enEl = byId("pool-stat-enabled");
     const hlEl = byId("pool-stat-healthy");
     const alEl = byId("pool-stat-alert");
@@ -1351,6 +1358,7 @@ export const adminScript = String.raw`
       swLabel.title = acc.enabled ? "点击停用此账号（移出多开调度池）" : "点击开启此账号（加入多开调度池）";
       const swInput = document.createElement("input");
       swInput.type = "checkbox";
+      swInput.setAttribute("aria-label", "启用账号 " + acc.label);
       swInput.checked = Boolean(acc.enabled);
       const hasGadget = hasTime(acc.gadget_verified_at);
       const hasTransportCredential = acc.configured || hasGadget;
@@ -1377,6 +1385,7 @@ export const adminScript = String.raw`
       renameBtn.type = "button";
       renameBtn.className = "quiet rename-btn";
       renameBtn.title = "重命名账号";
+      renameBtn.setAttribute("aria-label", "重命名账号 " + acc.label);
       renameBtn.textContent = "✎";
       renameBtn.addEventListener("click", () => {
         const nextName = prompt("修改账号备注名称：", acc.label);
