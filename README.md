@@ -17,20 +17,11 @@ Python 客户端 ── HTTPS / WSS ── CF Worker ── Cookie 换证 / WSS 
 
 ## 管理台截图
 
-以下截图来自本地预览，使用模拟账号和请求。点击图片可查看大图。
+截图使用模拟数据，点击可查看大图。
 
-| 渠道托管 | 账号池 | 网络审批 | 消息推送 |
-| :---: | :---: | :---: | :---: |
-| ![手机端渠道网关与机器人列表](docs/screenshots/phone-channels.png) | ![手机端账号状态与调度策略](docs/screenshots/phone-accounts.png) | ![手机端待审批请求与到期时间](docs/screenshots/phone-approvals.png) | ![手机端推送渠道与消息编辑](docs/screenshots/phone-push.png) |
-
-<details>
-<summary>展开桌面端截图 · 账号池与渠道托管</summary>
-
-![桌面端账号池、自动续期和人工审批](docs/screenshots/wide-accounts.png)
-
-![桌面端渠道网关、机器人账号和运行诊断](docs/screenshots/wide-channels.png)
-
-</details>
+| 移动端 · 渠道托管 | 桌面端 · 账号池 |
+| :---: | :---: |
+| [<img src="docs/screenshots/phone-channels.png" width="240" alt="手机端渠道网关与机器人列表">](docs/screenshots/phone-channels.png) | [<img src="docs/screenshots/wide-accounts.png" width="660" alt="桌面端账号池、续期与审批状态">](docs/screenshots/wide-accounts.png) |
 
 ## 快速开始
 
