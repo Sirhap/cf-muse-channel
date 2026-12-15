@@ -1,6 +1,6 @@
 /** Mobile account cards delegate mutations to the same controls as the desktop table. */
 export const mobileAccounts = String.raw`
-if (signedIn) mobileConsole(({ root, main, page, el, action, row, glyph, heading, hero, sheet, show, move, undo }) => {
+if (signedIn) mobileConsole(byId("accounts-shell"), ({ root, main, page, el, action, row, glyph, heading, hero, sheet, show, move, undo }) => {
   const accounts = page("accounts");
   const approvals = page("approvals");
   const summary = hero();

@@ -1,9 +1,12 @@
 /** Mobile views use the existing scoped API, live status, QR flow and form submissions. */
 export const mobileManaged = String.raw`
-mobileConsole(({ root, main, page, el, action, row, glyph, heading, hero, sheet, show, move, on, undo }) => {
+mobileConsole(byId("managed-shell"), ({ root, main, page, el, action, row, glyph, heading, hero, sheet, show, move, on, undo }) => {
   const overview = page("channels");
   const push = page("push");
   const kinds = botScope ? [botScope] : ["weixin","wecom"];
+  on(byId("managed-shell"), "console-leave", () => {
+    for (const kind of kinds) setSecretMaskUI(kind, false);
+  });
   const feedback = el("div","m-feedback");
   move(byId("ops-feedback"),feedback);
   root.append(feedback);

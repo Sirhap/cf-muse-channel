@@ -1234,12 +1234,13 @@ export const adminScript = String.raw`
   revealCookie?.addEventListener("click", () => void toggleCurrentCookie());
   copyCookie?.addEventListener("click", () => void copyCurrentCookie());
   byId("clear")?.addEventListener("click", () => { resetModalInput(); cookie?.focus(); });
-  setInterval(renderChannels, 5000);
-  setInterval(() => { if (!document.hidden) void loadPublicChannels(); }, 30_000);
+  const accountsVisible = () => !document.hidden && !byId("accounts-shell").hidden;
+  setInterval(() => { if (accountsVisible()) renderChannels(); }, 5000);
+  setInterval(() => { if (accountsVisible()) void loadPublicChannels(); }, 30_000);
   setInterval(() => { if (!document.hidden && !signedIn) void loadPublicCookie(); }, 30_000);
-  setInterval(() => { if (signedIn && !document.hidden) void refreshChannels(); }, 60_000);
+  setInterval(() => { if (signedIn && accountsVisible()) void refreshChannels(); }, 60_000);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) { hideCurrentCookie(); return; }
+    if (!accountsVisible()) { hideCurrentCookie(); return; }
     if (signedIn) void refreshChannels();
     else { void loadPublicChannels(); void loadPublicCookie(); }
   });

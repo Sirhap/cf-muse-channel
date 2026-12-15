@@ -32,7 +32,7 @@ export async function handleAdminRoute(request: Request, env: Env & RelayKeyBind
   const token = adminSessionToken(request);
   const hash = token ? await adminSessionHash(token, key) : null;
   const signedIn = async () => Boolean(hash && sessions && await sessions.hasAdminSession(hash));
-  if (path === "/admin" && request.method === "GET") return adminPage(local, await signedIn());
+  if (path === "/admin" && request.method === "GET") return await signedIn() ? managedPage(local, undefined, "accounts") : adminPage(local);
   if (path === "/admin/login") {
     if (request.method === "GET") return await signedIn() ? adminSessionRedirect("/admin") : adminLoginPage();
     if (request.method !== "POST") return json({ error: "not_found" }, 404);

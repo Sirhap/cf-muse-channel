@@ -1,28 +1,17 @@
-import { installHead } from "../admin-install";
-import { mobileConsole } from "../mobile-console";
 import { mobileManaged } from "./mobile";
-import { mobileStyles } from "../mobile-styles";
 import { botAdminStyles } from "./bot-admin-styles";
 import { ADMIN_EDITOR_HEADER, botSlotChannel, MANAGED_BOTS_PATH } from "./bots";
-import { consoleHeader, icon, relayLines } from "../admin-page";
-import { adminStyles } from "../admin-styles";
+import { consoleDocument, consoleHeader, icon, relayLines } from "../admin-page";
 import { weixinPairingPanel, weixinPairingStyle, weixinPairingScript } from "./weixin-pairing-ui";
 
-export function managedPage(local = false, bot?: { slot: string }) {
+/** Both signed-in entry points share navigation. Bot editors keep their scoped API. */
+export function managedPage(local = false, bot?: { slot: string }, entry: "channels" | "accounts" = "channels") {
   const scope = bot ? botSlotChannel(bot.slot) : null;
   const apiBase = scope ? MANAGED_BOTS_PATH + "/" + bot!.slot : "/admin/managed";
-  const nonce = crypto.randomUUID();
-  return new Response(`<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-${installHead}
-<title>CF 渠道托管 · Muse Relay</title>
-<style nonce="${nonce}">${adminStyles}${weixinPairingStyle}${botAdminStyles}${mobileStyles}</style>
-</head>
-<body data-authenticated="true">
-<div class="shell">
+  return consoleDocument(local, true, {
+    bot: !!bot,
+    styles: weixinPairingStyle + botAdminStyles,
+    markup: `<div class="shell" id="managed-shell">
   ${consoleHeader(local, true, "managed")}
   <main class="main">
     <header class="heading">
@@ -186,8 +175,8 @@ ${installHead}
 
     <footer class="footer"><span>${icon("lock")}渠道密钥默认遮盖，仅在管理员主动查看时只读显示</span><span>所有时间均为北京时间</span></footer>
   </main>
-</div>
-<script nonce="${nonce}">
+</div>`,
+    script: `
 const byId = (id) => document.getElementById(id);
 const labels = { weixin: "微信", wecom: "企业微信" };
 const phases = {
@@ -751,19 +740,8 @@ byId("refresh").addEventListener("click", () => { void refresh(); void loadExtra
 void loadExtraBots();
 void refresh();
 ${weixinPairingScript}
-${mobileConsole}
 ${mobileManaged}
-setInterval(() => { if (!document.hidden) void refresh(); }, 20000);
-</script>
-</body>
-</html>`, {
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-      "Referrer-Policy": "same-origin",
-      "X-Content-Type-Options": "nosniff",
-      "X-Frame-Options": "DENY",
-      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; img-src data: 'self'; manifest-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`,
-    },
-  });
+setInterval(() => { if (!document.hidden && !byId("managed-shell").hidden) void refresh(); }, 20000);
+`,
+  }, !!bot || entry === "channels");
 }

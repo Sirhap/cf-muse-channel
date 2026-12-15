@@ -64,6 +64,15 @@ describe("administrator login sessions", () => {
       const html = await admin.text();
       expect(html).toContain('data-authenticated="true"');
       expect(html).toContain("退出登录");
+      const managed = await (await handleRequest(request("/admin/managed"), bindings, dispatch, instance)).text();
+      for (const [page, first, deferred] of [[html, "accounts", "managed"], [managed, "managed", "accounts"]]) {
+        const [active, template] = page.split('<template id="alternate">');
+        expect(active).toContain('id="' + first + '-shell"');
+        expect(active).not.toContain('id="' + deferred + '-shell"');
+        expect(template.split("</template>")[0]).toContain('id="' + deferred + '-shell"');
+      }
+      const guest = await handleRequest(new Request(origin + "/admin"), bindings, dispatch, instance);
+      expect(await guest.text()).not.toContain('id="managed-shell"');
       expect(html).not.toContain('id="key"');
       expect((await handleRequest(request("/admin/login"), bindings, dispatch, instance)).status).toBe(303);
       expect((await handleRequest(request("/admin/current-cookie", "POST"), bindings, dispatch, instance)).status).toBe(200);

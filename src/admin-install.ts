@@ -71,7 +71,7 @@ function homeScreenInstall() {
     });
   }
 
-  function attach({sheet, el, action, dialog, undo}) {
+  function attach({sheet, el, action, dialog, undo, shell}) {
     function open(manual = false) {
       if (!available()) return;
       const panel = sheet("添加到主屏幕");
@@ -145,7 +145,7 @@ function homeScreenInstall() {
     const choice = readChoice();
     if (!shown && choice !== "never" && !(Number(choice) > Date.now())) {
       const timer = setTimeout(()=>{
-        if (!available() || document.hidden || dialog.open || document.querySelector("dialog[open], #cookie-modal:not([hidden])")
+        if (shown || shell?.hidden || !available() || document.hidden || dialog.open || document.querySelector("dialog[open], #cookie-modal:not([hidden])")
             || document.activeElement !== document.body || readChoice() === "never") return;
         shown = true;
         // Closing, navigating away and "later" all snooze the same origin, including the other console page.

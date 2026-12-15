@@ -2,8 +2,41 @@ import { installScript } from "./admin-install";
 /** Shared mobile navigation. The desktop DOM stays in place until the breakpoint matches. */
 export const mobileConsole = String.raw`
 ${installScript}
-function mobileConsole(setup) {
-  const install = homeScreenInstall();
+const install = homeScreenInstall();
+
+// Both routes are authenticated with the same session. Only mount each controller once.
+function startConsole(startAccounts, startManaged) {
+  const alternate = document.getElementById("alternate");
+  const started = new Set();
+  function activate() {
+    const managed = location.pathname === "/admin/managed";
+    const id = managed ? "managed-shell" : "accounts-shell";
+    if (!document.getElementById(id)) alternate.replaceWith(alternate.content);
+    const current = document.getElementById(id);
+    for (const shell of document.querySelectorAll(".shell")) {
+      if (shell !== current && !shell.hidden) shell.dispatchEvent(new Event("console-leave"));
+      shell.hidden = shell !== current;
+    }
+    document.title = (managed ? "CF 渠道托管" : "Cookie 账号池") + " · Muse Relay";
+    if (!started.has(id)) {
+      (managed ? startManaged : startAccounts)();
+      started.add(id);
+    } else {
+      current.dispatchEvent(new Event("console-route"));
+    }
+  }
+  window.addEventListener("popstate", activate);
+  document.addEventListener("click", event => {
+    const link = event.target.closest(".m-nav a");
+    if (!link || event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (link.href !== location.href) history.pushState(null, "", link.href);
+    activate();
+  });
+  activate();
+}
+
+function mobileConsole(shell, setup) {
   const narrow = matchMedia("(max-width: 720px)");
   let dispose;
   const icons = {
@@ -57,13 +90,13 @@ function mobileConsole(setup) {
     }
     const root = el("div", "m-console");
     const header = el("header", "m-bar");
-    const main = document.querySelector(".main");
+    const main = shell.querySelector(".main");
     const nav = el("div", "m-nav");
     nav.setAttribute("role", "navigation");
     nav.setAttribute("aria-label", "移动端导航");
     const links = [
       ["channels","渠道","/admin/managed"],["accounts","账号","/admin"],
-      ["approvals","审批","/admin#approvals"],["push","推送",byId("push-form") ? location.pathname + "#push" : "/admin/managed#push"]
+      ["approvals","审批","/admin#approvals"],["push","推送",location.pathname.startsWith("/admin/managed/bots/") ? location.pathname + "#push" : "/admin/managed#push"]
     ];
     for (const [key, title, url] of links) {
       const link = el("a");
@@ -73,12 +106,12 @@ function mobileConsole(setup) {
       nav.append(link);
     }
     const dialog = el("dialog", "m-sheet");
-    dialog.setAttribute("aria-labelledby","mobile-sheet-title");
+    dialog.setAttribute("aria-labelledby",shell.id + "-sheet-title");
     function sheet(title) {
       const close = action("×", () => dialog.close(), "m-close");
       close.setAttribute("aria-label", "关闭");
       const h = el("h2","",title);
-      h.id = "mobile-sheet-title";
+      h.id = shell.id + "-sheet-title";
       const top = el("div","m-line");
       top.append(h,close);
       dialog.replaceChildren(top);
@@ -96,19 +129,19 @@ function mobileConsole(setup) {
       card.append(main.querySelector(".relay-lines").cloneNode(true));
       return card;
     }
-    const addInstallAction = install({sheet,el,action,dialog,undo});
+    const addInstallAction = install({sheet,el,action,dialog,undo,shell});
     const more = action("•••", () => {
       const panel = sheet("控制台");
-      const logout = document.querySelector(".account-actions form").cloneNode(true);
+      const logout = shell.querySelector(".account-actions form").cloneNode(true);
       logout.querySelector("button").className = "secondary";
       addInstallAction(panel);
       panel.append(el("p","muted","所有时间均为北京时间"),logout);
     });
     more.setAttribute("aria-label","控制台菜单");
-    const refresh = action("", () => (byId("check") || byId("refresh")).click());
+    const refresh = action("", () => shell.querySelector("#check, #refresh").click());
     refresh.setAttribute("aria-label","刷新状态");
-    refresh.append(document.querySelector("#check svg, #refresh svg").cloneNode(true));
-    header.append(document.querySelector(".brand").cloneNode(true),document.querySelector(".environment").cloneNode(true),refresh,more);
+    refresh.append(shell.querySelector("#check svg, #refresh svg").cloneNode(true));
+    header.append(shell.querySelector(".brand").cloneNode(true),shell.querySelector(".environment").cloneNode(true),refresh,more);
     root.append(header,nav,dialog);
     main.before(root);
     const pages = new Map();
@@ -126,12 +159,14 @@ function mobileConsole(setup) {
         else link.removeAttribute("aria-current");
       }
       root.dataset.view = key;
-      window.scrollTo(0,0);
+      if (!shell.hidden) window.scrollTo(0,0);
     }
     try {
       const route = setup({ root, main, page, el, action, row, glyph, heading, hero, sheet, show, move, on, undo });
       document.body.classList.add("mobile-console");
-      on(window,"hashchange",route);
+      if (document.body.hasAttribute("data-combined")) on(shell, "console-route", route);
+      else on(window, "hashchange", route);
+      on(shell, "console-leave", () => { if (dialog.open) dialog.close(); });
       route();
     } catch (error) {
       cleanup();

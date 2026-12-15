@@ -47,18 +47,52 @@ export const relayLines = `<svg class="relay-lines" viewBox="0 0 500 180" fill="
 </svg>`;
 
 export function adminPage(local = false, signedIn = false): Response {
+  return consoleDocument(local, signedIn);
+}
+
+export interface ManagedPanel {
+  markup: string;
+  script: string;
+  styles: string;
+  bot: boolean;
+}
+
+/** Keep the second form tree inert until its first mobile visit. */
+export function consoleDocument(local: boolean, signedIn: boolean, managed?: ManagedPanel, startManaged = false) {
   const nonce = crypto.randomUUID();
+  const accounts = managed?.bot ? "" : accountMarkup(local, signedIn);
+  const combined = managed && !managed.bot;
+  const title = startManaged ? "CF 渠道托管" : "Cookie 账号池";
   return htmlResponse(`<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 ${installHead}
-<title>Cookie 账号池 · Muse Relay</title>
-<style nonce="${nonce}">${adminStyles}${signedIn ? mobileStyles : ""}</style>
+<title>${title} · Muse Relay</title>
+<style nonce="${nonce}">${adminStyles}${managed?.styles ?? ""}${signedIn ? mobileStyles : ""}</style>
 </head>
-<body data-authenticated="${signedIn}">
-<div class="shell">
+<body data-authenticated="${signedIn}"${combined ? " data-combined" : ""}>
+${startManaged ? managed!.markup : accounts}
+${combined ? `<template id="alternate">${startManaged ? accounts : managed.markup}</template>` : ""}
+<script nonce="${nonce}">
+${signedIn ? mobileConsole : ""}
+${combined ? `
+function startAccounts() {
+${adminScript}
+${mobileAccounts}
+}
+function startManaged() {
+${managed.script}
+}
+startConsole(startAccounts, startManaged);` : managed?.script ?? adminScript + (signedIn ? mobileAccounts : "")}
+</script>
+</body>
+</html>`, nonce, 200, !!managed);
+}
+
+function accountMarkup(local: boolean, signedIn: boolean) {
+  return `<div class="shell" id="accounts-shell">
   ${consoleHeader(local, signedIn, "accounts")}
   <main class="main">
     <header class="heading heading-bar">
@@ -281,12 +315,7 @@ ${installHead}
 
     <footer class="footer"><span>${icon("lock")}凭证仅用于 Muse 验证与连接</span><span>所有时间均为北京时间</span></footer>
   </main>
-</div>
-<script nonce="${nonce}">${adminScript}
-${signedIn ? mobileConsole + mobileAccounts : ""}
-</script>
-</body>
-</html>`, nonce);
+</div>`;
 }
 
 export function adminLoginPage(error = "", status = 200): Response {
@@ -317,7 +346,7 @@ ${installHead}
 </html>`, nonce, status);
 }
 
-function htmlResponse(html: string, nonce: string, status = 200): Response {
+function htmlResponse(html: string, nonce: string, status = 200, managed = false): Response {
   return new Response(html, {
     status,
     headers: {
@@ -326,7 +355,7 @@ function htmlResponse(html: string, nonce: string, status = 200): Response {
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       "Referrer-Policy": "same-origin",
-      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; manifest-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; manifest-src 'self'; img-src ${managed ? "data: " : ""}'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
     },
   });
 }
