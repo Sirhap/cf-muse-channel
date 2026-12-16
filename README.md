@@ -1,8 +1,16 @@
-# CF Muse Channel · 微信与企业微信托管
+# CF Muse Channel · Muse 微信 / 企业微信机器人
 
-把 Muse 接入微信和企业微信，由 Cloudflare Workers 负责收发文字与媒体、排队执行任务和投递回复。独立托管模式无需在电脑上常驻 Python 客户端。部署后打开 `/admin`，即可在手机或桌面浏览器中管理多个 Muse 账号、机器人、网络审批和消息推送。
+把 Muse 接入微信（WeChat）和企业微信（WeCom）。Cloudflare Workers 和 SQLite Durable Objects 负责收发文字与媒体、排队执行任务和投递回复。独立托管模式无需在电脑上常驻 Python 客户端，也不需要额外服务器；实际用量仍受 Cloudflare Free 配额限制。
 
-[快速开始](#快速开始) · [管理台](#管理台) · [渠道托管](MANAGED_CHANNELS.md) · [网络审批](APPROVALS.md) · [Gadget 配对](#本地-gadget-配对)
+[English](README.en.md) · [快速开始](#快速开始) · [管理台截图](#管理台截图) · [渠道托管](MANAGED_CHANNELS.md) · [网络审批](APPROVALS.md)
+
+| 我想做什么 | 从哪里开始 |
+| --- | --- |
+| 用微信或企微收发 Muse 消息，在手机上管理多个机器人 | [渠道托管](MANAGED_CHANNELS.md) |
+| 保留现有 Python 客户端，只使用 Cloudflare 做 WebSocket 中转 | [快速开始](#快速开始) · [接入说明](CHANNEL_INTEGRATION.md) |
+| 配置网络审批规则，或核对断线恢复和重复投递行为 | [网络审批](APPROVALS.md) · [测试范围](TESTING.md) |
+
+部署后访问自己实例的 `/admin`，可管理 Muse 账号、机器人、网络审批和消息推送。
 
 托管渠道和审批优先使用 Cookie，连接失败时尝试同一账号已配置的 Gadget。Worker 自动保存轮换后的凭证。Cookie 被撤销或失效时，需要重新登录 Muse 并导入新 Cookie。长连接断开且执行结果未知时，系统不会自动重发任务。
 
