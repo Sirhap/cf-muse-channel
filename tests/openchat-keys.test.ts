@@ -74,13 +74,7 @@ describe("OpenChat console credentials", () => {
     });
     expect(await (await send(keyPath, { headers: session })).json()).toEqual({ issued: true, revealable: false });
     expect((await reveal()).status).toBe(409);
-    const restore = (value: string) => send(revealPath, {
-      method: "PUT", headers: { ...session, "Content-Type": "text/plain" }, body: value,
-    });
-    expect((await restore(configuredKey)).status).toBe(409);
-    expect((await restore("x".repeat(257))).status).toBe(413);
-    expect((await restore(key)).status).toBe(200);
-    expect(await (await reveal()).json()).toEqual({ key });
+    expect((await send(revealPath, { method: "PUT", headers: session })).status).toBe(404);
 
     const models = (token: string) => send("/v1/models", { headers: { Authorization: "Bearer " + token } });
     const requestTitle = (token: string) => send("/v1/chat/completions", {
@@ -99,7 +93,6 @@ describe("OpenChat console credentials", () => {
     expect((await send(keyPath, { method: "DELETE", headers: session })).status).toBe(200);
     expect((await models(key)).status).toBe(401);
     expect((await reveal()).status).toBe(409);
-    expect((await restore(key)).status).toBe(409);
     expect((await requestTitle(key)).status).toBe(401);
     expect((await models(configuredKey)).status).toBe(200);
     expect((await attempt()).status).toBe(201);

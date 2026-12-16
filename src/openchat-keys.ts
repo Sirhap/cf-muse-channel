@@ -90,19 +90,6 @@ export class OpenChatKeyStore {
     } catch { return null; }
   }
 
-  /** Import the plaintext of the exact still-active legacy key, without rotating it. */
-  async restore(candidate: string, configuredKey: string) {
-    if (!await verifyIssuedOpenChatKey(candidate, configuredKey)) return false;
-    const hash = await digest(candidate);
-    if (!this.sql.exec("SELECT 1 FROM openchat_key WHERE id=1 AND hash=?", hash).toArray().length) return false;
-    const sealed = await encrypt(candidate, hash, configuredKey);
-    return this.storage.transactionSync(() => {
-      if (!this.sql.exec("SELECT 1 FROM openchat_key WHERE id=1 AND hash=?", hash).toArray().length) return false;
-      this.saveCopy(hash, sealed);
-      return true;
-    });
-  }
-
   revoke() {
     this.storage.transactionSync(() => {
       this.sql.exec("DELETE FROM openchat_key WHERE id=1");

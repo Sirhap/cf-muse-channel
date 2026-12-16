@@ -2,7 +2,7 @@ import { initializeApprovalTotals } from "./approval-totals";
 import { DurableObject } from "cloudflare:workers";
 import { readGadgetInput, verifyGadget } from "./gadget";
 import { GadgetStore } from "./gadget-store";
-import { AdminInputError, mediaType, readBoundedBody, readCookieInput } from "./admin-input";
+import { AdminInputError, readCookieInput } from "./admin-input";
 import { ADMIN_SESSION_SECONDS } from "./admin-session";
 import { APPROVAL_AFTER_HEADER, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST, approveOnce, parsePolicy,
   pendingApproval, pendingApprovalRows, pollApprovals, unwrapRecord, validApprovalId,
@@ -517,17 +517,6 @@ export class MuseCredentials extends DurableObject<Env> {
         if (request.method === "POST") {
           const revealed = await this.openChatKeys.reveal(key);
           return revealed ? json({ key: revealed }) : json({ error: "key_not_revealable" }, 409);
-        }
-        if (request.method === "PUT") {
-          if (mediaType(request) !== "text/plain") return json({ error: "text_required" }, 415);
-          try {
-            const candidate = (await readBoundedBody(request, 256, "key_too_large")).trim();
-            return await this.openChatKeys.restore(candidate, key)
-              ? json(this.openChatKeys.status()) : json({ error: "key_does_not_match" }, 409);
-          } catch (error) {
-            if (error instanceof AdminInputError) return json({ error: error.code }, error.status);
-            throw error;
-          }
         }
         return json({ error: "not_found" }, 404);
       }

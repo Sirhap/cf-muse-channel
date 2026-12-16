@@ -23,10 +23,6 @@ export function openChatPanel(enabled: boolean) {
       <button class="secondary btn-sm" type="button" id="openchat-copy">复制 Key</button>
       <button class="secondary btn-sm" type="button" id="openchat-hide">隐藏 Key</button>
     </div>
-    <form id="openchat-restore" autocomplete="off" hidden>
-      <label>粘贴旧版生成的附加 Key<input id="openchat-legacy" type="password" maxlength="128" autocomplete="off" spellcheck="false" required></label>
-      <button class="secondary btn-sm" type="submit" id="openchat-restore-save">验证并保存旧 Key</button>
-    </form>
     <output class="status-banner" id="openchat-feedback" role="status" hidden></output>`
     : '<p class="muted">部署尚未配置聊天 API，暂不能生成 Key。</p>'}
   </section>`;
@@ -41,8 +37,6 @@ export const openChatPanelScript = `
   if (generate) {
     const revoke = byId("openchat-revoke");
     const show = byId("openchat-show");
-    const restore = byId("openchat-restore");
-    const legacy = byId("openchat-legacy");
     const input = byId("openchat-key");
     const reveal = byId("openchat-key-reveal");
     const output = byId("openchat-feedback");
@@ -57,7 +51,6 @@ export const openChatPanelScript = `
       view++;
       clearTimeout(maskTimer);
       input.value = "";
-      legacy.value = "";
       reveal.hidden = true;
       showBanner(output, "");
       update();
@@ -74,25 +67,22 @@ export const openChatPanelScript = `
       show.disabled = busy;
       revoke.hidden = issued !== true;
       revoke.disabled = busy;
-      restore.hidden = issued !== true || revealable !== false;
-      byId("openchat-restore-save").disabled = busy;
       status.textContent = issued === true
         ? revealable ? "已有附加 Key，默认隐藏。点「显示 Key」即可查看和复制。"
-          : "旧版只保存了校验值。可粘贴原 Key 加密保存，不会更换或停用它。"
+          : "旧版 Key 无法查看。请撤销旧 Key，再生成一个新的。"
         : issued === false ? "可为新的客户端生成一个独立 Key，原有 Key 不受影响。"
         : busy ? "正在读取附加 Key 状态…" : "暂无法读取附加 Key 状态，请刷新重试。";
     }
-    async function change(method, path = endpoint, body) {
+    async function change(method, path = endpoint) {
       if (busy) return;
       busy = true;
       update();
       const currentView = view;
       try {
-        const response = await fetch(path, { method, cache: "no-store", credentials: "same-origin", body,
-          headers: body ? {"Content-Type": "text/plain"} : undefined });
+        const response = await fetch(path, { method, cache: "no-store", credentials: "same-origin" });
         if (response.status === 409 && path === revealEndpoint) {
-          if (method === "POST") revealable = false;
-          if (view === currentView) showBanner(output, method === "PUT" ? "这个 Key 与当前附加 Key 不匹配。" : "原文不可用，可以粘贴原 Key 恢复查看。", "warning");
+          revealable = false;
+          if (view === currentView) showBanner(output, "旧 Key 无法查看，请撤销后生成新的。", "warning");
           return;
         }
         if (!response.ok) throw Error("openchat_key");
@@ -110,8 +100,6 @@ export const openChatPanelScript = `
           if (typeof data.key !== "string" || !data.key) throw Error("openchat_key");
           display(data.key);
           showBanner(output, path === endpoint ? "已生成，可复制。Key 将在 30 秒后自动隐藏。" : "Key 将在 30 秒后自动隐藏。", "good");
-        } else if (method === "PUT") {
-          showBanner(output, "旧 Key 已加密保存。可点「显示 Key」查看和复制。", "good");
         } else if (method === "DELETE") {
           clear();
           showBanner(output, "附加 Key 已撤销。", "good");
@@ -129,12 +117,6 @@ export const openChatPanelScript = `
     generate.addEventListener("click", () => { if (issued === false) void change("POST"); });
     show.addEventListener("click", () => { if (issued && revealable) void change("POST", revealEndpoint); });
     byId("openchat-hide").addEventListener("click", clear);
-    restore.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const key = legacy.value.trim();
-      legacy.value = "";
-      if (key && issued && revealable === false) void change("PUT", revealEndpoint, key);
-    });
     revoke.addEventListener("click", () => {
       if (issued === true && window.confirm("撤销后，使用这个附加 Key 的客户端将无法再发送新请求。确定撤销？")) void change("DELETE");
     });

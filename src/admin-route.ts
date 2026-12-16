@@ -35,13 +35,11 @@ export async function handleAdminRoute(request: Request, env: Env & RelayKeyBind
   const hash = token ? await adminSessionHash(token, key) : null;
   const signedIn = async () => Boolean(hash && sessions && await sessions.hasAdminSession(hash));
   if (path === OPENCHAT_KEY_PATH || path === OPENCHAT_KEY_REVEAL_PATH) {
-    const methods = path === OPENCHAT_KEY_PATH ? ["GET", "POST", "DELETE"] : ["POST", "PUT"];
+    const methods = path === OPENCHAT_KEY_PATH ? ["GET", "POST", "DELETE"] : ["POST"];
     if (!methods.includes(request.method) || !chatKey(env)) return json({ error: "not_found" }, 404);
     if (!await signedIn()) return json({ error: "unauthorized" }, 401);
     if (request.method !== "GET" && request.headers.get("Origin") !== url.origin) return json({ error: "origin_not_allowed" }, 403);
-    const body = request.method === "PUT" ? request.body : undefined;
-    return dispatch(new Request("https://internal" + path, { method: request.method, body,
-      headers: body ? { "Content-Type": request.headers.get("Content-Type") ?? "" } : undefined }));
+    return dispatch(new Request("https://internal" + path, { method: request.method }));
   }
   if (path === "/admin" && request.method === "GET") return await signedIn() ? managedPage(local, undefined, "accounts", Boolean(chatKey(env))) : adminPage(local);
   if (path === "/admin/login") {
