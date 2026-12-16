@@ -127,15 +127,18 @@ export async function readChatInput(request: Request): Promise<ChatInput> {
   if (messages.at(-1)?.role !== "user") {
     throw new ChatInputError(400, "invalid_messages", "The last message must be a user message.");
   }
+  const localTitle = openChatTitle(messages);
+  // Client-only Skills and system prompts cannot change the private Muse agent's instructions.
+  const transcript = messages.filter(message => message.role === "user" || message.role === "assistant");
   // Native clients usually resend their transcript, not a stable conversation ID. Don't use a
   // common first message, app key, or user-supplied identifier to attach them to another session.
-  const prompt = messages.length === 1 ? messages[0].text :
+  const prompt = transcript.length === 1 ? transcript[0].text :
     "This is a private text chat transcript, supplied for context. Answer the final user message only.\n"
-    + JSON.stringify(messages);
+    + JSON.stringify(transcript);
   if (encoder.encode(prompt).length > INPUT_LIMIT) {
     throw new ChatInputError(413, "input_too_large", "Chat history exceeds 48 KiB.");
   }
-  return { prompt, stream: data.stream === true, localTitle: openChatTitle(messages) };
+  return { prompt, stream: data.stream === true, localTitle };
 }
 
 const DONE = new Set(["completed", "complete", "succeeded"]);

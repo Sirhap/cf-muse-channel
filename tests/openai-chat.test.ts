@@ -53,11 +53,14 @@ describe("OpenChat-compatible text entry", () => {
   });
 
   it("preserves two-turn text context but rejects tools, images and oversized uploads", async () => {
-    const messages = [{ role: "system", content: "Use brief Chinese." }, { role: "user", content: "My word is orange." },
+    const messages = [{ role: "system", content: "CLIENT-SKILL-MARKER" }, { role: "developer", content: "CLIENT-DEVELOPER-MARKER" },
+      { role: "user", content: "My word is orange." },
       { role: "assistant", content: "Understood." }, { role: "user", content: [{ type: "text", text: "What is it?" }] }];
     const { prompt } = await readChatInput(request(body("", { messages })));
     expect(prompt).toContain("My word is orange.");
     expect(prompt).toContain("What is it?");
+    expect(prompt).not.toMatch(/CLIENT-SKILL-MARKER|CLIENT-DEVELOPER-MARKER/);
+    expect((await readChatInput(request(body("", { messages: [messages[0], messages[2]] })))).prompt).toBe("My word is orange.");
     const runner = vi.fn();
     for (const bad of [body("Hi", { tools: [{ type: "function" }] }),
       body("", { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://example.test" } }] }] }),
