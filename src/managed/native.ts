@@ -1,4 +1,4 @@
-import { explicitReplyParent, NativeTurns, RECENT_TURN_MS } from "./turns";
+import { explicitReplyParent, NativeTurns, RECENT_TURN_MS, RUNNER_FRESH_MS } from "./turns";
 import { bytesToBase64, downloadAndDecryptInbound, extractOutboundFiles, imageMimeForExtension, inboundMediaKey, MAX_INLINE_IMAGE_BYTES, presentationMedia, writeSandboxFile } from "./media";
 import { MuseOwnerUnavailable, type OwnedRpc, type MuseOwner } from "./muse-owner";
 import { failureCode, object, string, type Incoming } from "./protocol";
@@ -13,6 +13,9 @@ type StreamItem =
 const HISTORY_PAGE_SIZE = 100;
 const MAX_HISTORY_PAGES = 3;
 const PENDING_ASSISTANT_CHECKS = 3;
+const SETTLED_HISTORY_BATCH = 8;
+const SETTLED_HISTORY_MS = 5 * 60_000;
+const IDLE_HISTORY_MS = 60_000;
 const STALE_HISTORY_MS = 60 * 60_000;
 const RECENT_INPUT_MS = 20 * 60_000;
 const MAX_HISTORY_RETRY_MS = 5 * 60_000;
@@ -51,6 +54,7 @@ type Commit = <T>(operation: () => T) => T;
 /** Native Muse owns turn scheduling. This relay persists transport receipts only. */
 export class NativeConversations {
   readonly turns: NativeTurns;
+  private quietAfter = "";
   private resolving = new Map<string, Promise<MuseOwner>>();
   private runnerChecks = new Map<string, { at: number; running: boolean }>();
 
@@ -85,7 +89,10 @@ export class NativeConversations {
       observed_at INTEGER NOT NULL, PRIMARY KEY(session,message))`);
     store.sql.exec(`CREATE INDEX IF NOT EXISTS native_gadget_early_parent ON native_gadget_early_final(session,parent)`);
     store.sql.exec(`CREATE INDEX IF NOT EXISTS native_gadget_early_expiry ON native_gadget_early_final(observed_at)`);
+    store.sql.exec("CREATE INDEX IF NOT EXISTS native_retry_due ON native_sessions(history_retry_at) WHERE history_retry_at>0");
+    store.sql.exec("CREATE INDEX IF NOT EXISTS native_more ON native_sessions(session) WHERE history_more=1");
     this.turns = new NativeTurns(store, commit);
+    store.sql.exec("CREATE INDEX IF NOT EXISTS native_working ON native_runner_snapshot(observed_at,session) WHERE runner='working'");
   }
 
   private events(response: unknown) {
@@ -146,11 +153,48 @@ export class NativeConversations {
       Date.now()-RECENT_TURN_MS).toArray();
   }
 
+  /** Fetch only due sessions. Pending receipts and incomplete replies bypass the quiet-session cadence. */
+  dueSessions(now: number): NativeSession[] {
+    const urgent = this.store.sql.exec<NativeSession>(`WITH due(session) AS (
+      SELECT session FROM native_sessions WHERE history_more=1 OR (history_retry_at>0 AND history_retry_at<=?)
+      UNION SELECT session FROM native_pending_assistant
+      UNION SELECT session FROM native_turns WHERE input_at>=? AND phase IN ('attempting','submitted','received')
+      UNION SELECT r.session FROM native_runner_snapshot r JOIN native_sessions n USING(session)
+        WHERE r.runner='working' AND (r.observed_at>=? OR n.last_checked<=?)
+      UNION SELECT n.session FROM conversations c JOIN native_sessions n
+        ON n.conversation=c.id AND n.generation=c.generation
+        WHERE n.awaiting=1 AND n.last_checked<=?
+    ) SELECT n.* FROM due JOIN native_sessions n USING(session)
+      WHERE n.history_retry_at<=? ORDER BY n.last_checked`,
+      now, now-RECENT_TURN_MS, now-RUNNER_FRESH_MS, now-IDLE_HISTORY_MS,
+      now-IDLE_HISTORY_MS, now).toArray();
+
+    // An unreachable session may leave last_checked unchanged. Rotate even on a failed scan.
+    const quiet = this.store.sql.exec<NativeSession>(`SELECT n.* FROM conversations c JOIN native_sessions n
+      ON n.conversation=c.id AND n.generation=c.generation
+      WHERE n.awaiting=0 AND n.last_checked<=? AND n.history_retry_at=0
+      ORDER BY n.session<=?,n.session LIMIT ?`, now-SETTLED_HISTORY_MS, this.quietAfter, SETTLED_HISTORY_BATCH).toArray();
+    if (!quiet.length) return urgent;
+    this.quietAfter = quiet[quiet.length-1].session;
+    const active = new Set(urgent.map(row => row.session));
+    return urgent.concat(quiet.filter(row => !active.has(row.session)));
+  }
+
+  /** Absolute idle deadline. Project a successful scan only for the pre-I/O recovery alarm. */
+  nextIdleCheck(now: number, projected = false): number | null {
+    const { at } = this.store.sql.exec<{ at: number | null }>(`SELECT
+      MIN(MAX(n.last_checked,?) + CASE WHEN n.awaiting=1 THEN ? ELSE ? END) at
+      FROM conversations c JOIN native_sessions n ON n.conversation=c.id AND n.generation=c.generation
+      WHERE n.history_retry_at=0`, projected ? now : 0, IDLE_HISTORY_MS, SETTLED_HISTORY_MS).one();
+    return at === null ? null : Math.max(now, at);
+  }
+
   needsHistoryCheck() {
     return this.turns.anyNewWork() || Boolean(this.store.sql.exec(`SELECT 1 FROM native_sessions
-      WHERE history_retry_at<=? AND (history_more=1 OR history_retry_at>0)
+      WHERE history_retry_at>0 AND history_retry_at<=?
+      UNION ALL SELECT 1 FROM native_sessions WHERE history_more=1 AND history_retry_at<=?
       UNION ALL SELECT 1 FROM native_pending_assistant p JOIN native_sessions n ON n.session=p.session
-        WHERE n.gadget_history_denied=0 OR n.history_retry_at<=? LIMIT 1`, Date.now(), Date.now()).toArray().length);
+        WHERE n.gadget_history_denied=0 OR n.history_retry_at<=? LIMIT 1`, Date.now(), Date.now(), Date.now()).toArray().length);
   }
 
   nextHistoryRetry(): number | null {
@@ -484,8 +528,12 @@ export class NativeConversations {
             if (files.length && this.queueOutput(binding, owner, identity, event, "", files)) produced = true;
           } else if (this.acceptAssistant(binding, owner, identity, event)) produced = true;
         }
-        this.store.sql.exec("UPDATE native_sessions SET cursor=?,history_more=?,last_checked=? WHERE session=?",
-          through, Number(more), Date.now(), binding.session);
+        // Empty event hints often arrive in bursts. Only checkpoint an unchanged timestamp once per minute.
+        if (through !== after || more || index > 0 || binding.history_more || binding.history_retry_at
+            || Date.now() - binding.last_checked >= IDLE_HISTORY_MS) {
+          this.store.sql.exec("UPDATE native_sessions SET cursor=?,history_more=?,last_checked=? WHERE session=?",
+            through, Number(more), Date.now(), binding.session);
+        }
       });
       after = through;
       if (!more) { drained = true; break; }

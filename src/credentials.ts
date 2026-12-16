@@ -17,10 +17,12 @@ import { MuseRpc } from "./noise";
 
 const MAX_ACCOUNTS = 20;
 const COOLDOWN_MS = 60_000;
-const PRIMARY_APPROVAL_RECONCILE_MS = 300_000;
+const APPROVAL_RECONCILE_MS = 300_000;
 const ACCOUNT_GENERATION = "X-Muse-Internal-Generation";
 const ACCOUNT_LOOKUP_TIMEOUT_MS = 3_000;
 const ALERT_RETRY_MS = 60_000;
+
+type ApprovalCheckpoint = { generation: number; checked: number; accepted: number; unavailable: boolean };
 
 type IsolatedAccount = { isolated: boolean; account?: string; generation?: number; deleted?: boolean };
 
@@ -64,6 +66,10 @@ export class MuseCredentials extends DurableObject<Env> {
   private channelProbe?: Promise<ChannelHealthReport>;
   private schemaReady = false;
   private rrCursor = 0;
+  private nextApprovalCheck = 0;
+  private schedulingApproval?: Promise<void>;
+  // At most one token per active account. A disconnect invalidates any scan still waiting on RPC.
+  private readonly approvalScans = new Map<string, symbol>();
   private readonly creating = new Map<string, number>();
   private readonly isolatedRequests = new Set<Promise<Response>>();
   private resetting = false;
@@ -179,7 +185,10 @@ export class MuseCredentials extends DurableObject<Env> {
       const body = await request.json<{ source?: string; accountLabel?: string; accountId?: string }>().catch(
         (): { source?: string; accountLabel?: string; accountId?: string } => ({}),
       );
-      return json(await this.pollLocal(body.source ?? "durable_object_alarm", body.accountLabel, body.accountId));
+      const result = await this.pollLocal(body.source ?? "durable_object_alarm", body.accountLabel, body.accountId);
+      const state = !result.ok ? await this.controller.publicCookieState().catch(() => "unverified") : undefined;
+      const retryAlert = !result.ok && this.hasAlertRetries();
+      return json({ ...result, unavailable: !retryAlert && (state === "needs_login" || state === "unconfigured") });
     }
     return this.handleAccountLocal(request, path);
   }
@@ -262,7 +271,10 @@ export class MuseCredentials extends DurableObject<Env> {
       if (request.method !== "POST") return json({ error: "not_found" }, 404);
       try {
         const result = await this.controller.replaceCookies(await readCookieInput(request));
-        if (result.ok) await this.notifyManagedReconnect();
+        if (result.ok) {
+          if (!this.isIsolated()) await this.resumeApprovalPolling(PRIMARY_ACCOUNT_ID);
+          await this.notifyManagedReconnect();
+        }
         return await this.dashboard(result);
       }
       catch (error) {
@@ -457,7 +469,9 @@ export class MuseCredentials extends DurableObject<Env> {
   private markManagedSocket(request: Request, path: string, id: string, response: Response) {
     if (response.status !== 101 || !response.webSocket || new URL(request.url).hostname !== "internal") return response;
     const managed = path === MANAGED_MUSE_SOCKET;
-    const events = (path === "/ws" || managed) && id === PRIMARY_ACCOUNT_ID && !response.headers.has(MUSE_GADGET_HEADER)
+    const requestedVm = request.headers.get(MUSE_VM_HEADER);
+    const matchingVm = !requestedVm || response.headers.get(MUSE_VM_HEADER) === requestedVm;
+    const events = (managed || (path === "/ws" && id === PRIMARY_ACCOUNT_ID)) && matchingVm && !response.headers.has(MUSE_GADGET_HEADER)
       && request.headers.get(APPROVAL_EVENTS_HEADER) === "1" && this.approvalEventsEnabled();
     if (!managed && !events) return response;
     const headers = new Headers(response.headers);
@@ -529,7 +543,17 @@ export class MuseCredentials extends DurableObject<Env> {
       if (!this.hasAccount(requestedAccount)) {
         return json({ error: "account_not_found" }, 404);
       }
-      return this.dispatchAccount(requestedAccount, request, path);
+      // Targeted manual scans run directly on the isolated DO. Do not retain pre-scan coverage.
+      if (requestedAccount !== PRIMARY_ACCOUNT_ID && request.method === "POST"
+          && (path === "/admin/approvals/poll" || path === "/approvals/poll")) {
+        try { return await this.dispatchAccount(requestedAccount, request, path); }
+        finally { await this.resumeApprovalPolling(requestedAccount); }
+      }
+      const response = await this.dispatchAccount(requestedAccount, request, path);
+      if (requestedAccount !== PRIMARY_ACCOUNT_ID && path === "/admin/cookie" && request.method === "POST" && response.ok) {
+        await this.resumeApprovalPolling(requestedAccount);
+      }
+      return response;
     }
 
     if (isPoolExecutionPath) {
@@ -540,6 +564,7 @@ export class MuseCredentials extends DurableObject<Env> {
       const targetAccount = this.defaultAccountId();
       if (targetAccount !== PRIMARY_ACCOUNT_ID && this.hasAccount(targetAccount)) {
         const forwarded = await this.forwardToAccount(targetAccount, request);
+        if (forwarded.ok && path === "/admin/cookie" && request.method === "POST") await this.resumeApprovalPolling(targetAccount);
         if (forwarded.ok && ["/admin/cookie", "/admin/renew"].includes(path)) {
           const payload = await forwarded.json<Record<string, unknown>>().catch(() => null);
           if (payload) {
@@ -575,6 +600,7 @@ export class MuseCredentials extends DurableObject<Env> {
         if (account.generation !== this.activeGeneration(id)) return json({ error: "account_generation_conflict" }, 409);
         const saved = this.gadgets.saveImport(id, account.created_at, credentials);
         if (saved !== "saved") return json({ error: saved }, saved === "account_not_found" ? 404 : 409);
+        await this.resumeApprovalPolling(id);
         return json(this.gadgets.status(id));
       });
       return response ?? json({ error: "gadget_credentials_busy" }, 409);
@@ -584,9 +610,14 @@ export class MuseCredentials extends DurableObject<Env> {
     }
   }
 
-  /** The five-minute Worker Cron drives renewal independently of Cookie and approvals. */
-  async renewDueGadgets(): Promise<void> {
-    if (!this.isIsolated()) await this.gadgets.renewDue();
+  /** A single Cron RPC runs both independent checks. Older versions returned void. */
+  async renewDueGadgets(): Promise<boolean> {
+    if (this.isIsolated()) return false;
+    await Promise.all([
+      this.gadgets.renewDue(),
+      this.ensureAlarm().catch(() => { console.warn(JSON.stringify({ event: "approval_alarm_watchdog_failed" })); }),
+    ]);
+    return true;
   }
 
   private async accountStatusSnapshot(accountId: string): Promise<Record<string, unknown>> {
@@ -725,6 +756,7 @@ export class MuseCredentials extends DurableObject<Env> {
       this.ctx.storage.sql.exec("UPDATE muse_accounts SET is_default = CASE WHEN id=? THEN 1 ELSE 0 END, enabled = CASE WHEN id=? THEN 1 ELSE enabled END", id, id);
       await this.notifyManagedReconnect();
     }
+    if (initialCookie && (params.enabled !== false || params.setDefault)) await this.resumeApprovalPolling(id);
     return { ok: true, id };
   }
 
@@ -806,6 +838,7 @@ export class MuseCredentials extends DurableObject<Env> {
         if (!snap.configured && !this.gadgets.status(id).configured) return json({ error: "account_cookie_not_configured" }, 409);
       }
       this.ctx.storage.sql.exec("UPDATE muse_accounts SET enabled=?, cooldown_until=0 WHERE id=?", nextEnabled, id);
+      if (nextEnabled) await this.resumeApprovalPolling(id);
       await this.notifyManagedReconnect();
       return this.listAccounts();
     }
@@ -876,6 +909,7 @@ export class MuseCredentials extends DurableObject<Env> {
       if (generation === undefined || this.activeGeneration(id) !== generation) return json({ error: "account_generation_conflict" }, 409);
       if (!snap.configured && !this.gadgets.status(id).configured) return json({ error: "account_cookie_not_configured" }, 409);
       this.ctx.storage.sql.exec("UPDATE muse_accounts SET is_default = CASE WHEN id=? THEN 1 ELSE 0 END, enabled = CASE WHEN id=? THEN 1 ELSE enabled END", id, id);
+      await this.resumeApprovalPolling(id);
       await this.notifyManagedReconnect();
       return this.listAccounts();
     }
@@ -906,6 +940,7 @@ export class MuseCredentials extends DurableObject<Env> {
         return json({ error: "account_cleanup_failed" }, 503);
       }
       this.ctx.storage.sql.exec("DELETE FROM muse_accounts WHERE id=? AND generation=? AND deleting=1", id, row.generation);
+      this.invalidateApprovalCheck(id);
       await this.notifyManagedReconnect();
       return this.listAccounts();
     }
@@ -1002,13 +1037,30 @@ export class MuseCredentials extends DurableObject<Env> {
     if (Number.isFinite(raw) && raw >= 15_000 && raw <= 300_000) return Math.floor(raw);
     return 30_000;
   }
+  /** A disconnect and a slow alarm can otherwise read the same deadline and overwrite each other. */
+  private async scheduleApprovalAlarm(deadline: number, missingOnly = false) {
+    const schedule = async () => {
+      const current = await this.ctx.storage.getAlarm();
+      if (current === null || (!missingOnly && current > deadline)) await this.ctx.storage.setAlarm(deadline);
+    };
+    const pending = this.schedulingApproval ? this.schedulingApproval.then(schedule, schedule) : schedule();
+    this.schedulingApproval = pending;
+    try { await pending; }
+    finally { if (this.schedulingApproval === pending) this.schedulingApproval = undefined; }
+  }
+
   /** Restore approval polling when the Worker watchdog finds the alarm missing. */
   async ensureAlarm(): Promise<void> {
     if (this.isIsolated()) return;
-    if (this.env.AUTO_APPROVAL_ENABLED === "true" && await this.ctx.storage.getAlarm() === null) {
-      await this.ctx.storage.setAlarm(Date.now() + 10000);
-    }
+    if (this.env.AUTO_APPROVAL_ENABLED === "true") await this.scheduleApprovalAlarm(Date.now() + 10_000, true);
   }
+  private hasAlertRetries() {
+    // Cookie expiry alerts have no expiry of their own; they also need the fast retry cadence.
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM alert_retries WHERE expires IS NULL OR expires>? LIMIT 1", Date.now(),
+    ).toArray().length > 0;
+  }
+
   /** Retry only a known routing rejection, never a transport failure or an ambiguous delivery receipt. */
   private async pushAlert(id: string, text: string, first: boolean, expires: number | null = null) {
     try {
@@ -1266,62 +1318,141 @@ export class MuseCredentials extends DurableObject<Env> {
       && this.env.MANAGED_CHANNELS_ENABLED === "true";
   }
 
-  private async primaryApprovalsUseEvents(): Promise<boolean> {
-    if (!this.approvalEventsEnabled() || !this.env.MOBILE) return false;
-    const checked = this.event<number>("primary_approval_checked");
-    if (checked === null || Date.now() - checked >= PRIMARY_APPROVAL_RECONCILE_MS) return false;
+  private invalidateApprovalCheck(account: string) {
+    this.approvalScans.delete(account);
+    const key = account === PRIMARY_ACCOUNT_ID ? "primary_approval_checked" : "approval-check:" + account;
+    this.ctx.storage.sql.exec("DELETE FROM service_events WHERE kind=?", key);
+  }
+
+  /** Revert to fast polling on subscription loss, a new credential, or an incomplete scan. */
+  async resumeApprovalPolling(account?: string) {
+    if (this.env.AUTO_APPROVAL_ENABLED !== "true" || this.isIsolated()) return;
+    if (account) this.invalidateApprovalCheck(account);
+    this.nextApprovalCheck = 0;
+    await this.scheduleApprovalAlarm(Date.now() + 10_000);
+  }
+
+  private async readyApprovalAccounts() {
+    if (!this.approvalEventsEnabled() || !this.env.MOBILE) return new Set<string>();
+    const channels = this.env.MOBILE.getByName("channels");
     try {
-      return await this.env.MOBILE.getByName("channels").primaryApprovalSubscriptionReady();
+      const accounts = await channels.approvalEventAccounts();
+      if (!Array.isArray(accounts) || accounts.length > MAX_ACCOUNTS) return new Set<string>();
+      return new Set(accounts);
     } catch {
-      return false;
+      // Rolling upgrade: old channel objects only expose primary readiness.
+      try { if (await channels.primaryApprovalSubscriptionReady() === true) return new Set([PRIMARY_ACCOUNT_ID]); }
+      catch { /* An unreachable hub never qualifies for event-only scheduling. */ }
+      return new Set<string>();
     }
   }
 
-  /** The subscription is a wake-up hint. The Sentinel list and policy remain authoritative. */
-  async checkApprovalEvent(): Promise<void> {
+  /** Only the latest uninterrupted scan can establish coverage for this account. */
+  private async trackApprovalScan<T extends Record<string, unknown>>(account: string,
+                                                                     source: string,
+                                                                     scan: () => Promise<T>,
+                                                                     generation?: number): Promise<T> {
+    const token = Symbol();
+    this.approvalScans.set(account, token);
+    let checkpoint = false;
+    try {
+      const result = await scan();
+      if (this.approvalScans.get(account) !== token) return result;
+      const reconciled = result.ok === true && result.reconciled === true && this.approvalEventsEnabled();
+      const unavailable = source !== "approval_event" && account !== PRIMARY_ACCOUNT_ID && result.ok === false
+        && result.unavailable === true && !this.gadgets.status(account).configured;
+      if (reconciled || unavailable) {
+        const checked = Date.now();
+        if (account === PRIMARY_ACCOUNT_ID) this.record("primary_approval_checked", checked);
+        else this.record("approval-check:" + account, {
+          generation, checked, unavailable, accepted: Number(result.accepted_total ?? 0),
+        });
+        checkpoint = true;
+      }
+      return result;
+    } finally {
+      if (this.approvalScans.get(account) === token) {
+        this.approvalScans.delete(account);
+        if (!checkpoint) {
+          if (source === "durable_object_alarm") this.invalidateApprovalCheck(account);
+          else await this.resumeApprovalPolling(account);
+        }
+      }
+    }
+  }
+
+  private async pollSecondary(row: AccountRow, source: string) {
+    return this.trackApprovalScan(row.id, source, async () => {
+      const resp = await this.forwardToAccount(row.id, new Request("https://internal/admin/internal-poll-approvals", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source, accountLabel: row.label, accountId: row.id }),
+      }), row.generation);
+      const data = await resp.json<Record<string, unknown>>();
+      if (!resp.ok || this.activeGeneration(row.id) !== row.generation) throw new Error("account_generation_conflict");
+      return data;
+    }, row.generation);
+  }
+
+  /** The notification selects the account only. The owning DO reads Sentinel and claims the decision. */
+  async checkApprovalEvent(account = PRIMARY_ACCOUNT_ID): Promise<void> {
     if (!this.approvalEventsEnabled() || this.isIsolated()) return;
     this.ensurePrimaryAccountRow();
-    const primary = this.ctx.storage.sql.exec<{ label: string }>(
-      "SELECT label FROM muse_accounts WHERE id=? AND enabled=1", PRIMARY_ACCOUNT_ID,
+    const row = this.ctx.storage.sql.exec<AccountRow>(
+      "SELECT * FROM muse_accounts WHERE id=? AND enabled=1 AND deleting=0", account,
     ).toArray()[0];
-    if (!primary) return;
-    const result = await this.pollLocal("approval_event", primary.label);
-    if (!result.ok) throw new Error("approval_event_poll_failed");
+    if (!row) return;
+    const result = account === PRIMARY_ACCOUNT_ID
+      ? await this.pollLocal("approval_event", row.label)
+      : await this.pollSecondary(row, "approval_event");
+    if (result.ok !== true) throw new Error("approval_event_poll_failed");
   }
 
   private async pollLocal(source = "manual",
                           accountLabel?: string,
-                          accountId?: string) {
+                          accountId?: string,
+                          saveStatus = true) {
     if (this.env.AUTO_APPROVAL_ENABLED !== "true") {
       return { ok: true, enabled: false, source, pending: 0, approved: 0, held: 0, unknown: 0, accepted_total: this.localAcceptedCount() };
     }
+    const isolated = this.isIsolated();
+    const scan = () => this.scanApprovals(source, isolated, saveStatus, accountLabel, accountId);
+    if (isolated || !this.approvalEventsEnabled()) return scan();
+    return this.trackApprovalScan(PRIMARY_ACCOUNT_ID, source, scan);
+  }
+
+  private async scanApprovals(source: string,
+                              isolated: boolean,
+                              saveStatus: boolean,
+                              accountLabel?: string,
+                              accountId?: string) {
     const started = Date.now();
     const heldItems: HeldApproval[] = [];
-    const isolated = this.isIsolated();
-    const statusKey = source === "approval_event" ? "primary_approval_event" : "approval_poll";
+    const statusKey = source === "approval_event" && !isolated ? "primary_approval_event" : "approval_poll";
     try {
       const rules = this.env.AUTO_APPROVAL_ALLOW_ALL === "true" ? "all" : parsePolicy(this.env.AUTO_APPROVAL_POLICY_JSON);
       const mobile = this.env.MANAGED_CHANNELS_ENABLED === "true" ? this.env.MOBILE : undefined;
       if (rules !== "all" && !rules.length && !mobile) throw new Error("empty_approval_policy");
       const account = isolated ? this.event<{ account?: string }>("isolated_account")?.account : PRIMARY_ACCOUNT_ID;
       let scanned = 0;
-      let retryOwnership = false;
+      let incomplete = false;
       const result = await this.useApprovalRpc(async (rpc, vm) => {
         const result = await pollApprovals(rpc, rules, {
           ...this.decisionAudit(),
+          incomplete: () => { incomplete = true; },
           advance: (next) => {
             scanned++;
             this.record("approval_cursor", next);
           },
           ownsThread: async (thread) => {
-            if (!mobile || !account || !vm) return false;
+            if (!mobile) return false;
+            if (!account || !vm) { incomplete = true; return false; }
             try {
               const verified = await mobile.getByName("channels").ownsPrivateApproval(thread, { account, vm });
               // A snapshot can arrive before the channel finishes recording the submitted turn.
-              if (!verified) retryOwnership = true;
+              if (!verified) incomplete = true;
               return verified;
             } catch {
-              retryOwnership = true;
+              incomplete = true;
               return false;
             }
           },
@@ -1359,12 +1490,10 @@ export class MuseCredentials extends DurableObject<Env> {
         started_at: started,
         completed_at: Date.now(),
         ...result,
+        reconciled: !incomplete && result.unknown === 0 && scanned === result.pending && !this.hasAlertRetries(),
         accepted_total: this.localAcceptedCount(),
       };
-      this.record(statusKey, status);
-      if (!isolated && this.approvalEventsEnabled()) {
-        this.record("primary_approval_checked", retryOwnership || scanned < result.pending ? 0 : status.completed_at);
-      }
+      if (saveStatus) this.record(statusKey, status);
       return status;
     } catch {
       await this.checkCookieExpiryAlert(accountLabel);
@@ -1377,7 +1506,7 @@ export class MuseCredentials extends DurableObject<Env> {
         error: "approval_poll_failed",
         accepted_total: this.localAcceptedCount(),
       };
-      this.record(statusKey, status);
+      if (saveStatus) this.record(statusKey, status);
       return status;
     }
   }
@@ -1387,19 +1516,39 @@ export class MuseCredentials extends DurableObject<Env> {
     if (this.isIsolated()) return this.pollLocal(source);
     const started = Date.now();
     this.ensurePrimaryAccountRow();
+    const automatic = source === "durable_object_alarm";
+    const primaryCheck = automatic ? this.event<number>("primary_approval_checked") : null;
+    const hasCheckpoint = primaryCheck && primaryCheck + APPROVAL_RECONCILE_MS > started
+      || automatic && this.ctx.storage.sql.exec(
+        `SELECT 1 FROM service_events WHERE kind GLOB 'approval-check:*'
+          AND json_extract(value,'$.unavailable')=0 AND json_extract(value,'$.checked')>? LIMIT 1`,
+        started - APPROVAL_RECONCILE_MS,
+      ).toArray().length > 0;
+    const ready = hasCheckpoint ? await this.readyApprovalAccounts() : new Set<string>();
     const enabledAccounts = this.ctx.storage.sql.exec<AccountRow>(
-      "SELECT id, label FROM muse_accounts WHERE enabled = 1 ORDER BY created_at ASC, id ASC",
+      "SELECT * FROM muse_accounts WHERE enabled=1 AND deleting=0 ORDER BY created_at,id",
     ).toArray();
-    const primaryViaEvents = source === "durable_object_alarm"
-      && enabledAccounts.some((row) => row.id === PRIMARY_ACCOUNT_ID)
-      && await this.primaryApprovalsUseEvents();
-    const accountsToPoll = primaryViaEvents
-      ? enabledAccounts.filter((row) => row.id !== PRIMARY_ACCOUNT_ID)
-      : enabledAccounts;
-
-    // 仅存在主账号且已开启时，保持原有单账号返回结构与零额外 DO 请求
-    if (accountsToPoll.length === 1 && accountsToPoll[0].id === PRIMARY_ACCOUNT_ID) {
-      const local = await this.pollLocal(source);
+    const covered: string[] = [], unavailable: string[] = [];
+    let accepted = 0;
+    let deadline = Infinity;
+    const accountsToPoll = enabledAccounts.filter(row => {
+      if (!automatic || this.approvalScans.has(row.id)) return true;
+      const primary = row.id === PRIMARY_ACCOUNT_ID;
+      const prior = primary ? null : this.event<ApprovalCheckpoint>("approval-check:" + row.id);
+      if (!primary && prior?.generation !== row.generation) return true;
+      // Read again after the hub RPC to honor concurrent invalidation.
+      const checked = primary ? this.event<number>("primary_approval_checked") : prior?.checked;
+      if (!checked || checked + APPROVAL_RECONCILE_MS <= Date.now()) return true;
+      if (prior?.unavailable && !this.gadgets.status(row.id).configured) unavailable.push(row.id);
+      else if (ready.has(row.id) && !prior?.unavailable) covered.push(row.id);
+      else return true;
+      deadline = Math.min(deadline, checked + APPROVAL_RECONCILE_MS);
+      accepted += primary ? this.localAcceptedCount() : prior!.accepted;
+      return false;
+    });
+    const primaryViaEvents = covered.includes(PRIMARY_ACCOUNT_ID);
+    if (enabledAccounts.length === 1 && accountsToPoll[0]?.id === PRIMARY_ACCOUNT_ID) {
+      const local = await this.pollLocal(source, undefined, undefined, false);
       const status = { ...local, accounts_polled: 1, accounts_ok: local.ok ? 1 : 0 };
       this.record("approval_poll", status);
       return status;
@@ -1410,14 +1559,9 @@ export class MuseCredentials extends DurableObject<Env> {
         try {
           let payload: Record<string, unknown>;
           if (row.id === PRIMARY_ACCOUNT_ID) {
-            payload = await this.pollLocal(source, row.label);
+            payload = await this.pollLocal(source, row.label, undefined, false);
           } else {
-            const resp = await this.forwardToAccount(row.id, new Request("https://internal/admin/internal-poll-approvals", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ source, accountLabel: row.label, accountId: row.id }),
-            }));
-            payload = await resp.json<Record<string, unknown>>().catch(() => ({ ok: false, error: "invalid_internal_poll_response" }));
+            payload = await this.pollSecondary(row, source);
           }
           return {
             id: row.id,
@@ -1446,9 +1590,15 @@ export class MuseCredentials extends DurableObject<Env> {
       }),
     );
 
+    if (automatic) {
+      // Even in mixed pools, never schedule past the earliest five-minute reconciliation.
+      const override = (this.env as Env & { AUTO_APPROVAL_POLL_MS?: string }).AUTO_APPROVAL_POLL_MS;
+      const interval = !accountsToPoll.length && !override ? 120_000 : this.approvalPollIntervalMs();
+      this.nextApprovalCheck = Math.min(deadline, Date.now() + interval);
+    }
     const accountsOk = perAccount.filter((a) => a.ok).length;
     const summary = {
-      ok: perAccount.length === 0 ? true : accountsOk === perAccount.length,
+      ok: !unavailable.length && accountsOk === perAccount.length,
       enabled: true,
       source,
       started_at: started,
@@ -1459,7 +1609,9 @@ export class MuseCredentials extends DurableObject<Env> {
       unknown: perAccount.reduce((sum, a) => sum + a.unknown, 0),
       accounts_polled: perAccount.length,
       accounts_ok: accountsOk,
-      total_accepted: perAccount.reduce((sum, a) => sum + a.accepted_total, primaryViaEvents ? this.localAcceptedCount() : 0),
+      total_accepted: perAccount.reduce((sum, a) => sum + a.accepted_total, accepted),
+      ...(covered.length ? { event_accounts: covered } : {}),
+      ...(unavailable.length ? { unavailable_accounts: unavailable } : {}),
       ...(primaryViaEvents ? { primary_via_events: true } : {}),
       per_account: perAccount,
     };
@@ -1470,7 +1622,11 @@ export class MuseCredentials extends DurableObject<Env> {
   async alarm() {
     if (this.isIsolated()) return;
     if (this.env.AUTO_APPROVAL_ENABLED !== "true") return;
+    this.nextApprovalCheck = 0;
     try { await this.poll("durable_object_alarm"); }
-    finally { await this.ctx.storage.setAlarm(Date.now() + this.approvalPollIntervalMs()); }
+    finally {
+      const next = this.nextApprovalCheck || Date.now() + this.approvalPollIntervalMs();
+      await this.scheduleApprovalAlarm(next);
+    }
   }
 }

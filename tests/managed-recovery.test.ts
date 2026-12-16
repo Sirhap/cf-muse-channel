@@ -174,22 +174,24 @@ it("removes the handshake deadline after upgrading a persistent WeCom connection
     const config = { enabled: true, account: "test-account", secret: "synthetic", allowedSenders: ["alice"] };
     state.storage.sql.exec("INSERT INTO config VALUES ('wecom',?)", JSON.stringify(config));
     const runtime = new ManagedChannels(state, env) as unknown as {
-      connectWecom: (settings: typeof config) => Promise<void>;
-      frame: () => Promise<Record<string, unknown>>;
+      ensureWecom: (settings: typeof config) => Promise<void>;
       closeWecom: () => void;
     };
     let peer: WebSocket | undefined;
     let signal: AbortSignal | undefined;
     const timers = vi.spyOn(globalThis, "setTimeout");
     const clear = vi.spyOn(globalThis, "clearTimeout");
-    vi.spyOn(runtime, "frame").mockResolvedValue({ errcode: 0 });
     vi.stubGlobal("fetch", vi.fn(async (_input: unknown, init?: RequestInit) => {
       signal = init?.signal ?? undefined;
       const pair = new WebSocketPair(); peer = pair[1]; peer.accept();
+      peer.addEventListener("message", (event) => {
+        const { headers } = JSON.parse(String(event.data));
+        peer!.send(JSON.stringify({ headers, errcode: 0 }));
+      });
       return new Response(null, { status: 101, webSocket: pair[0] });
     }));
     try {
-      await runtime.connectWecom(config);
+      await runtime.ensureWecom(config);
       const timerIndex = timers.mock.calls.findIndex(([, milliseconds]) => milliseconds === 15000);
       expect(timerIndex).toBeGreaterThanOrEqual(0);
       expect(clear).toHaveBeenCalledWith(timers.mock.results[timerIndex].value);
@@ -236,4 +238,65 @@ it("recognizes a lossless Tencent send message ID even when the zero ret field i
     await expect(weixinCall("sendmessage", { enabled: false, account: "test", secret: "synthetic", allowedSenders: ["alice"] }, {}))
       .resolves.toEqual({ message_id: "7528384617896807432" });
   } finally { vi.unstubAllGlobals(); }
+});
+
+it("pre-arms primary pending deliveries at 15s, but not paused or foreign-account queues", async () => {
+  await runInDurableObject(env.MOBILE.getByName("pending-delivery-alarm"), async (_, state) => {
+    const store = new ManagedStore(state.storage.sql);
+    const runtime = new ManagedChannels(state, { ...env, MANAGED_CHANNELS_ENABLED: "true" });
+    const cfg = { enabled: true, account: "test-account", secret: "synthetic", allowedSenders: ["alice"] };
+    store.complete(store.ingest({ ...message("pending"), channel: "wecom" })!, "pending");
+    const internal = runtime as unknown as { ensureWecom(): Promise<void>; pump(): Promise<void> };
+    const deadlines: (number | null)[] = [];
+    const now = Date.now() + 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.spyOn(internal, "pump").mockResolvedValue(undefined);
+    vi.spyOn(internal, "ensureWecom").mockImplementation(async () => {
+      deadlines.push(await state.storage.getAlarm());
+      throw new Error("synthetic failure");
+    });
+    try {
+      for (const config of [cfg, { ...cfg, account: "other" }, { ...cfg, enabled: false }]) {
+        store.sql.exec("INSERT OR REPLACE INTO config VALUES ('wecom',?)", JSON.stringify(config));
+        store.sql.exec("DELETE FROM metadata WHERE key='wecom-retry-at'");
+        await state.storage.deleteAlarm();
+        await runtime.alarm();
+      }
+      expect(deadlines).toEqual([now + 15000, now + 30000]);
+      expect(await state.storage.getAlarm()).toBeNull();
+    } finally { vi.restoreAllMocks(); }
+  });
+});
+
+it("ignores a delayed WeChat batch after changing the allowlist and resetting the cursor", async () => {
+  await runInDurableObject(env.MOBILE.getByName("stale-weixin-poll"), async (_, state) => {
+    const runtime = new ManagedChannels(state, { ...env, MANAGED_CHANNELS_ENABLED: "true" });
+    const store = new ManagedStore(state.storage.sql);
+    const cfg = { enabled: true, account: "bot", secret: "synthetic", allowedSenders: ["alice"] };
+    store.sql.exec("INSERT INTO config VALUES ('weixin',?)", JSON.stringify(cfg));
+    const pending = Promise.withResolvers<Response>();
+    const internal = runtime as unknown as { pump(): Promise<void>; polling: Promise<void> };
+    vi.spyOn(internal, "pump").mockResolvedValue(undefined);
+    vi.stubGlobal("fetch", vi.fn(() => pending.promise));
+    try {
+      await runtime.alarm();
+      const poll = internal.polling;
+      const update = await runtime.fetch(new Request("https://internal/admin/managed/weixin", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...cfg, allowedSenders: ["bob"], initialCursor: "restored" }),
+      }));
+      expect(update.status).toBe(200);
+      pending.resolve(Response.json({ get_updates_buf: "stale", msgs: [
+        { message_id: "old", from_user_id: "alice", item_list: [{ type: 1, text_item: { text: "old" } }] },
+      ] }));
+      await poll;
+      expect(store.get("weixin_cursor")).toBe("restored");
+      expect(store.sql.exec("SELECT id FROM tasks").toArray()).toHaveLength(0);
+    } finally {
+      pending.resolve(Response.json({ msgs: [] }));
+      await state.storage.deleteAlarm();
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
 });

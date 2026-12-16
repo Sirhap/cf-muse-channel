@@ -1,21 +1,23 @@
+import { BotHub } from "./bot-hub";
+import { receiveWeixin, WecomLink, type Health } from "./gateway";
 import { RECENT_TURN_MS } from "./turns";
 import { ADMIN_EDITOR_HEADER, botSlotChannel, BOT_SCOPE_HEADER, type ManagedBot } from "./bots";
 import { WeixinPairing, WEIXIN_PAIRING_PATH } from "./weixin-pairing";
 import { DurableObject } from "cloudflare:workers";
 import { json } from "../http";
-import { APPROVAL_AFTER_HEADER, APPROVAL_COMMAND, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_LIST,
+import { APPROVAL_AFTER_HEADER, APPROVAL_BATCH_SIZE, APPROVAL_COMMAND, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_LIST,
   unwrapRecord, validApprovalId, type HeldApproval } from "../approval-policy";
 import { MuseRpc } from "../noise";
 import { initializeManagedTotals, managedTotals, resetSafety } from "./totals";
 import { conversationId, ManagedStore, type Task, type Outbound } from "./store";
-import { isMissingMuseSession, NativeConversations } from "./native";
+import { isMissingMuseSession, NativeConversations, type NativeSession } from "./native";
 import { OutboxRelay } from "./outbox";
 import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER, MUSE_EXCLUDED_ACCOUNTS_HEADER, MUSE_GADGET_HEADER, MUSE_MANAGED_CHANNEL_HEADER,
   MUSE_VM_HEADER, MuseOwnerUnavailable, PRIMARY_ACCOUNT_ID, museOwnerKey,
   type MuseOwner, type MuseTarget, type MuseTransport } from "./muse-owner";
 import { extractOutboundFiles, readSandboxFile, uploadWecomMedia, uploadWeixinMedia } from "./media";
 import { channelReply } from "./reply";
-import { assertPlatformSuccess, boundedJson, failureCode, object, PlatformRejection, string, validConfig, WEIXIN_ORIGIN, wecomFallbackTarget, wecomMessage, weixinCall, weixinMessages, type Channel, type ChannelConfig, type FallbackOrigin, type Incoming } from "./protocol";
+import { assertPlatformSuccess, boundedJson, failureCode, object, PlatformRejection, string, validConfig, WEIXIN_ORIGIN, wecomFallbackTarget, wecomMessage, weixinCall, type Channel, type ChannelConfig, type FallbackOrigin, type Incoming } from "./protocol";
 
 // Used by both authenticated Admin reads. Never serialize full configuration.
 function editorConfig(cfg: ChannelConfig | null) {
@@ -26,15 +28,13 @@ function editorConfig(cfg: ChannelConfig | null) {
   } : null;
 }
 
-const IDLE_HISTORY_SCAN_MS = 60_000;
 const WECOM_UPLOAD_TRANSPORT_ERRORS = new Set([
   "wecom_not_connected", "platform_connection_lost", "platform_response_unknown", "platform_send_unknown",
 ]);
-interface Health { connected: boolean; last_ok: number | null; error: string | null; }
 interface ApprovalSubscription {
   socket: MuseRpc;
-  ready: boolean;
-  pendingIds?: string;
+  /** Undefined before the first snapshot, null while falling back, otherwise a bounded key. */
+  pendingIds?: string | null;
 }
 interface Diagnostic {
   state: string;
@@ -53,11 +53,12 @@ export class ManagedChannels extends DurableObject<Env> {
   private muse = new Map<string, MuseConnection>();
   private museConnecting = new Map<string, Promise<MuseConnection>>();
   private museEpoch = 0;
-  private approvalSubscription?: ApprovalSubscription;
-  private wecom?: WebSocket;
-  private wecomStarting?: Promise<void>;
-  private wecomReady = false;
-  private responses = new Map<string, { resolve: (response: Record<string, unknown>) => void; reject: () => void }>();
+  private readonly approvalSubscriptions = new Map<string, ApprovalSubscription>();
+  private readonly wecom: WecomLink;
+  private readonly hub?: BotHub;
+  private lastAlarmAt?: number;
+  private scheduling?: Promise<void>;
+  private slotSynced = false;
   private subscriptions = new Map<string, MuseRpc>();
   private watching = new Map<string, symbol>();
   private dirtySessions = new Set<string>();
@@ -82,6 +83,22 @@ export class ManagedChannels extends DurableObject<Env> {
     this.store = new ManagedStore(ctx.storage.sql);
     initializeManagedTotals(ctx.storage);
     this.slot = this.store.get<string>("managed-bot-scope") ?? null;
+    if (env.MOBILE?.idFromName && ctx.id.equals(env.MOBILE.idFromName("channels"))) {
+      this.hub = new BotHub(this.store, env.MOBILE, () => this.listManagedBots(),
+        work => ctx.waitUntil(work), delay => this.wakeWithin(delay));
+    }
+    this.wecom = new WecomLink((frame, config) => {
+      const current = this.config("wecom");
+      if (!current?.enabled || current.account !== config.account || current.secret !== config.secret) return;
+      const message = wecomMessage(frame, current);
+      if (message) {
+        ctx.storage.transactionSync(() => this.ingest(message));
+        ctx.waitUntil(this.pump());
+      }
+    }, code => {
+      this.healthResult("wecom", code);
+      ctx.waitUntil(this.wakeWithin(5000));
+    });
     this.native = new NativeConversations(this.store, (operation, target, excluded, channel) => this.rpc(operation, target, excluded, channel),
       (operation) => ctx.storage.transactionSync(operation),
       (session, owner, gadgetClient) => ctx.waitUntil(this.watch(session, owner, gadgetClient).catch(() => {})),
@@ -135,6 +152,101 @@ export class ManagedChannels extends DurableObject<Env> {
     return "ok";
   }
 
+  /** Serialize read/compare/write: concurrent gateway callbacks can both read the same old alarm. */
+  private async wakeWithin(delay: number) {
+    const target = Date.now() + delay;
+    const schedule = async () => {
+      const scheduled = await this.ctx.storage.getAlarm();
+      if (scheduled === null || scheduled > target) await this.ctx.storage.setAlarm(target);
+    };
+    const pending = this.scheduling ? this.scheduling.then(schedule, schedule) : schedule();
+    this.scheduling = pending;
+    try { await pending; }
+    finally { if (this.scheduling === pending) this.scheduling = undefined; }
+  }
+
+  private gatewayRevision() { return this.store.get<number>("bot-gateway-revision") ?? 0; }
+
+  /** Internal slot-to-hub registration. Never return a bot credential over the admin API. */
+  async syncBotGateway(): Promise<void> {
+    if (!this.slot || this.env.MANAGED_CHANNELS_ENABLED !== "true") return;
+    const config = this.config(botSlotChannel(this.slot)!);
+    if (!config) { this.slotSynced = true; return; }
+    const revision = this.gatewayRevision();
+    const registered = await this.env.MOBILE.getByName("channels").installBotGateway(
+      this.slot, revision, config, this.store.get<string>("weixin_cursor") ?? "");
+    this.slotSynced = registered && revision === this.gatewayRevision();
+  }
+
+  async installBotGateway(slot: string,
+                          revision: number,
+                          config: ChannelConfig,
+                          cursor: string): Promise<boolean> {
+    if (!this.hub || this.env.MANAGED_CHANNELS_ENABLED !== "true") return false;
+    const warm = this.hub.get(slot, revision);
+    const installed = this.hub.install(slot, revision, config, cursor);
+    if (installed && config.enabled && !warm) await this.wakeWithin(100);
+    return installed;
+  }
+
+  botGatewayHealth(slot: string,
+                   revision: number): Health | null {
+    return this.hub?.get(slot, revision)?.health ?? null;
+  }
+
+  /** The slot records/deduplicates the complete batch and cursor before the hub advances. */
+  async receiveBotBatch(revision: number,
+                        messages: Incoming[],
+                        previous?: string,
+                        next?: string): Promise<boolean> {
+    if (!this.slot || this.env.MANAGED_CHANNELS_ENABLED !== "true" || revision !== this.gatewayRevision()) return false;
+    const channel = botSlotChannel(this.slot)!;
+    const config = this.config(channel);
+    if (!config?.enabled || messages.some(m => m.channel !== channel || m.account !== config.account
+      || !config.allowedSenders.includes(m.sender))) return false;
+    if (channel === "weixin" && (previous !== (this.store.get<string>("weixin_cursor") ?? "") || next === undefined)) return false;
+    this.ctx.storage.transactionSync(() => {
+      for (const message of messages) this.ingest(message);
+      if (channel === "weixin" && next !== previous) this.store.set("weixin_cursor", next);
+    });
+    if (messages.length) {
+      await this.wakeWithin(15_000);
+      this.ctx.waitUntil(this.pump(false));
+    }
+    return true;
+  }
+
+  async ensureBotWecom(slot: string,
+                       revision: number): Promise<boolean> {
+    const gateway = this.hub?.get(slot, revision);
+    if (!gateway || gateway.channel !== "wecom") return false;
+    await gateway.ensure();
+    return true;
+  }
+
+  async sendBotFrame(slot: string,
+                     revision: number,
+                     value: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const gateway = this.hub?.get(slot, revision);
+    if (!gateway || gateway.channel !== "wecom" ||
+      !["aibot_send_msg", "aibot_upload_media_init", "aibot_upload_media_chunk", "aibot_upload_media_finish"].includes(string(value.cmd))) {
+      throw new Error("wecom_not_connected");
+    }
+    return gateway.frame(value);
+  }
+
+  private async configChanged() {
+    if (this.slot) {
+      this.slotSynced = false;
+      this.store.set("bot-gateway-revision", this.gatewayRevision() + 1);
+    }
+    await this.wakeWithin(100);
+    if (this.slot) {
+      try { await this.syncBotGateway(); }
+      catch { this.healthResult(botSlotChannel(this.slot)!, "gateway_registration_pending"); }
+    }
+  }
+
   private config(channel: Channel): ChannelConfig | null {
     const row = this.ctx.storage.sql.exec<{ value: string }>("SELECT value FROM config WHERE channel=?", channel).toArray()[0];
     return row ? JSON.parse(row.value) as ChannelConfig : null;
@@ -161,7 +273,7 @@ export class ManagedChannels extends DurableObject<Env> {
             channel: "weixin", account: "isolated-native-probe", chat: "isolated-native-probe", sender: "isolated-native-probe", group: false, context: "" })!.id);
           this.store.set("native-verification", { ids, created_at: Date.now() });
         });
-        await this.ctx.storage.setAlarm(Date.now() + 100);
+        await this.wakeWithin(100);
         this.ctx.waitUntil(this.pump());
       }
       const probe = this.store.get<{ ids: number[]; created_at: number }>("native-verification");
@@ -256,19 +368,26 @@ export class ManagedChannels extends DurableObject<Env> {
       if (request.method === "POST") {
         if (diagnostic) return json({ ...diagnostic, owner: undefined });
         this.store.set("diagnostic", { state: "preparing", session: null, baseline: 0, submitted_at: null, completed_at: null, event_received: false } satisfies Diagnostic);
-        await this.ctx.storage.setAlarm(Date.now() + 100);
+        await this.wakeWithin(100);
         return json({ state: "preparing" }, 202);
       }
     }
     if (request.method === "GET" && path === "/admin/managed/status") {
+      if (this.slot) {
+        const channel = botSlotChannel(this.slot)!;
+        const health = await this.env.MOBILE.getByName("channels").botGatewayHealth(this.slot, this.gatewayRevision()).catch(() => null);
+        if (health) this.health[channel] = health;
+        else if (this.config(channel)?.enabled) this.healthResult(channel, "gateway_registration_pending");
+        else this.health[channel] = { connected: false, last_ok: null, error: null };
+      }
       const configurations = { weixin: this.config("weixin"), wecom: this.config("wecom") };
       return json({
         ...(request.headers.get(ADMIN_EDITOR_HEADER) === "1" ? {
           editor_configs: { weixin: editorConfig(configurations.weixin), wecom: editorConfig(configurations.wecom) },
         } : { reset_safety: resetSafety(this.ctx.storage.sql) }),
-        runtime_version: "managed-20261216",
+        runtime_version: "managed-20261216-free",
         mode: "native",
-        last_alarm_at: this.store.get("last_alarm_at"),
+        last_alarm_at: this.lastAlarmAt ?? this.store.get("last_alarm_at"),
         next_alarm_at: await this.ctx.storage.getAlarm(),
         last_pump_error: this.store.get("last_pump_error"),
         connectivity: this.store.get("connectivity"),
@@ -314,7 +433,7 @@ export class ManagedChannels extends DurableObject<Env> {
     }
     if (request.method === "POST" && path === "/admin/managed/wake") {
       await this.ensureAlarm();
-      await this.ctx.storage.setAlarm(Date.now() + 100);
+      await this.wakeWithin(100);
       await this.pump(true);
       return json({ ok: true, woken_at: Date.now(), outbox_offsets: { weixin: this.outbox.offset("weixin"), wecom: this.outbox.offset("wecom") } });
     }
@@ -331,10 +450,11 @@ export class ManagedChannels extends DurableObject<Env> {
         const existing = this.config(channel);
         if (!existing) return json({ error: "channel_not_configured" }, 404);
         const updated: ChannelConfig = { ...existing, enabled: body.enabled };
+        if (existing.enabled === updated.enabled) return json({ ok: true, channel, enabled: updated.enabled });
         this.ctx.storage.sql.exec("INSERT INTO config VALUES (?,?) ON CONFLICT(channel) DO UPDATE SET value=excluded.value", channel, JSON.stringify(updated));
         if (channel === "wecom" && !body.enabled) this.closeWecom();
         if (channel === "weixin" && !body.enabled) this.weixinPollAbort?.abort();
-        await this.ctx.storage.setAlarm(Date.now() + 100);
+        await this.configChanged();
         if (body.enabled) this.ctx.waitUntil(this.pump());
         return json({ ok: true, channel, enabled: body.enabled });
       } catch {
@@ -408,7 +528,7 @@ export class ManagedChannels extends DurableObject<Env> {
     this.ctx.storage.sql.exec("INSERT INTO config VALUES (?,?) ON CONFLICT(channel) DO UPDATE SET value=excluded.value", channel, JSON.stringify(data));
     if (channel === "wecom") this.closeWecom();
     if (channel === "weixin" && (replacing || !data.enabled)) this.weixinPollAbort?.abort();
-    await this.ctx.storage.setAlarm(Date.now() + 100);
+    await this.configChanged();
     return json({ ok: true, enabled: data.enabled });
   }
 
@@ -519,7 +639,7 @@ export class ManagedChannels extends DurableObject<Env> {
     const { route, taskId, deduplicated } = accepted;
     if (!deduplicated) {
       await this.deliver();
-      await this.ctx.storage.setAlarm(Date.now() + 15000);
+      await this.wakeWithin(15000);
     }
     const outbound = taskId
       ? this.ctx.storage.sql.exec<Outbound>("SELECT * FROM outbound WHERE task_id=?", taskId).toArray()[0]
@@ -687,10 +807,12 @@ export class ManagedChannels extends DurableObject<Env> {
   private closeMuse() {
     this.museEpoch++;
     this.outboxSource = undefined;
-    for (const { client } of this.muse.values()) client.close();
+    const sockets = new Set([...this.muse.values()].map(({ client }) => client));
+    for (const sub of this.subscriptions.values()) sockets.add(sub);
+    for (const account of this.approvalSubscriptions.keys()) this.dropApprovalSubscription(account);
+    for (const client of sockets) client.close();
     this.muse.clear();
     this.museConnecting.clear();
-    for (const sub of this.subscriptions.values()) sub.close();
     this.subscriptions.clear();
     this.watching.clear();
   }
@@ -719,42 +841,71 @@ export class ManagedChannels extends DurableObject<Env> {
     return matches.some(Boolean);
   }
 
-  /** Used by the credentials DO to decide whether to keep fast polling the primary account. */
-  primaryApprovalSubscriptionReady(): boolean {
-    const subscription = this.approvalSubscription;
-    return Boolean(subscription?.ready && subscription.socket.alive
-      && [...this.muse.values()].some(({ client }) => client === subscription.socket));
+  /** A single RPC checks all warm Cookie subscriptions. A stream without a snapshot never qualifies. */
+  approvalEventAccounts(): string[] {
+    // A second live VM can be historical. Never infer full account coverage from just one VM.
+    const live = new Map<string, MuseRpc | null>();
+    for (const { owner, client } of this.muse.values()) {
+      if (client.alive) live.set(owner.account, live.has(owner.account) ? null : client);
+    }
+    const ready: string[] = [];
+    for (const [account, subscription] of this.approvalSubscriptions) {
+      if (typeof subscription.pendingIds === "string" && live.get(account) === subscription.socket) ready.push(account);
+    }
+    return ready;
   }
 
-  private followApprovals(client: MuseRpc) {
-    const subscription: ApprovalSubscription = { socket: client, ready: false };
-    this.approvalSubscription = subscription;
-    // This stream shares the warm socket. A quiet account may emit no events for hours.
+  primaryApprovalSubscriptionReady(): boolean {
+    return this.approvalEventAccounts().includes(PRIMARY_ACCOUNT_ID);
+  }
+
+  private invalidateApprovalSnapshot(account: string) {
+    const subscription = this.approvalSubscriptions.get(account);
+    if (!subscription || subscription.pendingIds === null) return;
+    subscription.pendingIds = null;
+    // A missing or old coordinator still performs its periodic reconciliation.
+    const wake = this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).resumeApprovalPolling?.(account);
+    if (wake) this.ctx.waitUntil(wake.catch(() => {}));
+  }
+
+  /** Invalidate before replacing a socket: its stream can finish after the replacement is installed. */
+  private dropApprovalSubscription(account: string,
+                                   socket?: MuseRpc) {
+    const subscription = this.approvalSubscriptions.get(account);
+    if (!subscription || (socket && subscription.socket !== socket)) return;
+    if (typeof subscription.pendingIds === "string") this.invalidateApprovalSnapshot(account);
+    this.approvalSubscriptions.delete(account);
+  }
+
+  private followApprovals(client: MuseRpc,
+                          account: string) {
+    const subscription: ApprovalSubscription = { socket: client };
+    this.approvalSubscriptions.set(account, subscription);
+    const current = () => this.approvalSubscriptions.get(account) === subscription;
     this.ctx.waitUntil(client.subscribe("/chat/subscribe", {}, (event) => {
-      if (this.approvalSubscription !== subscription) return;
+      if (!current()) return;
       const record = object(event);
       if (record.event !== "approvals.snapshot") return;
       const pending = object(record.payload).pending_approvals;
-      const ids = Array.isArray(pending) ? pending.map((entry) => string(unwrapRecord(entry).approval_id)) : null;
-      if (!ids || ids.some((id) => !id)) {
-        subscription.ready = false;
-        subscription.pendingIds = undefined;
+      // More than one Sentinel batch cannot be reconciled by a single event check.
+      if (!Array.isArray(pending) || pending.length > APPROVAL_BATCH_SIZE) {
+        this.invalidateApprovalSnapshot(account);
         return;
       }
-      subscription.ready = true;
+      const ids = pending.map((entry) => string(unwrapRecord(entry).approval_id));
+      if (ids.some((id) => !validApprovalId(id))) {
+        this.invalidateApprovalSnapshot(account);
+        return;
+      }
       const pendingIds = JSON.stringify([...new Set(ids)].sort());
       if (subscription.pendingIds === pendingIds) return;
       subscription.pendingIds = pendingIds;
       if (!ids.length) return;
-      this.ctx.waitUntil(this.env.CREDENTIALS.getByName("primary-account").checkApprovalEvent().catch(() => {
-        // Resume fast polling if the event could not be reconciled.
-        if (this.approvalSubscription === subscription && subscription.pendingIds === pendingIds) {
-          subscription.ready = false;
-          subscription.pendingIds = undefined;
-        }
+      this.ctx.waitUntil(this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).checkApprovalEvent(account).catch(() => {
+        if (current() && subscription.pendingIds === pendingIds) this.invalidateApprovalSnapshot(account);
       }));
     }, 0).catch(() => {}).finally(() => {
-      if (this.approvalSubscription === subscription) this.approvalSubscription = undefined;
+      if (current()) this.dropApprovalSubscription(account, client);
     }));
   }
 
@@ -771,9 +922,10 @@ export class ManagedChannels extends DurableObject<Env> {
     const current = previous?.client.alive ? previous : conn;
     if (current === previous) conn.client.close();
     else {
+      this.dropApprovalSubscription(conn.owner.account);
       previous?.client.close();
       this.muse.set(key, conn);
-      if (conn.approvalEvents && !this.slot) this.followApprovals(conn.client);
+      if (conn.approvalEvents && !this.slot) this.followApprovals(conn.client, conn.owner.account);
     }
     if (current.owner.account === PRIMARY_ACCOUNT_ID) {
       // A historical session pinned to an old VM cannot establish the current primary.
@@ -789,6 +941,7 @@ export class ManagedChannels extends DurableObject<Env> {
                        excludeAccount?: string, channel?: Channel): Promise<T> {
     let conn = target && "vm" in target ? this.muse.get(museOwnerKey(target)) : undefined;
     if (conn?.client.alive === false) {
+      this.dropApprovalSubscription(conn.owner.account, conn.client);
       conn.client.close();
       this.muse.delete(museOwnerKey(conn.owner));
       conn = undefined;
@@ -812,6 +965,7 @@ export class ManagedChannels extends DurableObject<Env> {
     try { return await operation(client, owner, conn.transport); }
     catch (error) {
       if (!client.alive) {
+        this.dropApprovalSubscription(owner.account, client);
         if (this.muse.get(key) === conn) this.muse.delete(key);
         client.close();
       }
@@ -828,30 +982,49 @@ export class ManagedChannels extends DurableObject<Env> {
   async ensureAlarm(): Promise<boolean> {
     if (this.env.MANAGED_CHANNELS_ENABLED !== "true") return false;
     if (await this.ctx.storage.getAlarm() !== null) return false;
-    if (!this.config("weixin")?.enabled && !this.config("wecom")?.enabled && !this.active()) {
+    if (this.slot) {
+      const config = this.config(botSlotChannel(this.slot)!);
+      if (!config) return false;
+      if (!this.slotSynced) {
+        try { await this.syncBotGateway(); }
+        catch { await this.wakeWithin(5000); return true; }
+      }
+      if (this.slotSynced && !this.active() && !this.pendingDelivery()) {
+        const now = Date.now();
+        const idle = config.enabled ? this.native.nextIdleCheck(now) : null;
+        const next = Math.min(idle ?? Infinity, this.native.nextHistoryRetry() ?? Infinity);
+        if (!Number.isFinite(next)) return false;
+        await this.wakeWithin(Math.max(25, next - now));
+        return true;
+      }
+    }
+    if (!this.config("weixin")?.enabled && !this.config("wecom")?.enabled && !this.active() && !this.hub?.needsAlarm()) {
       const retry = this.native.nextHistoryRetry();
       if (retry === null) return false;
-      await this.ctx.storage.setAlarm(Math.max(retry, Date.now() + 25));
+      await this.wakeWithin(Math.max(25, retry - Date.now()));
       return true;
     }
-    await this.ctx.storage.setAlarm(Date.now() + 1000);
+    await this.wakeWithin(1000);
     return true;
   }
 
   async alarm() {
     if (this.env.MANAGED_CHANNELS_ENABLED !== "true") return;
-    this.store.set("last_alarm_at", Date.now());
+    this.lastAlarmAt = Date.now();
+    if (this.slot) return this.slotAlarm();
     const wecom = this.config("wecom"), weixin = this.config("weixin");
-    if (!wecom?.enabled && !weixin?.enabled && !this.active()) {
+    const hosting = this.hub?.needsAlarm();
+    const work = this.active() || this.pendingDelivery();
+    // Schedule before I/O so an interrupted invocation has a durable recovery trigger.
+    if (work || hosting || weixin?.enabled || wecom?.enabled) await this.wakeWithin(work ? 15_000 : 30_000);
+    if (hosting) this.hub?.tick();
+    if (!weixin?.enabled && !wecom?.enabled && !work) {
       const retry = this.native.nextHistoryRetry();
-      if (retry === null) await this.ctx.storage.deleteAlarm();
-      else await this.ctx.storage.setAlarm(Math.max(retry, Date.now() + 25));
+      if (retry !== null) await this.wakeWithin(Math.max(1000, retry - Date.now()));
       this.closeMuse();
       this.closeWecom();
       return;
     }
-    // Schedule before I/O so an interrupted invocation has a durable recovery trigger.
-    await this.ctx.storage.setAlarm(Date.now() + 30000);
     // Start the WeChat long poll before any WeCom handshake or heartbeat can block it.
     if (weixin?.enabled) {
       if (!this.polling) {
@@ -865,7 +1038,7 @@ export class ManagedChannels extends DurableObject<Env> {
       this.ctx.waitUntil(this.polling);
     }
     if (wecom?.enabled && !this.wecomDeferred()
-        && (!this.wecomReady || this.wecom?.readyState !== WebSocket.OPEN || Date.now() - this.lastWecomPing >= 25_000)) {
+        && (!this.wecom.connected || Date.now() - this.lastWecomPing >= 25_000)) {
       try {
         await this.ensureWecom(wecom);
         assertPlatformSuccess(await this.frame({ cmd: "ping", headers: { req_id: crypto.randomUUID() } }));
@@ -885,44 +1058,57 @@ export class ManagedChannels extends DurableObject<Env> {
       || this.native.needsHistoryCheck();
   }
 
+  private pendingDelivery() {
+    return this.ctx.storage.sql.exec(`SELECT 1 FROM outbound o JOIN config c ON c.channel=json_extract(o.route,'$.channel')
+      WHERE o.state='pending' AND json_extract(c.value,'$.enabled')=1
+        AND json_extract(c.value,'$.account')=json_extract(o.route,'$.account') LIMIT 1`).toArray().length > 0;
+  }
+
+  /** Slots own history and delivery, never idle gateway connections. Keep a durable retry during active work. */
+  private async slotAlarm() {
+    if (!this.slotSynced) {
+      try { await this.syncBotGateway(); }
+      catch { this.healthResult(botSlotChannel(this.slot!)!, "gateway_registration_pending"); }
+      if (!this.slotSynced) await this.wakeWithin(5000);
+    }
+    const enabled = this.config(botSlotChannel(this.slot!)!)?.enabled;
+    const work = this.active() || this.pendingDelivery();
+    const now = Date.now();
+    const idle = enabled ? this.native.nextIdleCheck(now) : null;
+    if (work || idle === now) {
+      // Pre-arm before I/O. Recompute from persisted cursors afterwards: a failed or
+      // bounded scan can leave due sessions behind, and an early wake is not a scan.
+      const recovery = work ? now + 15_000 : this.native.nextIdleCheck(now, true)!;
+      await this.wakeWithin(recovery - now);
+      await this.pump(true);
+    }
+    if (!this.active() && !this.delivering && !this.pumping) this.closeMuse();
+    const after = Date.now();
+    const nextIdle = enabled ? this.native.nextIdleCheck(after) : null;
+    const next = Math.min(nextIdle ?? Infinity, this.native.nextHistoryRetry() ?? Infinity);
+    if (Number.isFinite(next)) await this.wakeWithin(next <= after ? 15_000 : next - after);
+  }
+
   private async pollWeixin(config: ChannelConfig, signal: AbortSignal) {
-    const deadline = Date.now() + 120000;
     let failed = false;
-    while (!signal.aborted && Date.now() < deadline && this.config("weixin")?.enabled) {
-      try {
-        const started = Date.now();
-        const data = await weixinCall("getupdates", config, {
-          get_updates_buf: this.store.get<string>("weixin_cursor") ?? "", base_info: { channel_version: "2.4.9", bot_agent: "Muse/1.0" },
-        }, 45000, signal);
-        const messages = weixinMessages(data, config);
+    try {
+      await receiveWeixin(config, this.store.get<string>("weixin_cursor") ?? "", signal, (messages, previous, next) => {
         const current = this.config("weixin");
-        if (signal.aborted || !current?.enabled || current.account !== config.account || current.secret !== config.secret
-            || (current.weixinApiOrigin ?? WEIXIN_ORIGIN) !== (config.weixinApiOrigin ?? WEIXIN_ORIGIN)) return;
-        // No await between ingest and cursor commit. Both share one synchronous SQLite transaction.
-        this.ctx.storage.transactionSync(() => {
+        if (!current?.enabled || current.account !== config.account || current.secret !== config.secret
+            || (current.weixinApiOrigin ?? WEIXIN_ORIGIN) !== (config.weixinApiOrigin ?? WEIXIN_ORIGIN)) return false;
+        if (messages.length || next !== previous) this.ctx.storage.transactionSync(() => {
           for (const message of messages) this.ingest(message);
-          if (typeof data.get_updates_buf === "string") this.store.set("weixin_cursor", data.get_updates_buf);
+          if (next !== previous) this.store.set("weixin_cursor", next);
         });
         this.healthResult("weixin");
         if (messages.length) this.ctx.waitUntil(this.pump(false));
-        // An unexpectedly immediate empty response must not create a busy poll loop.
-        if (!messages.length && Date.now() - started < 500) await new Promise((resolve) => setTimeout(resolve, 500));
-      } catch (error) {
-        if (signal.aborted) return;
-        if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) continue;
-        this.healthResult("weixin", failureCode(error));
-        failed = true;
-        break;
-      }
+        return true;
+      });
+    } catch (error) {
+      this.healthResult("weixin", failureCode(error));
+      failed = true;
     }
-    // 消除 120 秒长轮询退出到下一次 30 秒 alarm 之间的微信收消息空窗期。
-    const still = this.config("weixin");
-    if (!signal.aborted && still?.enabled && still.account === config.account && still.secret === config.secret
-        && (still.weixinApiOrigin ?? WEIXIN_ORIGIN) === (config.weixinApiOrigin ?? WEIXIN_ORIGIN)) {
-      const target = Date.now() + (failed ? 3000 : 50);
-      const scheduled = await this.ctx.storage.getAlarm();
-      if (scheduled === null || scheduled > target) await this.ctx.storage.setAlarm(target);
-    }
+    if (!signal.aborted) await this.wakeWithin(failed ? 3000 : 50);
   }
 
   private wecomDeferred() {
@@ -941,79 +1127,20 @@ export class ManagedChannels extends DurableObject<Env> {
   }
 
   private async ensureWecom(config: ChannelConfig) {
-    if (this.wecomStarting) return this.wecomStarting;
-    if (this.wecomReady && this.wecom?.readyState === WebSocket.OPEN) return;
-    this.wecomStarting ??= this.connectWecom(config).finally(() => { this.wecomStarting = undefined; });
-    return this.wecomStarting;
-  }
-
-  private async connectWecom(config: ChannelConfig) {
-    // A permanently armed timeout aborts the upgraded socket 15 seconds later.
-    // Bound only the handshake, then remove the timer for the connection lifetime.
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
-    let result: Response;
-    try {
-      result = await fetch("https://openws.work.weixin.qq.com", { headers: { Upgrade: "websocket" }, redirect: "manual", signal: controller.signal });
-    } finally { clearTimeout(timeout); }
-    if (result.status !== 101 || !result.webSocket) throw new Error("wecom_upgrade_failed_" + result.status);
-    const socket = result.webSocket;
-    const current = this.config("wecom");
-    if (!current?.enabled || current.account !== config.account || current.secret !== config.secret) {
-      socket.accept(); socket.close(1000, "configuration changed"); throw new Error("configuration_changed");
+    if (!this.slot) return this.wecom.ensure(config);
+    const primary = this.env.MOBILE.getByName("channels");
+    const revision = this.gatewayRevision();
+    if (!await primary.ensureBotWecom(this.slot, revision)) {
+      await this.syncBotGateway();
+      if (!await primary.ensureBotWecom(this.slot, revision)) throw new Error("wecom_not_connected");
     }
-    this.wecom = socket;
-    socket.addEventListener("message", (event) => {
-      if (typeof event.data !== "string" || event.data.length > 1024 * 1024) return;
-      try {
-        const frame = object(JSON.parse(event.data));
-        const id = string(object(frame.headers).req_id);
-        const pending = this.responses.get(id);
-        if (pending) { pending.resolve(frame); return; }
-        const current = this.config("wecom");
-        if (!current?.enabled || current.account !== config.account || current.secret !== config.secret) return;
-        const message = wecomMessage(frame, current);
-        if (message) {
-          this.ctx.storage.transactionSync(() => this.ingest(message));
-          this.ctx.waitUntil(this.pump());
-        }
-      } catch { this.healthResult("wecom", "invalid_gateway_frame"); }
-    });
-    const disconnected = (event: Event) => {
-      if (this.wecom !== socket) return;
-      this.closeWecom();
-      this.healthResult("wecom", event instanceof CloseEvent ? "gateway_closed_" + event.code : "gateway_disconnected");
-      this.ctx.waitUntil(this.ctx.storage.setAlarm(Date.now() + 5000));
-    };
-    socket.addEventListener("close", disconnected);
-    socket.addEventListener("error", disconnected);
-    socket.accept();
-    assertPlatformSuccess(await this.frame({ cmd: "aibot_subscribe", headers: { req_id: crypto.randomUUID() }, body: { bot_id: config.account, secret: config.secret } }));
-    this.wecomReady = true;
-    this.healthResult("wecom");
   }
 
-  private closeWecom() {
-    const socket = this.wecom;
-    this.wecom = undefined;
-    this.wecomReady = false;
-    for (const pending of this.responses.values()) pending.reject();
-    this.responses.clear();
-    try { socket?.close(1000, "reconnect"); } catch { /* Already closed. */ }
-  }
+  private closeWecom() { this.wecom.close(); }
 
   private frame(value: Record<string, unknown>): Promise<Record<string, unknown>> {
-    if (!this.wecom || this.wecom.readyState !== WebSocket.OPEN) return Promise.reject(new Error("wecom_not_connected"));
-    const id = string(object(value.headers).req_id);
-    return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => { this.responses.delete(id); reject(new Error("platform_response_unknown")); }, 12000);
-      this.responses.set(id, {
-        resolve: (result) => { clearTimeout(timeout); this.responses.delete(id); resolve(result); },
-        reject: () => { clearTimeout(timeout); reject(new Error("platform_connection_lost")); },
-      });
-      try { this.wecom!.send(JSON.stringify(value)); }
-      catch { clearTimeout(timeout); this.responses.delete(id); reject(new Error("platform_send_unknown")); }
-    });
+    if (!this.slot) return this.wecom.frame(value);
+    return this.env.MOBILE.getByName("channels").sendBotFrame(this.slot, this.gatewayRevision(), value);
   }
 
   private ingest(message: Incoming) {
@@ -1069,27 +1196,28 @@ export class ManagedChannels extends DurableObject<Env> {
 
   private async watch(session: string, owner: MuseOwner, gadgetClient?: MuseRpc) {
     if (this.watching.has(session)) return;
+    const diagnostic = this.store.get<Diagnostic>("diagnostic");
+    if (!this.native.turns.newWork(session) && !(diagnostic?.session === session && diagnostic.state !== "succeeded")
+        && !this.ctx.storage.sql.exec("SELECT 1 FROM tasks WHERE session=? AND state IN ('queued','submitting','running','unknown') LIMIT 1",
+          session).toArray().length) return;
     const attempt = Symbol(session);
     this.watching.set(session, attempt);
     let client: MuseRpc;
     let transport: MuseTransport;
-    const ownsSocket = !gadgetClient;
+    const warm = this.muse.get(museOwnerKey(owner));
+    // Keep shared subscriptions alive until the owner socket closes. Once the bound is reached,
+    // use a dedicated timed socket so unattended server streams cannot accumulate.
+    const shared = warm?.client.alive && this.subscriptions.size < 8 ? warm : undefined;
+    const ownsSocket = !gadgetClient && !shared;
     try {
       if (gadgetClient) { client = gadgetClient; transport = "gadget"; }
+      else if (shared) ({ client, transport } = shared);
       else ({ client, transport } = await this.socket(false, owner));
-    }
-    catch (error) {
+    } catch (error) {
       if (this.watching.get(session) === attempt) this.watching.delete(session);
       throw error;
     }
     if (this.watching.get(session) !== attempt) { if (ownsSocket) client.close(); return; }
-    const diagnostic = this.store.get<Diagnostic>("diagnostic");
-    const awaiting = this.native.turns.newWork(session);
-    const pendingTask = this.ctx.storage.sql.exec<{ count: number }>(
-      "SELECT COUNT(*) count FROM tasks WHERE session=? AND state IN ('queued','submitting','running','unknown')", session).one().count > 0;
-    if (!awaiting && !pendingTask && !(diagnostic?.session === session && diagnostic.state !== "succeeded")) {
-      this.watching.delete(session); if (ownsSocket) client.close(); return;
-    }
     this.subscriptions.set(session, client);
     this.ctx.waitUntil(client.subscribe("/chat/subscribe", {
       session_id: session, capabilities: ["chat_cancel", "delta_stream"],
@@ -1105,7 +1233,7 @@ export class ManagedChannels extends DurableObject<Env> {
         this.eventRevision++;
         this.ctx.waitUntil(this.pump(false));
       }
-    }).catch(() => {}).finally(() => {
+    }, ownsSocket ? 120_000 : 0).catch(() => {}).finally(() => {
       if (this.subscriptions.get(session) === client) this.subscriptions.delete(session);
       if (this.watching.get(session) === attempt) this.watching.delete(session);
       if (ownsSocket) client.close();
@@ -1120,7 +1248,7 @@ export class ManagedChannels extends DurableObject<Env> {
     }
     this.pumping = this.run().catch((error) => {
       this.store.set("last_pump_error", { code: failureCode(error), at: Date.now() });
-      this.ctx.waitUntil(this.ctx.storage.setAlarm(Date.now() + 5000));
+      this.ctx.waitUntil(this.wakeWithin(5000));
     }).finally(() => { this.pumping = undefined; });
     return this.pumping;
   }
@@ -1169,23 +1297,19 @@ export class ManagedChannels extends DurableObject<Env> {
           "SELECT DISTINCT session FROM tasks WHERE state='unknown' AND session IS NOT NULL").toArray().map((row) => row.session),
       );
       const now = Date.now();
-      const targets = fullScan
-        ? this.native.sessions().filter((binding) =>
-            dirty.has(binding.session)
-            || uncertainSessions.has(binding.session)
-            || (binding.history_retry_at <= now && (
-              Boolean(binding.history_retry_at)
-              || this.native.turns.newWork(binding.session, now)
-              || Boolean(binding.history_more)
-              || now - binding.last_checked >= IDLE_HISTORY_SCAN_MS)))
-        : Array.from(new Set([...dirty, ...uncertainSessions]))
-            .map((id) => this.native.session(id))
-            .filter((binding): binding is NonNullable<typeof binding> => Boolean(binding));
-      for (const binding of targets) {
+      const targets = new Map<string, NativeSession>();
+      for (const id of new Set([...dirty, ...uncertainSessions])) {
+        const binding = this.native.session(id);
+        if (binding) targets.set(id, binding);
+      }
+      if (fullScan) {
+        for (const binding of this.native.dueSessions(now)) targets.set(binding.session, binding);
+      }
+      for (const binding of targets.values()) {
         try {
           const produced = await this.native.collect(binding);
           this.ctx.storage.sql.exec("DELETE FROM metadata WHERE key=?", "native-error:" + binding.session);
-          await this.deliver();
+          if (produced) await this.deliver();
           if (produced || (this.native.turns.newWork(binding.session) || this.native.turns.lastRunnerWasWorking(binding.session)) && this.native.runnerCheckDue(binding.session, now, binding.gadget_history_denied ? 60_000 : 15_000)
               || binding.history_retry_at > 0 && (!binding.gadget_history_denied || binding.history_retry_at <= now)) {
             // A terminal snapshot authorizes a fresh drain, not a guessed reply.
@@ -1214,14 +1338,10 @@ export class ManagedChannels extends DurableObject<Env> {
           if (pulled > 0) await this.deliver();
         } catch { /* VM outbox 增量同步独立于实时对话，单次失败不阻塞主流程 */ }
       }
-      await this.deliver();
+      if (this.pendingDelivery()) await this.deliver();
       loops++;
     } while (loops < 10 && (revision !== this.eventRevision || this.dirtySessions.size > 0 || this.pendingFullScan || this.store.candidate()));
-    if (this.active()) {
-      const deadline = Date.now() + 15000;
-      const alarm = await this.ctx.storage.getAlarm();
-      if (alarm === null || alarm > deadline) await this.ctx.storage.setAlarm(deadline);
-    }
+    if (this.active() || this.pendingDelivery()) await this.wakeWithin(15_000);
   }
 
   private async diagnostic() {
@@ -1333,6 +1453,7 @@ export class ManagedChannels extends DurableObject<Env> {
   }
 
   private async deliverPending() {
+    if (!this.ctx.storage.sql.exec("SELECT 1 FROM outbound WHERE state='pending' LIMIT 1").toArray().length) return;
     let fallbackCreated = false;
     // Reserve half the batch for each enabled transport. A broken socket backs off as a unit.
     const channels = (["weixin", "wecom"] as const).filter((channel) =>

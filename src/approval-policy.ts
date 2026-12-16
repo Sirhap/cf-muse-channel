@@ -1,4 +1,5 @@
 export const APPROVAL_EVENTS_HEADER = "X-Muse-Approval-Events";
+export const APPROVAL_BATCH_SIZE = 10;
 export const MANUAL_APPROVAL_LIST = "/admin/approvals/pending";
 export const APPROVAL_AFTER_HEADER = "X-Muse-Approval-After";
 export const APPROVAL_LIMIT_HEADER = "X-Muse-Approval-Limit";
@@ -63,6 +64,7 @@ export interface DecisionAudit {
   claim(id: string, host: string, port: number): boolean;
   accepted(id: string): void;
   advance?(next: number): void;
+  incomplete?(): void;
   ownsThread?(thread: string): Promise<boolean>;
   held?(approval: HeldApproval): void;
 }
@@ -99,9 +101,12 @@ export async function approveOnce(rpc: ApprovalRpc,
   }
 }
 
-export async function pendingApprovalRows(rpc: ApprovalRpc): Promise<unknown[]> {
+export async function pendingApprovalRows(rpc: ApprovalRpc, incomplete?: () => void): Promise<unknown[]> {
   const response = unwrapRecord(await rpc.call('/approvals', 1));
-  const rows = response.pending_approvals ?? response.pending ?? [];
+  const rows = response.pending_approvals ?? response.pending;
+  // Preserve the legacy empty-list result, but only an explicit, complete list can slow polling.
+  if (rows == null || response.has_more === true || response.ok === false) incomplete?.();
+  if (rows == null) return [];
   if (!Array.isArray(rows)) throw new Error('invalid_approval_response');
   return rows;
 }
@@ -124,18 +129,19 @@ async function canApprove(detail: Record<string, unknown>, rules: ApprovalRule[]
 
 /** Fresh detail, configured policy, durable unknown-before-send. There is deliberately no replay branch. */
 export async function pollApprovals(rpc: ApprovalRpc, rules: ApprovalRule[] | "all", audit: DecisionAudit, cursor = 0) {
-  const rows = await pendingApprovalRows(rpc);
+  const rows = await pendingApprovalRows(rpc, audit.incomplete);
   const outcome = { pending: rows.length, approved: 0, held: 0, unknown: 0 };
   const deadline = Date.now() + 40000;
-  for (let i = 0; i < Math.min(rows.length, 10); i++) {
+  for (let i = 0; i < Math.min(rows.length, APPROVAL_BATCH_SIZE); i++) {
     if (Date.now() > deadline) break;
     const index = (cursor + i) % rows.length;
     // Advance before the detail RPC so a repeatedly failing row cannot block its successors.
     audit.advance?.((index + 1) % rows.length);
     const id = unwrapRecord(rows[index]).approval_id;
-    if (!validApprovalId(id)) { outcome.held++; continue; }
+    if (!validApprovalId(id)) { audit.incomplete?.(); outcome.held++; continue; }
     const detail = unwrapRecord(await rpc.call(`/approvals/${encodeURIComponent(id)}`, 1));
-    if (detail.approval_id !== id || !await canApprove(detail, rules, audit)) {
+    if (detail.approval_id !== id) { audit.incomplete?.(); outcome.held++; continue; }
+    if (!await canApprove(detail, rules, audit)) {
       outcome.held++;
       // The notification may be used for manual approval, so display the same validated target as the admin page.
       const held = pendingApproval(detail);

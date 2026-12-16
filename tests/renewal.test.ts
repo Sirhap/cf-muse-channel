@@ -255,6 +255,27 @@ describe("durable Cookie renewal", () => {
       warn.mockRestore();
     }
   });
+
+  it("restores the approval alarm when combined gadget renewal fails", async () => {
+    const renewDueGadgets = vi.fn(async () => { throw new Error("gadget renewal unavailable"); });
+    const ensureAlarm = vi.fn(async () => true);
+    const ensurePrimaryAlarmAndListBots = vi.fn(async () => []);
+    const cronEnv = {
+      ...env, AUTO_APPROVAL_ENABLED: "true", MANAGED_CHANNELS_ENABLED: "true",
+      CREDENTIALS: { getByName: () => ({ renewDueGadgets, ensureAlarm }) },
+      MOBILE: { getByName: () => ({ ensurePrimaryAlarmAndListBots }) },
+    } as unknown as Env;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await worker.scheduled({ cron: "*/5 * * * *" } as ScheduledController, cronEnv);
+      expect(renewDueGadgets).toHaveBeenCalledOnce();
+      expect(ensureAlarm).toHaveBeenCalledOnce();
+      expect(ensurePrimaryAlarmAndListBots).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("gadget_renewal_job_failed"));
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 it("keeps a scoped rotation from a successful response with unreadable JSON for the next auth check after restart", async () => {

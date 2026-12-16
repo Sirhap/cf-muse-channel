@@ -121,10 +121,15 @@ export default {
       const credentials = env.CREDENTIALS.getByName("primary-account");
       await Promise.all([
         restoreChannelAlarm(),
-        restoreAlarm(() => credentials.renewDueGadgets(), "gadget_renewal_job_failed"),
-        env.AUTO_APPROVAL_ENABLED === "true"
-          ? restoreAlarm(() => credentials.ensureAlarm(), "approval_alarm_watchdog_failed")
-          : Promise.resolve(),
+        (async () => {
+          let combined = false;
+          try { combined = await credentials.renewDueGadgets(); }
+          catch { console.warn(JSON.stringify({ event: "gadget_renewal_job_failed" })); }
+          // During rollout, older coordinators do not perform the alarm check.
+          if (!combined && env.AUTO_APPROVAL_ENABLED === "true") {
+            await restoreAlarm(() => credentials.ensureAlarm(), "approval_alarm_watchdog_failed");
+          }
+        })(),
       ]);
       return;
     }

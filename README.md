@@ -215,6 +215,12 @@ npx wrangler secret bulk .local/worker-secrets.json --config wrangler.production
 
 测试结束后，可确认账号及 Worker 名称再删除自己新建的测试 Worker；Muse 测试侧会话需另行归档。项目不申请容器或其它付费产品。
 
+### 渠道托管的 Cloudflare Free 用量
+
+附加机器人的微信轮询和企微长连接由主渠道 Durable Object 统一维护。各机器人仍分开保存凭证、白名单、游标和投递记录；空闲机器人不再各自维持一条常驻连接。此优化不需要外部服务器、额外绑定或新的 Durable Object 迁移。
+
+主渠道对象仍需保持接收能力，待处理消息、断线补查及审批仍会消耗运行时长和请求。评估是否达到免费额度时，以账户侧的实际用量为准；本地模拟不能预测 Cloudflare 账单。参见 [Durable Objects 免费额度](https://developers.cloudflare.com/durable-objects/platform/pricing/)。
+
 协议依赖：[muse-cli 固定版本](https://github.com/nikships/muse-cli/tree/2e42aeccbef71437f4ccd4faa626414f2461be7b)，MIT；[Cloudflare WebSocket 客户端](https://developers.cloudflare.com/workers/examples/websockets/#connect-to-a-websocket-server)。
 
 

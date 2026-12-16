@@ -389,10 +389,11 @@ describe("ManagedChannels 主动推送 (/managed/push) 与事件唤醒优化", (
         socket: () => Promise<{ client: MuseRpc; owner: { account: string; vm: string }; approvalEvents: boolean }>;
         watch: (session: string, owner: { account: string; vm: string }) => Promise<void>;
       };
-      vi.spyOn(internal, "socket").mockResolvedValue({ client: { subscribe, close } as unknown as MuseRpc, owner: { account: "primary-account", vm: "fixture-vm" }, approvalEvents: false });
+      const openSocket = vi.spyOn(internal, "socket").mockResolvedValue({ client: { subscribe, close } as unknown as MuseRpc, owner: { account: "primary-account", vm: "fixture-vm" }, approvalEvents: false });
       await internal.watch("idle-sess", { account: "primary-account", vm: "fixture-vm" });
+      expect(openSocket).not.toHaveBeenCalled();
       expect(subscribe).not.toHaveBeenCalled();
-      expect(close).toHaveBeenCalledTimes(1);
+      expect(close).not.toHaveBeenCalled();
     });
   });
 
