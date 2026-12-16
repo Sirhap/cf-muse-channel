@@ -14,6 +14,7 @@ import { APPROVAL_GADGET_SOCKET, MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_
 import type { Channel } from "./managed/protocol";
 import { CookieController, type CredentialState, type CredentialStore } from "./muse";
 import { MuseRpc } from "./noise";
+import { OPENCHAT_MEDIA_CONTENT, OPENCHAT_ORIGIN_HEADER, OpenChatVideos, verifyVideoAccess, videoAccessToken, videoUnavailable } from "./openchat-media-links";
 import { OPENCHAT_KEY_PATH, OpenChatKeyStore } from "./openchat-keys";
 import { chatError, chatKey, ChatQueue, IOS_CHAT_PATH, runMuseChat, serveChat, type MuseOutputOptions } from "./openai-chat";
 
@@ -77,6 +78,11 @@ export class MuseCredentials extends DurableObject<Env> {
   private resetting = false;
   private readonly iosChats = new ChatQueue();
   private openChatKeyStore?: OpenChatKeyStore;
+  private openChatVideoStore?: OpenChatVideos;
+
+  private get openChatVideos() {
+    return this.openChatVideoStore ??= new OpenChatVideos(this.ctx.storage);
+  }
 
   private get openChatKeys() {
     return this.openChatKeyStore ??= new OpenChatKeyStore(this.ctx.storage.sql);
@@ -498,6 +504,12 @@ export class MuseCredentials extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
+    if (path === OPENCHAT_MEDIA_CONTENT) {
+      const key = chatKey(this.env);
+      if (url.hostname !== "internal" || request.method !== "GET" || this.isIsolated() || !key) return videoUnavailable();
+      const id = await verifyVideoAccess(videoAccessToken(request), key);
+      return id ? this.openChatVideos.response(id) : videoUnavailable();
+    }
     if (path === OPENCHAT_KEY_PATH) {
       const key = chatKey(this.env);
       if (url.hostname !== "internal" || this.isIsolated() || !key) return json({ error: "not_found" }, 404);
@@ -523,7 +535,11 @@ export class MuseCredentials extends DurableObject<Env> {
         return chatError(401, "invalid_api_key", "Invalid chat key.");
       }
       if (request.method === "HEAD") return new Response(null, { status: 204 });
-      return serveChat(request, (prompt, signal, onText, options) => this.runIosChat(prompt, signal, onText, options),
+      const origin = request.headers.get(OPENCHAT_ORIGIN_HEADER) ?? "";
+      return serveChat(request, (prompt, signal, onText, options) => this.runIosChat(prompt, signal, onText, {
+        ...options,
+        publishVideo: origin ? (bytes) => this.openChatVideos.publish(bytes, key, origin) : undefined,
+      }),
         signal => this.beginIosChat(signal));
     }
     if (path === MANAGED_MUSE_SOCKET && (url.hostname !== "internal" || request.method !== "GET")) {
@@ -673,9 +689,11 @@ export class MuseCredentials extends DurableObject<Env> {
     }
   }
 
-  /** A single Cron RPC runs both independent checks. Older versions returned void. */
+  /** Reuse the scheduled watchdog for isolated maintenance; older versions returned void. */
   async renewDueGadgets(): Promise<boolean> {
     if (this.isIsolated()) return false;
+    try { OpenChatVideos.pruneExisting(this.ctx.storage); }
+    catch { console.warn(JSON.stringify({ event: "openchat_video_cleanup_failed" })); }
     await Promise.all([
       this.gadgets.renewDue(),
       this.ensureAlarm().catch(() => { console.warn(JSON.stringify({ event: "approval_alarm_watchdog_failed" })); }),

@@ -2,6 +2,9 @@ import { authorized, json } from "./http";
 import { object, string } from "./managed/protocol";
 import type { MuseRpc } from "./noise";
 import { formatMuseAssistantText } from "./openai-muse-widgets";
+import { OPENCHAT_ORIGIN_HEADER, chatLinkOrigin, omitOpenChatMediaLinks } from "./openchat-media-links";
+import { museVideoPaths, readMuseVideo } from "./openai-muse-videos";
+import { ChatImageInputError, MAX_CHAT_IMAGE_BYTES, isChatImagePart, parseChatInputImages, type ChatInputImage } from "./openai-chat-input-images";
 import { verifyIssuedOpenChatKey } from "./openchat-keys";
 import { museImagePaths, readMuseImages } from "./openai-muse-images";
 
@@ -14,7 +17,9 @@ export const CHAT_BASE_PATH = "/v1";
 export const CHAT_MODELS = CHAT_BASE_PATH + "/models";
 export const CHAT_COMPLETIONS = CHAT_BASE_PATH + "/chat/completions";
 export const CHAT_MODEL = "muse";
+const VISION_MODEL = "muse-vision";
 const INPUT_LIMIT = 48 * 1024;
+const VISION_WIRE_LIMIT = 2 * 1024 * 1024;
 const OUTPUT_LIMIT = 64 * 1024;
 const encoder = new TextEncoder();
 // OpenChat Connect sends this auxiliary request alongside the first real message.
@@ -58,7 +63,13 @@ export async function routeOpenAiChat(request: Request, env: Env,
         return chatError(502, "muse_unavailable", "Muse could not verify this key.");
       }
     }
-    return json({ object: "list", data: [{ id: CHAT_MODEL, object: "model", owned_by: "muse", created: 0 }] });
+    // OpenChat infers capabilities from the model name when these fields are absent.
+    return json({ object: "list", data: [CHAT_MODEL, VISION_MODEL].map(id => ({
+      id, object: "model", owned_by: "muse", created: 0,
+      architecture: { input_modalities: id === VISION_MODEL ? ["text", "image"] : ["text"],
+        output_modalities: ["text", "image"] },
+      supported_parameters: ["stream", "modalities"],
+    })) });
   }
   if (url.pathname !== CHAT_COMPLETIONS || request.method !== "POST") {
     return chatError(405, "method_not_allowed", "Method not allowed.");
@@ -70,7 +81,8 @@ export async function routeOpenAiChat(request: Request, env: Env,
     // Forward a stream body, not replayable bytes: the DO transport must not retry a chat submission.
     return await dispatch(new Request("https://internal" + IOS_CHAT_PATH, {
       method: "POST", body: request.body, signal: request.signal,
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + candidate },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + candidate,
+        [OPENCHAT_ORIGIN_HEADER]: chatLinkOrigin(request) },
     }));
   } catch {
     return chatError(502, "muse_unavailable", "Muse could not complete this request.");
@@ -81,10 +93,22 @@ class ChatInputError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
 
-interface ChatInput { prompt: string; stream: boolean; localTitle?: string; expectsImage: boolean }
+interface ChatInput {
+  model: typeof CHAT_MODEL | typeof VISION_MODEL;
+  prompt: string;
+  images: ChatInputImage[];
+  stream: boolean;
+  localTitle?: string;
+  expectsImage: boolean;
+  expectsVideo: boolean;
+}
 
 function asksForImage(text: string): boolean {
   return /(?:生成|画|绘制|做|制作|给我|帮我)[^。！？\n]{0,16}(?:图片|图像|插画|海报|一幅图|一张图)|\b(?:generat(?:e|ing)|creat(?:e|ing)|draw|illustrate|make)\b[^.!?\n]{0,80}\b(?:images?|pictures?|illustrations?|photos?|posters?)\b/i.test(text);
+}
+
+function asksForVideo(text: string): boolean {
+  return /(?:生成|制作|做|给我|帮我|导出)[^。！？\n]{0,16}(?:视频|影片|动画短片|短视频|MP4)|\b(?:generat(?:e|ing)|creat(?:e|ing)|mak(?:e|ing)|export)[^.!?\n]{0,72}\b(?:video|mp4|movie|animated clip)\b/i.test(text);
 }
 
 function openChatTitle(messages: Array<{ role: string; text: string }>): string | undefined {
@@ -106,9 +130,9 @@ export async function readChatInput(request: Request): Promise<ChatInput> {
       const next = await reader.read();
       if (next.done) break;
       bytes += next.value.length;
-      if (bytes > INPUT_LIMIT) {
+      if (bytes > VISION_WIRE_LIMIT) {
         await reader.cancel().catch(() => {});
-        throw new ChatInputError(413, "input_too_large", "Chat history exceeds 48 KiB.");
+        throw new ChatInputError(413, "input_too_large", "请求太大，请压缩图片或减少历史消息。");
       }
       source += decoder.decode(next.value, { stream: true });
     }
@@ -121,7 +145,13 @@ export async function readChatInput(request: Request): Promise<ChatInput> {
   try { parsed = JSON.parse(source); }
   catch { throw new ChatInputError(400, "invalid_json", "Invalid JSON body."); }
   const data = object(parsed);
-  if (data.model !== CHAT_MODEL) throw new ChatInputError(404, "model_not_found", "Select the muse model.");
+  if (data.model !== CHAT_MODEL && data.model !== VISION_MODEL) {
+    throw new ChatInputError(404, "model_not_found", "请选择 muse 或 muse-vision。");
+  }
+  const model = data.model;
+  if (model === CHAT_MODEL && bytes > INPUT_LIMIT) {
+    throw new ChatInputError(413, "input_too_large", "Chat history exceeds 48 KiB.");
+  }
   if (data.tools !== undefined && (!Array.isArray(data.tools) || data.tools.length)
       || data.functions !== undefined || (data.tool_choice !== undefined && data.tool_choice !== "none")) {
     throw new ChatInputError(400, "tools_not_supported", "Turn off client tools and use text chat.");
@@ -136,26 +166,50 @@ export async function readChatInput(request: Request): Promise<ChatInput> {
   if (!Array.isArray(input) || input.length < 1 || input.length > 80) {
     throw new ChatInputError(400, "invalid_messages", "Send 1–80 text messages ending in a user message.");
   }
+  const imageParts: unknown[] = [];
   const messages = input.map((value: unknown) => {
     const message = object(value);
     const role = string(message.role);
-    const text = typeof message.content === "string" ? message.content : Array.isArray(message.content)
-      && message.content.length > 0 && message.content.every((p: unknown) => object(p).type === "text"
-        && typeof object(p).text === "string")
-      ? message.content.map((p: { text: string }) => p.text).join("\n") : "";
-    if (!["system", "developer", "user", "assistant"].includes(role) || !text.trim()
+    if (!["system", "developer", "user", "assistant"].includes(role)
         || message.tool_calls !== undefined || message.function_call !== undefined) {
-      throw new ChatInputError(400, "text_only", "Only text messages are supported.");
+      throw new ChatInputError(400, "text_only", "只支持聊天内容，不支持客户端工具或工具结果。");
     }
+    let text = typeof message.content === "string" ? message.content : "";
+    if (Array.isArray(message.content)) {
+      const pieces: string[] = [];
+      const first = imageParts.length;
+      let hasText = false;
+      for (const part of message.content) {
+        const block = object(part);
+        if (block.type === "text" && typeof block.text === "string") {
+          pieces.push(block.text);
+          hasText ||= Boolean(block.text.trim());
+        } else if (model === VISION_MODEL && isChatImagePart(part) && (role === "user" || role === "assistant")) {
+          imageParts.push(part);
+          pieces.push("[附图 " + imageParts.length + "]");
+        } else {
+          throw new ChatInputError(400, "text_only", "请用 muse-vision 发送图片；暂不支持文件、音频或其他附件。");
+        }
+      }
+      if (imageParts.length > first && !hasText && role === "user") {
+        pieces.push("请查看附图。");
+      }
+      text = pieces.join("\n");
+    }
+    if (!text.trim()) throw new ChatInputError(400, "text_only", "消息内容不能为空。");
     return { role, text };
   });
+  const images = parseChatInputImages(imageParts);
   if (messages.at(-1)?.role !== "user") {
     throw new ChatInputError(400, "invalid_messages", "The last message must be a user message.");
   }
   const localTitle = openChatTitle(messages);
   // Client-only Skills and system prompts cannot change the private Muse agent's instructions.
   const transcript = messages.filter(message => message.role === "user" || message.role === "assistant")
-    .map(message => message.role === "assistant" ? { ...message, text: formatMuseAssistantText(message.text) } : message);
+    .map(message => {
+      const text = omitOpenChatMediaLinks(message.text);
+      return { ...message, text: message.role === "assistant" ? formatMuseAssistantText(text) : text };
+    });
   // Native clients usually resend their transcript, not a stable conversation ID. Don't use a
   // common first message, app key, or user-supplied identifier to attach them to another session.
   const prompt = transcript.length === 1 ? transcript[0].text :
@@ -164,14 +218,22 @@ export async function readChatInput(request: Request): Promise<ChatInput> {
   if (encoder.encode(prompt).length > INPUT_LIMIT) {
     throw new ChatInputError(413, "input_too_large", "Chat history exceeds 48 KiB.");
   }
-  return { prompt, stream: data.stream === true, localTitle, expectsImage: asksForImage(messages.at(-1)!.text) };
+  const lastText = messages.at(-1)!.text;
+  return { model, prompt, images, stream: data.stream === true, localTitle, expectsVideo: asksForVideo(lastText), expectsImage: asksForImage(lastText) };
 }
 
 const DONE = new Set(["completed", "complete", "succeeded"]);
 const FAILED = new Set(["failed", "error", "cancelled", "canceled"]);
 type HistoryRow = Record<string, unknown> & { seq: number };
 type ChatRpc = Pick<MuseRpc, "call" | "open"> & Partial<Pick<MuseRpc, "raw">>;
-export interface MuseOutputOptions { expectsImage?: boolean; onImage?: (dataUrl: string) => void }
+export interface MuseOutputOptions {
+  inputImages?: readonly ChatInputImage[];
+  outputImageByteLimit?: number;
+  expectsImage?: boolean;
+  expectsVideo?: boolean;
+  onImage?: (dataUrl: string) => void;
+  publishVideo?: (bytes: Uint8Array) => Promise<string | null>;
+}
 
 function historyRows(response: unknown, session: string): HistoryRow[] {
   const events = object(response).chat_events;
@@ -209,15 +271,16 @@ function turnReply(rows: HistoryRow[], baseline: number, node: string, prompt: s
     latest.set(id || row.seq, row);
   }
   const images = museImagePaths(rows, session, anchor.seq, accepted);
+  const videos = museVideoPaths(rows, session, anchor.seq, accepted);
   const row = [...latest.values()].at(-1);
-  if (!row) return images.length ? { text: "", widgets: undefined, id: "", complete: true, images } : null;
+  if (!row) return images.length || videos.length ? { text: "", widgets: undefined, id: "", complete: true, images, videos } : null;
   const p = object(row.payload);
   if (FAILED.has(string(p.status))) throw new Error("chat_muse_failed");
   if (p.display_text_ready === false) return null;
   const text = string(p.display_text) || string(row.display_text);
   if (encoder.encode(text).length > OUTPUT_LIMIT) throw new Error("chat_output_too_large");
   return { text, widgets: p.widgets ?? object(p.message).widgets, id: messageId(row) || String(row.seq),
-    complete: DONE.has(string(p.status)), images };
+    complete: DONE.has(string(p.status)), images, videos };
 }
 
 function delay(ms: number, signal: AbortSignal) {
@@ -244,20 +307,22 @@ export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSig
     return historyRows(await rpc.call("/chat/history?session_id=" + id + "&limit=100", 0, "GET", undefined, 8_000), session);
   };
   const baseline = (await history()).at(-1)?.seq ?? -1;
-  let sent = false, settled = false, output = "", outputId = "", imageDeadline: number | undefined;
+  let sent = false, settled = false, output = "", outputId = "";
+  let imageDeadline: number | undefined, videoDeadline: number | undefined;
+  const awaitVideo = Boolean(options.expectsVideo && options.publishVideo);
   const node = "cf-ios-" + crypto.randomUUID();
   try {
     signal.throwIfAborted();
     sent = true;
     await rpc.open("/chat/stream", 0, "POST", {
       session_id: session, node_id: node, capabilities: {}, output_modality: "text",
-      items: [{ type: "text", text: prompt }],
+      items: [{ type: "text", text: prompt }, ...(options.inputImages ?? [])],
     });
     // The send stream carries an acknowledgement, not threaded assistant deltas. Read only
     // this new session. Never treat a completed progress message as a completed turn.
-    for (let attempt = 0; attempt < (options.expectsImage ? 33 : 24); attempt++) {
+    for (let attempt = 0; attempt < (awaitVideo ? 46 : options.expectsImage ? 33 : 24); attempt++) {
       const reply = turnReply(await history(), baseline, node, prompt, session);
-      if (reply?.complete && (reply.text.trim() || reply.images.length)) {
+      if (reply?.complete && (reply.text.trim() || reply.images.length || reply.videos.length)) {
         const raw = object(await rpc.call("/api/session/list/" + id, 0, "GET", undefined, 8_000));
         signal.throwIfAborted();
         const details = object(raw.session);
@@ -267,16 +332,35 @@ export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSig
         if (FAILED.has(state)) throw new Error("chat_muse_failed");
         if (DONE.has(state)) {
           const final = turnReply(await history(), baseline, node, prompt, session);
-          if (final?.complete && (final.text.trim() || final.images.length)) {
+          if (final?.complete && (final.text.trim() || final.images.length || final.videos.length)) {
             imageDeadline ??= Date.now() + 23_000;
-            if (options.expectsImage && !final.images.length && Date.now() < imageDeadline) {
+            videoDeadline ??= Date.now() + 55_000;
+            if ((options.expectsImage && !final.images.length && Date.now() < imageDeadline)
+                || (awaitVideo && !final.videos.length && Date.now() < videoDeadline)) {
               await wait(2_500, signal);
               continue;
             }
-            const images = final.images.length && options.onImage ? await readMuseImages(rpc, final.images, signal) : [];
-            const clean = formatMuseAssistantText(final.text, final.widgets, true);
-            const text = !images.length && (options.expectsImage || final.images.length)
-              ? (clean ? clean + "\n\n" : "") + "这次没有收到可显示的图片。" : clean;
+            const images = final.images.length && options.onImage ? await readMuseImages(rpc, final.images, signal, options.outputImageByteLimit) : [];
+            const clean = formatMuseAssistantText(final.text, final.widgets, true)
+              .replace(/\[([^\]\n]+)\]\(sandbox:\/\/workspace\/imagine_media\/[A-Za-z0-9_.-]+\.mp4\)/gi, "$1");
+            const paragraphs = clean ? [clean] : [];
+            if (!images.length && (options.expectsImage || final.images.length)) paragraphs.push("这次没有收到可显示的图片。");
+            if (options.expectsVideo || final.videos.length) {
+              let link: string | null = null;
+              let hadVideo = false;
+              try {
+                if (options.publishVideo && final.videos.length) {
+                  const video = await readMuseVideo(rpc, final.videos, signal);
+                  if (video) {
+                    hadVideo = true;
+                    link = await options.publishVideo(video);
+                  }
+                }
+              } catch { signal.throwIfAborted(); }
+              paragraphs.push(link ? "[打开或下载 Muse 视频（短期链接）](" + link + ")"
+                : hadVideo ? "视频已生成，但暂时无法创建分享链接，请稍后重试。" : "这次没有收到可播放的视频。");
+            }
+            const text = paragraphs.join("\n\n");
             if (encoder.encode(text).length > OUTPUT_LIMIT) throw new Error("chat_output_too_large");
             if (output && (outputId !== final.id || !text.startsWith(output))) throw new Error("chat_output_changed");
             onText(text.slice(output.length));
@@ -285,7 +369,7 @@ export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSig
             return text;
           }
         }
-      } else if (!options.expectsImage && reply?.text && (!output || reply.id === outputId)) {
+      } else if (!options.expectsImage && !awaitVideo && reply?.text && (!output || reply.id === outputId)) {
         // Hold markup from the first "[" until final, including a partially arrived widget token.
         const safePrefix = reply.text.split("[", 1)[0].trimEnd();
         if (safePrefix.startsWith(output)) {
@@ -359,8 +443,8 @@ export async function serveChat(request: Request, run: RunChat,
   let input: ChatInput;
   try { input = await readChatInput(request); }
   catch (error) {
-    return error instanceof ChatInputError ? chatError(error.status, error.code, error.message)
-      : chatError(400, "invalid_request", "Invalid text chat request.");
+    return error instanceof ChatInputError || error instanceof ChatImageInputError
+      ? chatError(error.status, error.code, error.message) : chatError(400, "invalid_request", "Invalid chat request.");
   }
   if (request.signal.aborted) return chatError(408, "request_cancelled", "Request was cancelled.");
   // Titles never reach the Muse connection or admission counter. Keep the wire format identical.
@@ -379,18 +463,22 @@ export async function serveChat(request: Request, run: RunChat,
     onText(title);
     return title;
   };
-  const base = { id: "chatcmpl-" + crypto.randomUUID(), created: Math.floor(Date.now() / 1000), model: CHAT_MODEL };
+  const base = { id: "chatcmpl-" + crypto.randomUUID(), created: Math.floor(Date.now() / 1000), model: input.model };
   const operation = new AbortController();
   const abort = () => operation.abort();
   request.signal.addEventListener("abort", abort, { once: true });
   if (request.signal.aborted) abort();
-  const timeout = setTimeout(abort, input.expectsImage ? 110_000 : 80_000);
+  const timeout = setTimeout(abort, input.expectsVideo ? 145_000 : input.expectsImage ? 110_000 : 80_000);
   const finish = () => { clearTimeout(timeout); request.signal.removeEventListener("abort", abort); };
+  const outputOptions: MuseOutputOptions = {
+    inputImages: input.images, expectsImage: input.expectsImage, expectsVideo: input.expectsVideo,
+    outputImageByteLimit: input.model === VISION_MODEL ? MAX_CHAT_IMAGE_BYTES : undefined,
+  };
   if (!input.stream) {
     try {
       const images: ReturnType<typeof imagePart>[] = [];
       const content = await runText(input.prompt, operation.signal, () => {}, {
-        expectsImage: input.expectsImage, onImage: url => images.push(imagePart(url)),
+        ...outputOptions, onImage: url => images.push(imagePart(url)),
       });
       return json({ ...base, object: "chat.completion", choices: [
         { index: 0, message: { role: "assistant", content, ...(images.length ? { images } : {}) }, finish_reason: "stop" },
@@ -416,16 +504,23 @@ export async function serveChat(request: Request, run: RunChat,
       try {
         chunk({ role: "assistant", content: "" });
         await runText(input.prompt, operation.signal, text => { if (text) chunk({ content: text }); }, {
-          expectsImage: input.expectsImage, onImage: url => chunk({ images: [imagePart(url)] }),
+          ...outputOptions, onImage: url => chunk({ images: [imagePart(url)] }),
         });
         if (!cancelled) {
           chunk({}, "stop");
           controller.enqueue(encoder.encode("data: [DONE]\n\n"));
         }
       } catch {
-        sse({ error: { message: operation.signal.aborted ? "Muse chat did not complete in time."
-          : "Muse could not complete this request.", type: "api_error",
-        code: operation.signal.aborted ? "muse_timeout" : "muse_unavailable" } });
+        // OpenChat ignores an error-only SSE payload and treats EOF as success. Include a visible
+        // notice on the same failure frame, without a stop signal, a retry, or upstream details.
+        const timedOut = operation.signal.aborted;
+        const notice = timedOut ? "Muse 回复超时，未收到完整结果。" : "Muse 回复中断，未收到完整结果。";
+        sse({
+          ...base, object: "chat.completion.chunk",
+          choices: [{ index: 0, delta: { content: "\n\n> " + notice }, finish_reason: null }],
+          error: { message: timedOut ? "Muse chat did not complete in time." : "Muse could not complete this request.",
+            type: "api_error", code: timedOut ? "muse_timeout" : "muse_unavailable" },
+        });
       } finally { clearInterval(keepalive); finish(); release(); if (!cancelled) controller.close(); }
     },
     cancel() { cancelled = true; abort(); finish(); },

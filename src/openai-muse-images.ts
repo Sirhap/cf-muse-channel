@@ -43,11 +43,11 @@ export function museImagePaths(rows: readonly HistoryRow[], session: string, anc
 }
 
 /** Return OpenChat data URIs, sharing a single 6 MiB raw-byte budget across the entire reply. */
-export async function readMuseImages(rpc: ImageRpc, paths: readonly string[], signal: AbortSignal): Promise<string[]> {
+export async function readMuseImages(rpc: ImageRpc, paths: readonly string[], signal: AbortSignal, byteLimit = MAX_MEDIA_BYTES): Promise<string[]> {
   signal.throwIfAborted();
   if (!rpc.raw) return [];
   const images: string[] = [];
-  let remaining = MAX_MEDIA_BYTES;
+  let remaining = Math.min(byteLimit, MAX_MEDIA_BYTES);
   for (const path of new Set(paths.slice(0, MAX_IMAGES))) {
     if (!generatedImage(path) || !remaining) continue;
     try {

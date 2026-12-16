@@ -2,7 +2,8 @@ import { BOT_SCOPE_HEADER, MANAGED_BOTS_PATH, managedBotRoute } from "./managed/
 import { handleAdminRoute, isAdminRoute } from "./admin-route";
 import type { AdminSessions } from "./admin-session";
 import { authorized, json, relayKeyForHost, type RelayKeyBindings } from "./http";
-import { CHAT_COMPLETIONS, CHAT_MODELS, routeOpenAiChat } from "./openai-chat";
+import { OPENCHAT_MEDIA_CONTENT, OPENCHAT_MEDIA_PAGE, openChatVideoPage, verifyVideoAccess, videoAccessToken, videoUnavailable } from "./openchat-media-links";
+import { CHAT_COMPLETIONS, CHAT_MODELS, chatKey, routeOpenAiChat } from "./openai-chat";
 export { ManagedChannels } from "./managed/runtime";
 export { MuseCredentials } from "./credentials";
 
@@ -79,7 +80,17 @@ async function restoreAlarm(check: () => Promise<unknown>, failureEvent: string)
 export default {
   fetch(request: Request, env: Env): Promise<Response> {
     const coordinator = env.CREDENTIALS.getByName("primary-account");
-    const pathname = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+    if (pathname === OPENCHAT_MEDIA_PAGE || pathname === OPENCHAT_MEDIA_CONTENT) {
+      const key = chatKey(env);
+      if (request.method !== "GET" || url.search || !key) return Promise.resolve(videoUnavailable());
+      if (pathname === OPENCHAT_MEDIA_PAGE) return Promise.resolve(openChatVideoPage());
+      const token = videoAccessToken(request);
+      return verifyVideoAccess(token, key).then((id) => id ? coordinator.fetch(
+        new Request("https://internal" + OPENCHAT_MEDIA_CONTENT, { headers: { Authorization: "Bearer " + token } }),
+      ) : videoUnavailable()).catch(() => videoUnavailable());
+    }
     if (pathname === CHAT_MODELS || pathname === CHAT_COMPLETIONS) {
       return routeOpenAiChat(request, env, (internal) => coordinator.fetch(internal));
     }

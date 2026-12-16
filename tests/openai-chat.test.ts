@@ -31,12 +31,16 @@ describe("OpenChat-compatible text entry", () => {
     thirdRelease!();
     expect(await queue.acquire(new AbortController().signal)).toBeTypeOf("function");
   });
-  it("discovers one model and uses a separate chat key without touching other routes", async () => {
+  it("discovers text and vision models and uses a separate chat key without touching other routes", async () => {
     const forwarded = vi.fn(async (r: Request) => { expect(new URL(r.url).hostname).toBe("internal"); return reply(await r.json()); });
     const env = { DEMO_KEY: demo, MUSE_CHAT_API_KEY: key,
       CREDENTIALS: { getByName: () => ({ fetch: forwarded }) } } as unknown as Env;
     const models = await worker.fetch(new Request(origin + "/v1/models", { headers: { Authorization: "Bearer " + key } }), env);
-    expect(await models.json()).toMatchObject({ object: "list", data: [{ id: "muse" }] });
+    const catalog = await models.json<{ object: string; data: Array<Record<string, unknown>> }>();
+    expect(catalog).toMatchObject({ object: "list", data: [{ id: "muse" }, { id: "muse-vision" }] });
+    expect(catalog.data[0].architecture).toEqual({ input_modalities: ["text"], output_modalities: ["text", "image"] });
+    expect(catalog.data[1].architecture).toEqual({ input_modalities: ["text", "image"], output_modalities: ["text", "image"] });
+    expect(catalog.data[0].supported_parameters).toEqual(["stream", "modalities"]);
     expect(models.headers.get("Cache-Control")).toBe("no-store");
     expect((await worker.fetch(request(body("Hi"), demo), env)).status).toBe(401);
     expect((await worker.fetch(request(body("Hi")), { ...env, MUSE_CHAT_API_KEY: undefined })).status).toBe(404);
@@ -71,6 +75,17 @@ describe("OpenChat-compatible text entry", () => {
     expect(runner).not.toHaveBeenCalled();
   });
 
+  it("keeps generated image replies within the vision input budget for the client's next turn", async () => {
+    const runner = vi.fn(async (_prompt: string, _signal: AbortSignal, _emit: (s: string) => void,
+      options: { outputImageByteLimit?: number }) => {
+      expect(options.outputImageByteLimit).toBe(1024 * 1024);
+      return "ok";
+    });
+    const res = await serveChat(request(body("Tell me what you see", { model: "muse-vision" })), runner);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ model: "muse-vision" });
+  });
+
   it("returns OpenAI-shaped JSON, correctly terminated SSE, and explicit errors", async () => {
     const run = async (_: string, _signal: AbortSignal, emit: (delta: string) => void) => {
       emit("橘"); emit("子"); return "橘子";
@@ -88,7 +103,25 @@ describe("OpenChat-compatible text entry", () => {
     const error = await bad.text();
     expect(error).toContain("muse_unavailable");
     expect(error).not.toMatch(/private backend text|\[DONE\]/);
+    const failure = JSON.parse(error.trim().split("\n\n").at(-1)!.slice(6));
+    expect(failure.choices[0].delta.content).toContain("未收到完整结果");
     expect((await serveChat(request(body("hi", { stream: true })), run, () => null)).status).toBe(429);
+  });
+
+  it("keeps partial text separate from the visible OpenChat failure without replaying the turn", async () => {
+    const interrupted = vi.fn(async (_prompt: string, _signal: AbortSignal, emit: (text: string) => void) => {
+      emit("这是一段未完的文字");
+      throw new Error("private diagnostic");
+    });
+    const stream = await serveChat(request(body("hi", { stream: true })), interrupted);
+    const payload = await stream.text();
+    expect(interrupted).toHaveBeenCalledOnce();
+    expect(payload).not.toMatch(/private diagnostic|\[DONE\]/);
+    // Mirror OpenAICompatibleClient.streamText: it only takes choices[0].delta.content.
+    const frames = payload.trim().split("\n\n").map(line => JSON.parse(line.slice(6)));
+    expect(frames.map(frame => frame.choices[0].delta.content).join(""))
+      .toMatch(/^这是一段未完的文字\n\n> Muse 回复中断/);
+    expect(frames.at(-1).error.code).toBe("muse_unavailable");
   });
 
   it("sends generated media in the image fields OpenChat reads, without an input vision claim", async () => {

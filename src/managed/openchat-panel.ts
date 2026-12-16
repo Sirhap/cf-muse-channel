@@ -7,7 +7,7 @@ export function openChatPanel(enabled: boolean) {
       <h2 id="openchat-title">OpenChat</h2>
       <span class="tag" data-tone="${enabled ? "good" : "warning"}">${enabled ? "接入已启用" : "接入未配置"}</span>
     </div>
-    <p class="muted">在 OpenChat Connect 里添加自定义 OpenAI 提供商。支持文字对话和接收 Muse 生成的图片。</p>
+    <p class="muted">在 OpenChat Connect 里添加自定义 OpenAI 提供商。支持文字对话、生成图片和短期 MP4 链接。要发送图片给 Muse 识别，切换到 muse-vision。</p>
     <div class="inline-fields">
       <label>Base URL<input id="openchat-base" type="text" readonly autocomplete="off"></label>
       <label>模型<input value="${CHAT_MODEL}" type="text" readonly></label>
