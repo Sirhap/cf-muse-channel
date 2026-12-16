@@ -87,6 +87,23 @@ describe("OpenChat-compatible text entry", () => {
     await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
     expect(signal?.aborted).toBe(true);
   });
+
+  it("bypasses Muse admission only for the exact OpenChat title request", async () => {
+    const prompt = "Generate a concise chat title of 2 to 6 words that captures the user's message. "
+      + "Reply with only the title. Do not use quotation marks, trailing punctuation, prefixes like \"Title:\", or explanations.";
+    const runner = vi.fn();
+    const rejectAdmission = vi.fn(() => null);
+    const title = await serveChat(request(body("", { messages: [
+      { role: "system", content: prompt }, { role: "user", content: "你好！ 今天聊什么？" },
+    ] })), runner, rejectAdmission);
+    expect(title.status).toBe(200);
+    expect(await title.json()).toMatchObject({ choices: [{ message: { role: "assistant", content: "你好！ 今天聊什么" } }] });
+    expect(rejectAdmission).not.toHaveBeenCalled();
+    expect(runner).not.toHaveBeenCalled();
+    const chat = await serveChat(request(body("Generate a chat title for me.")), runner, rejectAdmission);
+    expect(chat.status).toBe(429);
+    expect(rejectAdmission).toHaveBeenCalledOnce();
+  });
 });
 
 describe("Muse side chat transport", () => {

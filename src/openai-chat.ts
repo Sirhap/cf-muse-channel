@@ -13,6 +13,9 @@ const MODEL = "muse";
 const INPUT_LIMIT = 48 * 1024;
 const OUTPUT_LIMIT = 64 * 1024;
 const encoder = new TextEncoder();
+// OpenChat Connect sends this auxiliary request alongside the first real message.
+const OPENCHAT_TITLE_PROMPT = "Generate a concise chat title of 2 to 6 words that captures the user's message. "
+  + "Reply with only the title. Do not use quotation marks, trailing punctuation, prefixes like \"Title:\", or explanations.";
 
 export function chatError(status: number, code: string, message: string, headers?: HeadersInit) {
   const response = json({ error: { message, type: status === 401 ? "authentication_error"
@@ -58,7 +61,16 @@ class ChatInputError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
 
-interface ChatInput { prompt: string; stream: boolean }
+interface ChatInput { prompt: string; stream: boolean; localTitle?: string }
+
+function openChatTitle(messages: Array<{ role: string; text: string }>): string | undefined {
+  if (messages.length !== 2 || messages[0].role !== "system" || messages[1].role !== "user"
+      || messages[0].text.trim().replace(/\s+/g, " ") !== OPENCHAT_TITLE_PROMPT) return undefined;
+  const text = messages[1].text.trim().replace(/\s+/g, " ")
+    .replace(/^[\p{P}\s]+|[\p{P}\s]+$/gu, "");
+  const words = text.split(" ").slice(0, 6).join(" ");
+  return Array.from(words).slice(0, 28).join("").replace(/[\p{P}\s]+$/u, "") || "新对话";
+}
 
 export async function readChatInput(request: Request): Promise<ChatInput> {
   const reader = request.body?.getReader();
@@ -123,7 +135,7 @@ export async function readChatInput(request: Request): Promise<ChatInput> {
   if (encoder.encode(prompt).length > INPUT_LIMIT) {
     throw new ChatInputError(413, "input_too_large", "Chat history exceeds 48 KiB.");
   }
-  return { prompt, stream: data.stream === true };
+  return { prompt, stream: data.stream === true, localTitle: openChatTitle(messages) };
 }
 
 const DONE = new Set(["completed", "complete", "succeeded"]);
@@ -257,8 +269,14 @@ export async function serveChat(request: Request, run: RunChat,
       : chatError(400, "invalid_request", "Invalid text chat request.");
   }
   if (request.signal.aborted) return chatError(408, "request_cancelled", "Request was cancelled.");
-  const release = admit();
+  // Titles never reach the Muse connection or admission counter. Keep the wire format identical.
+  const release = input.localTitle === undefined ? admit() : () => {};
   if (!release) return chatError(429, "chat_busy", "Muse chat is busy. Try again shortly.", { "Retry-After": "10" });
+  const runText: RunChat = input.localTitle === undefined ? run : async (_prompt, _signal, onText) => {
+    const title = input.localTitle!;
+    onText(title);
+    return title;
+  };
   const base = { id: "chatcmpl-" + crypto.randomUUID(), created: Math.floor(Date.now() / 1000), model: MODEL };
   const operation = new AbortController();
   const abort = () => operation.abort();
@@ -268,7 +286,7 @@ export async function serveChat(request: Request, run: RunChat,
   const finish = () => { clearTimeout(timeout); request.signal.removeEventListener("abort", abort); };
   if (!input.stream) {
     try {
-      const content = await run(input.prompt, operation.signal, () => {});
+      const content = await runText(input.prompt, operation.signal, () => {});
       return json({ ...base, object: "chat.completion", choices: [
         { index: 0, message: { role: "assistant", content }, finish_reason: "stop" },
       ] });
@@ -292,7 +310,7 @@ export async function serveChat(request: Request, run: RunChat,
       }, 8_000);
       try {
         chunk({ role: "assistant", content: "" });
-        await run(input.prompt, operation.signal, text => { if (text) chunk({ content: text }); });
+        await runText(input.prompt, operation.signal, text => { if (text) chunk({ content: text }); });
         if (!cancelled) {
           chunk({}, "stop");
           controller.enqueue(encoder.encode("data: [DONE]\n\n"));
