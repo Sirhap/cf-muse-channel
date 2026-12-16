@@ -259,9 +259,54 @@ export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSig
 }
 
 type RunChat = (prompt: string, signal: AbortSignal, onText: (text: string) => void) => Promise<string>;
+type Admission = (() => void) | { rateLimited: true; retrySeconds: number } | null;
+
+/** One running chat, with bounded FIFO waiting. A disconnected waiter never starts a Muse turn. */
+export class ChatQueue {
+  private running = false;
+  private readonly waiters: Array<{ signal: AbortSignal; finish: (granted: boolean) => void }> = [];
+
+  constructor(private readonly waitMs = 22_000, private readonly waitingLimit = 2) {}
+
+  acquire(signal: AbortSignal): Promise<(() => void) | null> {
+    if (signal.aborted) return Promise.resolve(null);
+    if (!this.running) {
+      this.running = true;
+      return Promise.resolve(this.releaseSlot());
+    }
+    if (this.waiters.length >= this.waitingLimit) return Promise.resolve(null);
+    return new Promise(resolve => {
+      const abort = () => waiter.finish(false);
+      const timer = setTimeout(abort, this.waitMs);
+      const waiter = { signal, finish: (granted: boolean) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        const index = this.waiters.indexOf(waiter);
+        if (index >= 0) this.waiters.splice(index, 1);
+        resolve(granted ? this.releaseSlot() : null);
+      } };
+      this.waiters.push(waiter);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+  }
+
+  private releaseSlot(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      while (this.waiters.length) {
+        const next = this.waiters.shift()!;
+        if (!next.signal.aborted) { next.finish(true); return; }
+        next.finish(false);
+      }
+      this.running = false;
+    };
+  }
+}
 
 export async function serveChat(request: Request, run: RunChat,
-  admit: () => (() => void) | null = () => () => {}): Promise<Response> {
+  admit: (signal: AbortSignal) => Admission | Promise<Admission> = () => () => {}): Promise<Response> {
   let input: ChatInput;
   try { input = await readChatInput(request); }
   catch (error) {
@@ -270,8 +315,16 @@ export async function serveChat(request: Request, run: RunChat,
   }
   if (request.signal.aborted) return chatError(408, "request_cancelled", "Request was cancelled.");
   // Titles never reach the Muse connection or admission counter. Keep the wire format identical.
-  const release = input.localTitle === undefined ? admit() : () => {};
+  const release = input.localTitle === undefined ? await admit(request.signal) : () => {};
+  if (request.signal.aborted) {
+    if (typeof release === "function") release();
+    return chatError(408, "request_cancelled", "Request was cancelled.");
+  }
   if (!release) return chatError(429, "chat_busy", "Muse chat is busy. Try again shortly.", { "Retry-After": "10" });
+  if (typeof release !== "function") {
+    return chatError(429, "chat_rate_limit", "Chat limit reached. Please wait before retrying.",
+      { "Retry-After": String(release.retrySeconds) });
+  }
   const runText: RunChat = input.localTitle === undefined ? run : async (_prompt, _signal, onText) => {
     const title = input.localTitle!;
     onText(title);

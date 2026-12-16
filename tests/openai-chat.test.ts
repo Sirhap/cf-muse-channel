@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import { readChatInput, runMuseChat, serveChat } from "../src/openai-chat";
+import { ChatQueue, readChatInput, runMuseChat, serveChat } from "../src/openai-chat";
 
 const key = "mchat_" + "B".repeat(43);
 const demo = "relay-test-credential-not-a-chat-key";
@@ -15,6 +15,22 @@ function request(data: unknown, token = key) {
 }
 
 describe("OpenChat-compatible text entry", () => {
+  it("serializes real chats, rejects overflow and skips a cancelled or expired waiter", async () => {
+    const queue = new ChatQueue(20, 2);
+    const first = await queue.acquire(new AbortController().signal);
+    const cancel = new AbortController();
+    const second = queue.acquire(cancel.signal);
+    const third = queue.acquire(new AbortController().signal);
+    expect(await queue.acquire(new AbortController().signal)).toBeNull();
+    cancel.abort();
+    expect(await second).toBeNull();
+    first!();
+    const thirdRelease = await third;
+    expect(thirdRelease).toBeTypeOf("function");
+    expect(await queue.acquire(new AbortController().signal)).toBeNull();
+    thirdRelease!();
+    expect(await queue.acquire(new AbortController().signal)).toBeTypeOf("function");
+  });
   it("discovers one model and uses a separate chat key without touching other routes", async () => {
     const forwarded = vi.fn(async (r: Request) => { expect(new URL(r.url).hostname).toBe("internal"); return reply(await r.json()); });
     const env = { DEMO_KEY: demo, MUSE_CHAT_API_KEY: key,

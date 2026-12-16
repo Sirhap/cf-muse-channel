@@ -82,8 +82,10 @@ test("an OpenChat-shaped client can discover Muse and stream separate two-turn c
       // The shipping iOS client launches this title request alongside its first reply.
       assert.deepEqual(await Promise.all([send(title), send(first)]), ["Remember ORANGE-FIXTURE", "orange"]);
       assert.equal(await send(second), "blue");
-      assert.equal(await send([...first, a("orange"), u("What word?")]), "orange");
-      assert.equal(await send([...second, a("blue"), u("What word?")]), "blue");
+      assert.deepEqual(await Promise.all([
+        send([...first, a("orange"), u("What word?")]),
+        send([...second, a("blue"), u("What word?")]),
+      ]), ["orange", "blue"]);
       const rejected = await mf.dispatchFetch(origin + "/v1/chat/completions", { method: "POST",
         headers: { ...headers, Authorization: "Bearer " + demo },
         body: JSON.stringify({ model, messages: first }) });

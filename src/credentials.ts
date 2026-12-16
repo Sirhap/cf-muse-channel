@@ -14,7 +14,7 @@ import { APPROVAL_GADGET_SOCKET, MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_
 import type { Channel } from "./managed/protocol";
 import { CookieController, type CredentialState, type CredentialStore } from "./muse";
 import { MuseRpc } from "./noise";
-import { chatError, chatKey, IOS_CHAT_PATH, runMuseChat, serveChat } from "./openai-chat";
+import { chatError, chatKey, ChatQueue, IOS_CHAT_PATH, runMuseChat, serveChat } from "./openai-chat";
 
 const MAX_ACCOUNTS = 20;
 const COOLDOWN_MS = 60_000;
@@ -74,7 +74,7 @@ export class MuseCredentials extends DurableObject<Env> {
   private readonly creating = new Map<string, number>();
   private readonly isolatedRequests = new Set<Promise<Response>>();
   private resetting = false;
-  private iosChatActive = false;
+  private readonly iosChats = new ChatQueue();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -499,7 +499,7 @@ export class MuseCredentials extends DurableObject<Env> {
       }
       if (!await authorized(request, key)) return chatError(401, "invalid_api_key", "Invalid chat key.");
       return serveChat(request, (prompt, signal, onText) => this.runIosChat(prompt, signal, onText),
-        () => this.beginIosChat());
+        signal => this.beginIosChat(signal));
     }
     if (path === MANAGED_MUSE_SOCKET && (url.hostname !== "internal" || request.method !== "GET")) {
       return json({ error: "not_found" }, 404);
@@ -593,15 +593,20 @@ export class MuseCredentials extends DurableObject<Env> {
     return this.handleAccountLocal(request, path);
   }
 
-  private beginIosChat(): (() => void) | null {
-    if (this.iosChatActive) return null;
-    const minute = Math.floor(Date.now() / 60_000);
+  private async beginIosChat(signal: AbortSignal) {
+    const release = await this.iosChats.acquire(signal);
+    if (!release) return null;
+    const now = Date.now();
+    const minute = Math.floor(now / 60_000);
     const previous = this.event<{ minute: number; count: number }>("ios_chat_budget");
     const count = previous?.minute === minute ? previous.count : 0;
-    if (count >= 6) return null;
-    this.record("ios_chat_budget", { minute, count: count + 1 });
-    this.iosChatActive = true;
-    return () => { this.iosChatActive = false; };
+    if (count >= 6) {
+      release();
+      return { rateLimited: true as const, retrySeconds: Math.ceil((60_000 - now % 60_000) / 1000) };
+    }
+    try { this.record("ios_chat_budget", { minute, count: count + 1 }); }
+    catch (error) { release(); throw error; }
+    return release;
   }
 
   private async runIosChat(prompt: string, signal: AbortSignal, onText: (text: string) => void) {
