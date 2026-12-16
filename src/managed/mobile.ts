@@ -108,7 +108,11 @@ mobileConsole(byId("managed-shell"), ({ root, main, page, el, action, row, glyph
     }
     undo.push(()=>{ access.remove(); title.remove(); permissions.remove(); });
   }
-  if (!botScope) move(byId("bot-directory-status"),overview);
+  if (!botScope) {
+    move(byId("bot-directory-status"),overview);
+    const openChat = byId("openchat-panel");
+    if (openChat) move(openChat,overview);
+  }
   const tools = el("div","m-card");
   overview.append(el("h2","m-section","运行工具"),tools);
   const diagnostics = group("网关诊断与调度","pulse",tools);

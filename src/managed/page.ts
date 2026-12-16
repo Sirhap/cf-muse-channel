@@ -1,3 +1,4 @@
+import { openChatPanel, openChatPanelScript } from "./openchat-panel";
 import { mobileManaged } from "./mobile";
 import { botAdminStyles } from "./bot-admin-styles";
 import { ADMIN_EDITOR_HEADER, botSlotChannel, MANAGED_BOTS_PATH } from "./bots";
@@ -5,7 +6,7 @@ import { consoleDocument, consoleHeader, icon, relayLines } from "../admin-page"
 import { weixinPairingPanel, weixinPairingStyle, weixinPairingScript } from "./weixin-pairing-ui";
 
 /** Both signed-in entry points share navigation. Bot editors keep their scoped API. */
-export function managedPage(local = false, bot?: { slot: string }, entry: "channels" | "accounts" = "channels") {
+export function managedPage(local = false, bot?: { slot: string }, entry: "channels" | "accounts" = "channels", openChatEnabled = false) {
   const scope = bot ? botSlotChannel(bot.slot) : null;
   const apiBase = scope ? MANAGED_BOTS_PATH + "/" + bot!.slot : "/admin/managed";
   return consoleDocument(local, true, {
@@ -65,6 +66,7 @@ export function managedPage(local = false, bot?: { slot: string }, entry: "chann
         </div>
         <p id="bot-directory-status" class="bot-platform__empty" role="status"></p>
       </section>`}
+    ${scope ? "" : openChatPanel(openChatEnabled)}
     <section class="panel overview section-block" aria-labelledby="ops-title">
       <div class="panel-heading">
         <div>
@@ -780,6 +782,7 @@ byId("refresh").addEventListener("click", () => { void refresh(); void loadExtra
 void loadExtraBots();
 void refresh();
 ${weixinPairingScript}
+${!scope ? openChatPanelScript : ""}
 ${mobileManaged}
 setInterval(() => { if (!document.hidden && !byId("managed-shell").hidden) void refresh(); }, 20000);
 `,

@@ -14,6 +14,7 @@ import { APPROVAL_GADGET_SOCKET, MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_
 import type { Channel } from "./managed/protocol";
 import { CookieController, type CredentialState, type CredentialStore } from "./muse";
 import { MuseRpc } from "./noise";
+import { OPENCHAT_KEY_PATH, OpenChatKeyStore } from "./openchat-keys";
 import { chatError, chatKey, ChatQueue, IOS_CHAT_PATH, runMuseChat, serveChat, type MuseOutputOptions } from "./openai-chat";
 
 const MAX_ACCOUNTS = 20;
@@ -75,6 +76,11 @@ export class MuseCredentials extends DurableObject<Env> {
   private readonly isolatedRequests = new Set<Promise<Response>>();
   private resetting = false;
   private readonly iosChats = new ChatQueue();
+  private openChatKeyStore?: OpenChatKeyStore;
+
+  private get openChatKeys() {
+    return this.openChatKeyStore ??= new OpenChatKeyStore(this.ctx.storage.sql);
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -492,12 +498,31 @@ export class MuseCredentials extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
+    if (path === OPENCHAT_KEY_PATH) {
+      const key = chatKey(this.env);
+      if (url.hostname !== "internal" || this.isIsolated() || !key) return json({ error: "not_found" }, 404);
+      if (request.method === "GET") return json({ issued: this.openChatKeys.hasKey() });
+      if (request.method === "POST") {
+        const issued = await this.openChatKeys.issue(key);
+        return issued ? json({ issued: true, key: issued }, 201) : json({ error: "key_exists" }, 409);
+      }
+      if (request.method === "DELETE") {
+        this.openChatKeys.revoke();
+        return json({ issued: false });
+      }
+      return json({ error: "not_found" }, 404);
+    }
     if (path === IOS_CHAT_PATH) {
       const key = chatKey(this.env);
-      if (url.hostname !== "internal" || request.method !== "POST" || this.isIsolated() || !key) {
+      if (url.hostname !== "internal" || !["POST", "HEAD"].includes(request.method) || this.isIsolated() || !key) {
         return chatError(404, "not_found", "Chat API unavailable.");
       }
-      if (!await authorized(request, key)) return chatError(401, "invalid_api_key", "Invalid chat key.");
+      const auth = request.headers.get("Authorization") ?? "";
+      if (!await authorized(request, key)
+          && !(auth.startsWith("Bearer mchat_ui_") && await this.openChatKeys.accepts(auth.slice(7)))) {
+        return chatError(401, "invalid_api_key", "Invalid chat key.");
+      }
+      if (request.method === "HEAD") return new Response(null, { status: 204 });
       return serveChat(request, (prompt, signal, onText, options) => this.runIosChat(prompt, signal, onText, options),
         signal => this.beginIosChat(signal));
     }

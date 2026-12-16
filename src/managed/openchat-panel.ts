@@ -1,0 +1,119 @@
+import { CHAT_BASE_PATH, CHAT_MODEL } from "../openai-chat";
+import { OPENCHAT_KEY_PATH } from "../openchat-keys";
+
+export function openChatPanel(enabled: boolean) {
+  return `<section class="panel editor section-block" id="openchat-panel" aria-labelledby="openchat-title">
+    <div class="panel-heading">
+      <h2 id="openchat-title">OpenChat</h2>
+      <span class="tag" data-tone="${enabled ? "good" : "warning"}">${enabled ? "接入已启用" : "接入未配置"}</span>
+    </div>
+    <p class="muted">在 OpenChat Connect 里添加自定义 OpenAI 提供商。支持文字对话和接收 Muse 生成的图片。</p>
+    <div class="inline-fields">
+      <label>Base URL<input id="openchat-base" type="text" readonly autocomplete="off"></label>
+      <label>模型<input value="${CHAT_MODEL}" type="text" readonly></label>
+    </div>
+    ${enabled ? `<p class="muted" id="openchat-key-status">正在读取附加 Key 状态…</p>
+    <div class="actions">
+      <button class="primary btn-sm" type="button" id="openchat-generate" disabled>生成 Key</button>
+      <button class="secondary btn-sm" type="button" id="openchat-revoke" hidden>撤销附加 Key</button>
+    </div>
+    <div id="openchat-key-reveal" hidden>
+      <label>新 Key（仅此处显示一次）<input id="openchat-key" type="text" readonly autocomplete="off" spellcheck="false"></label>
+      <button class="secondary btn-sm" type="button" id="openchat-copy">复制 Key</button>
+    </div>
+    <output class="status-banner" id="openchat-feedback" role="status" hidden></output>`
+    : '<p class="muted">部署尚未配置聊天 API，暂不能生成 Key。</p>'}
+  </section>`;
+}
+
+/** Keep the plaintext only in the current view; the status endpoint never returns it. */
+export const openChatPanelScript = `
+{
+  const base = byId("openchat-base");
+  if (base) base.value = location.origin + ${JSON.stringify(CHAT_BASE_PATH)};
+  const generate = byId("openchat-generate");
+  if (generate) {
+    const revoke = byId("openchat-revoke");
+    const input = byId("openchat-key");
+    const reveal = byId("openchat-key-reveal");
+    const output = byId("openchat-feedback");
+    const status = byId("openchat-key-status");
+    const endpoint = ${JSON.stringify(OPENCHAT_KEY_PATH)};
+    const shell = byId("managed-shell");
+    let view = 0;
+    let busy = false;
+    let issued;
+    function clear() {
+      view++;
+      input.value = "";
+      reveal.hidden = true;
+      showBanner(output, "");
+    }
+    function update() {
+      generate.disabled = busy || issued !== false;
+      revoke.hidden = issued !== true;
+      revoke.disabled = busy;
+      status.textContent = issued === true ? "已有一个附加 Key。撤销后可生成新的，原有 Key 不受影响。"
+        : issued === false ? "可为新的客户端生成一个独立 Key，原有 Key 不受影响。"
+        : busy ? "正在读取附加 Key 状态…" : "暂无法读取附加 Key 状态，请刷新重试。";
+    }
+    async function change(method) {
+      if (busy) return;
+      busy = true;
+      update();
+      const currentView = view;
+      try {
+        const response = await fetch(endpoint, { method, cache: "no-store", credentials: "same-origin" });
+        if (response.status === 409 && method === "POST") {
+          issued = true;
+          if (view === currentView) showBanner(output, "已有附加 Key，先撤销才能生成新的。", "warning");
+          return;
+        }
+        if (!response.ok) throw Error("openchat_key");
+        const data = await response.json();
+        issued = data.issued === true;
+        if (view !== currentView) return;
+        if (method === "POST") {
+          if (typeof data.key !== "string" || !data.key) throw Error("openchat_key");
+          input.value = data.key;
+          reveal.hidden = false;
+          showBanner(output, "已生成。请立即复制并保存，离开页面后不会再次显示。", "good");
+        } else if (method === "DELETE") {
+          clear();
+          showBanner(output, "附加 Key 已撤销。", "good");
+        }
+      } catch {
+        issued = undefined;
+        input.value = "";
+        reveal.hidden = true;
+        if (view === currentView) showBanner(output, "未收到有效结果，请刷新后核对附加 Key 状态。", "warning");
+      } finally {
+        busy = false;
+        update();
+      }
+    }
+    generate.addEventListener("click", () => { if (issued === false) void change("POST"); });
+    revoke.addEventListener("click", () => {
+      if (issued === true && window.confirm("撤销后，使用这个附加 Key 的客户端将无法再发送新请求。确定撤销？")) void change("DELETE");
+    });
+    byId("openchat-copy").addEventListener("click", async () => {
+      if (!input.value) return;
+      const currentView = view;
+      try {
+        await navigator.clipboard.writeText(input.value);
+        if (view === currentView) showBanner(output, "Key 已复制。", "good");
+      } catch {
+        if (view !== currentView) return;
+        input.focus();
+        input.select();
+        showBanner(output, "无法自动复制，已选中 Key，请手动复制。", "warning");
+      }
+    });
+    shell.addEventListener("console-leave", clear);
+    shell.addEventListener("console-route", () => { void change("GET"); });
+    window.addEventListener("pagehide", clear);
+    byId("refresh").addEventListener("click", () => { void change("GET"); });
+    void change("GET");
+  }
+}
+`;

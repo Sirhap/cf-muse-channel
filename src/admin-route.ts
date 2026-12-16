@@ -6,6 +6,8 @@ import { adminLoginPage, adminPage } from "./admin-page";
 import { adminSessionHash, adminSessionRedirect, adminSessionToken, newAdminSessionToken, type AdminSessions } from "./admin-session";
 import { MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST } from "./approval-policy";
 import { managedPage } from "./managed/page";
+import { chatKey } from "./openai-chat";
+import { OPENCHAT_KEY_PATH } from "./openchat-keys";
 import { authorized, json, matchesKey, validAdminKey, type RelayKeyBindings } from "./http";
 
 export function isAdminRoute(path: string) {
@@ -32,7 +34,13 @@ export async function handleAdminRoute(request: Request, env: Env & RelayKeyBind
   const token = adminSessionToken(request);
   const hash = token ? await adminSessionHash(token, key) : null;
   const signedIn = async () => Boolean(hash && sessions && await sessions.hasAdminSession(hash));
-  if (path === "/admin" && request.method === "GET") return await signedIn() ? managedPage(local, undefined, "accounts") : adminPage(local);
+  if (path === OPENCHAT_KEY_PATH) {
+    if (!["GET", "POST", "DELETE"].includes(request.method) || !chatKey(env)) return json({ error: "not_found" }, 404);
+    if (!await signedIn()) return json({ error: "unauthorized" }, 401);
+    if (request.method !== "GET" && request.headers.get("Origin") !== url.origin) return json({ error: "origin_not_allowed" }, 403);
+    return dispatch(new Request("https://internal" + OPENCHAT_KEY_PATH, { method: request.method }));
+  }
+  if (path === "/admin" && request.method === "GET") return await signedIn() ? managedPage(local, undefined, "accounts", Boolean(chatKey(env))) : adminPage(local);
   if (path === "/admin/login") {
     if (request.method === "GET") return await signedIn() ? adminSessionRedirect("/admin") : adminLoginPage();
     if (request.method !== "POST") return json({ error: "not_found" }, 404);
@@ -53,7 +61,7 @@ export async function handleAdminRoute(request: Request, env: Env & RelayKeyBind
 
   const bot = managedBotRoute(path);
   if ((path === "/admin/managed" || (bot && !bot.action)) && request.method === "GET") {
-    return await signedIn() ? managedPage(local, bot ?? undefined) : adminSessionRedirect("/admin/login");
+    return await signedIn() ? managedPage(local, bot ?? undefined, "channels", Boolean(chatKey(env))) : adminSessionRedirect("/admin/login");
   }
 
   if (path === "/admin/logout" && request.method === "POST") {

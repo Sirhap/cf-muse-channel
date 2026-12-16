@@ -2,6 +2,7 @@ import { authorized, json } from "./http";
 import { object, string } from "./managed/protocol";
 import type { MuseRpc } from "./noise";
 import { formatMuseAssistantText } from "./openai-muse-widgets";
+import { verifyIssuedOpenChatKey } from "./openchat-keys";
 import { museImagePaths, readMuseImages } from "./openai-muse-images";
 
 type ChatBindings = {
@@ -9,9 +10,10 @@ type ChatBindings = {
 };
 
 export const IOS_CHAT_PATH = "/internal/openai-chat";
-export const CHAT_MODELS = "/v1/models";
-export const CHAT_COMPLETIONS = "/v1/chat/completions";
-const MODEL = "muse";
+export const CHAT_BASE_PATH = "/v1";
+export const CHAT_MODELS = CHAT_BASE_PATH + "/models";
+export const CHAT_COMPLETIONS = CHAT_BASE_PATH + "/chat/completions";
+export const CHAT_MODEL = "muse";
 const INPUT_LIMIT = 48 * 1024;
 const OUTPUT_LIMIT = 64 * 1024;
 const encoder = new TextEncoder();
@@ -38,9 +40,25 @@ export async function routeOpenAiChat(request: Request, env: Env,
   const url = new URL(request.url);
   const key = chatKey(env);
   if (!key || url.search) return chatError(404, "not_found", "Chat API unavailable.");
-  if (!(await authorized(request, key))) return chatError(401, "invalid_api_key", "Invalid chat key.");
+  const auth = request.headers.get("Authorization") ?? "";
+  const candidate = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  const configured = await authorized(request, key);
+  if (!configured && !await verifyIssuedOpenChatKey(candidate, key)) {
+    return chatError(401, "invalid_api_key", "Invalid chat key.");
+  }
   if (url.pathname === CHAT_MODELS && request.method === "GET") {
-    return json({ object: "list", data: [{ id: MODEL, object: "model", owned_by: "muse", created: 0 }] });
+    if (!configured) {
+      try {
+        const response = await dispatch(new Request("https://internal" + IOS_CHAT_PATH, {
+          method: "HEAD", headers: { Authorization: "Bearer " + candidate },
+        }));
+        if (response.status === 401) return chatError(401, "invalid_api_key", "Invalid chat key.");
+        if (response.status !== 204) return chatError(502, "muse_unavailable", "Muse could not verify this key.");
+      } catch {
+        return chatError(502, "muse_unavailable", "Muse could not verify this key.");
+      }
+    }
+    return json({ object: "list", data: [{ id: CHAT_MODEL, object: "model", owned_by: "muse", created: 0 }] });
   }
   if (url.pathname !== CHAT_COMPLETIONS || request.method !== "POST") {
     return chatError(405, "method_not_allowed", "Method not allowed.");
@@ -52,7 +70,7 @@ export async function routeOpenAiChat(request: Request, env: Env,
     // Forward a stream body, not replayable bytes: the DO transport must not retry a chat submission.
     return await dispatch(new Request("https://internal" + IOS_CHAT_PATH, {
       method: "POST", body: request.body, signal: request.signal,
-      headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + candidate },
     }));
   } catch {
     return chatError(502, "muse_unavailable", "Muse could not complete this request.");
@@ -103,7 +121,7 @@ export async function readChatInput(request: Request): Promise<ChatInput> {
   try { parsed = JSON.parse(source); }
   catch { throw new ChatInputError(400, "invalid_json", "Invalid JSON body."); }
   const data = object(parsed);
-  if (data.model !== MODEL) throw new ChatInputError(404, "model_not_found", "Select the muse model.");
+  if (data.model !== CHAT_MODEL) throw new ChatInputError(404, "model_not_found", "Select the muse model.");
   if (data.tools !== undefined && (!Array.isArray(data.tools) || data.tools.length)
       || data.functions !== undefined || (data.tool_choice !== undefined && data.tool_choice !== "none")) {
     throw new ChatInputError(400, "tools_not_supported", "Turn off client tools and use text chat.");
@@ -361,7 +379,7 @@ export async function serveChat(request: Request, run: RunChat,
     onText(title);
     return title;
   };
-  const base = { id: "chatcmpl-" + crypto.randomUUID(), created: Math.floor(Date.now() / 1000), model: MODEL };
+  const base = { id: "chatcmpl-" + crypto.randomUUID(), created: Math.floor(Date.now() / 1000), model: CHAT_MODEL };
   const operation = new AbortController();
   const abort = () => operation.abort();
   request.signal.addEventListener("abort", abort, { once: true });

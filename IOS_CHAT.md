@@ -8,6 +8,12 @@ OpenChat Connect 等支持自定义 OpenAI 兼容服务的 App 可使用这个�
 2. 用 `npm run dev` 启动。OpenChat Connect 添加自定义 OpenAI 兼容服务，填入**手机可访问的** Worker HTTPS 地址加 `/v1`，API Key 填专用聊天密钥，选模型 `muse`，关闭客户端工具和联网搜索。手机里的 `127.0.0.1` 并不是 Mac，当前线上 Worker 也不会自动启用新入口。
 3. 先在终端运行 `npm run test:all`。自动化集成测试经由真实 Worker 和 Durable Object，以模拟的 Muse RPC 验证选模型、两轮聊天、不同聊天隔离和 SSE 流。实际 iPhone 和真实 Muse 需在独立测试环境另行验收。
 
+## 从渠道托管后台生成 Key
+
+登录后台，打开「渠道托管 → OpenChat」。卡片显示当前地址与模型；部署已配置聊天 API 时，可点「生成 Key」再点「复制 Key」。新 Key 只显示一次，不能重新查看。后台最多保留一个附加 Key，撤销后可重新生成；撤销只影响这个附加 Key，不影响部署时配置的 Key 或微信、企微。
+
+两个 Key 共用同一个 Muse 主账号和同一套限流，不提供多用户账号隔离。撤销后，使用附加 Key 的客户端不能发起新请求；已在执行的请求不受影响。
+
 ## 接口与边界
 
 - `GET /v1/models` 只返回 `muse`；`POST /v1/chat/completions` 支持单路文字回复、Muse 生成的图片、普通 JSON 和 SSE。图片通过 OpenChat Connect 读取的 `images` 字段返回，只从这一次会话的结构化图片展示事件取图，不从对话正文解析文件路径。显式生成图片时会短暂等待延后出现的图片。SSE 不承诺逐字延迟，不编造 token 用量。暂停或断线时仅尝试取消本次新建的 Muse 会话；不会自动重发。

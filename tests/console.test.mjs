@@ -32,14 +32,14 @@ function start(controller, fetch) {
   editor.querySelectorAll = () => Object.values(editor.elements);
   editor.querySelector = selector => get(selector);
   const document = {
-    body: { dataset: { authenticated: "true" } }, addEventListener() {}, getElementById: get,
+    body: { dataset: { authenticated: "true" } }, addEventListener() {}, getElementById: id => id === "openchat-generate" ? null : get(id),
     querySelectorAll: selector => selector === "form[data-channel]" ? [editor] : [],
     querySelector: selector => selector.includes("weixin") ? editor : null,
     createElement: element,
   };
   const context = vm.createContext({
     document, navigator: {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
-    location: { pathname: "/admin" }, addEventListener() {}, setInterval() {}, clearTimeout() {}, setTimeout() {},
+    location: { pathname: "/admin", origin: "https://console.test" }, addEventListener() {}, setInterval() {}, clearTimeout() {}, setTimeout() {},
     crypto, AbortController, AbortSignal, fetch,
   });
   vm.runInContext(script.replace("startConsole(startAccounts, startManaged);", controller + "();"), context);
