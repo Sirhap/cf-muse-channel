@@ -1,0 +1,310 @@
+import { authorized, json } from "./http";
+import { object, string } from "./managed/protocol";
+import type { MuseRpc } from "./noise";
+
+type ChatBindings = {
+  MUSE_CHAT_API_KEY?: string; DEMO_KEY?: string; MANAGED_DEMO_KEY?: string; MUSE_ADMIN_KEY?: string;
+};
+
+export const IOS_CHAT_PATH = "/internal/openai-chat";
+export const CHAT_MODELS = "/v1/models";
+export const CHAT_COMPLETIONS = "/v1/chat/completions";
+const MODEL = "muse";
+const INPUT_LIMIT = 48 * 1024;
+const OUTPUT_LIMIT = 64 * 1024;
+const encoder = new TextEncoder();
+
+export function chatError(status: number, code: string, message: string, headers?: HeadersInit) {
+  const response = json({ error: { message, type: status === 401 ? "authentication_error"
+    : status === 429 ? "rate_limit_error" : status >= 500 ? "api_error" : "invalid_request_error", code } }, status);
+  new Headers(headers).forEach((value, name) => response.headers.set(name, value));
+  return response;
+}
+
+/** Deliberately incompatible with relay/admin keys; disabled until a distinct secret is installed. */
+export function chatKey(env: ChatBindings): string {
+  const key = env.MUSE_CHAT_API_KEY ?? "";
+  return /^mchat_[A-Za-z0-9_-]{43}$/.test(key)
+    && ![env.DEMO_KEY, env.MANAGED_DEMO_KEY, env.MUSE_ADMIN_KEY].includes(key) ? key : "";
+}
+
+export async function routeOpenAiChat(request: Request, env: Env,
+  dispatch: (request: Request) => Promise<Response>): Promise<Response> {
+  const url = new URL(request.url);
+  const key = chatKey(env);
+  if (!key || url.search) return chatError(404, "not_found", "Chat API unavailable.");
+  if (!(await authorized(request, key))) return chatError(401, "invalid_api_key", "Invalid chat key.");
+  if (url.pathname === CHAT_MODELS && request.method === "GET") {
+    return json({ object: "list", data: [{ id: MODEL, object: "model", owned_by: "muse", created: 0 }] });
+  }
+  if (url.pathname !== CHAT_COMPLETIONS || request.method !== "POST") {
+    return chatError(405, "method_not_allowed", "Method not allowed.");
+  }
+  if (!request.body || !/^application\/json(?:\s*;|$)/i.test(request.headers.get("Content-Type") ?? "")) {
+    return chatError(415, "json_required", "Send a JSON request body.");
+  }
+  try {
+    // Forward a stream body, not replayable bytes: the DO transport must not retry a chat submission.
+    return await dispatch(new Request("https://internal" + IOS_CHAT_PATH, {
+      method: "POST", body: request.body, signal: request.signal,
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
+    }));
+  } catch {
+    return chatError(502, "muse_unavailable", "Muse could not complete this request.");
+  }
+}
+
+class ChatInputError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) { super(message); }
+}
+
+interface ChatInput { prompt: string; stream: boolean }
+
+export async function readChatInput(request: Request): Promise<ChatInput> {
+  const reader = request.body?.getReader();
+  if (!reader) throw new ChatInputError(400, "invalid_request", "Expected a JSON body.");
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+  let bytes = 0, source = "";
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      bytes += next.value.length;
+      if (bytes > INPUT_LIMIT) {
+        await reader.cancel().catch(() => {});
+        throw new ChatInputError(413, "input_too_large", "Chat history exceeds 48 KiB.");
+      }
+      source += decoder.decode(next.value, { stream: true });
+    }
+    source += decoder.decode();
+  } catch (error) {
+    if (error instanceof ChatInputError) throw error;
+    throw new ChatInputError(400, "invalid_request", "Invalid UTF-8 or incomplete request body.");
+  } finally { reader.releaseLock(); }
+  let parsed: unknown;
+  try { parsed = JSON.parse(source); }
+  catch { throw new ChatInputError(400, "invalid_json", "Invalid JSON body."); }
+  const data = object(parsed);
+  if (data.model !== MODEL) throw new ChatInputError(404, "model_not_found", "Select the muse model.");
+  if (data.tools !== undefined && (!Array.isArray(data.tools) || data.tools.length)
+      || data.functions !== undefined || (data.tool_choice !== undefined && data.tool_choice !== "none")) {
+    throw new ChatInputError(400, "tools_not_supported", "Turn off client tools and use text chat.");
+  }
+  if ((data.n !== undefined && data.n !== 1) || (data.stream !== undefined && typeof data.stream !== "boolean")
+      || (data.modalities !== undefined && (!Array.isArray(data.modalities)
+        || data.modalities.length !== 1 || data.modalities[0] !== "text"))) {
+    throw new ChatInputError(400, "unsupported_option", "Only a single text response is supported.");
+  }
+  const input = data.messages;
+  if (!Array.isArray(input) || input.length < 1 || input.length > 80) {
+    throw new ChatInputError(400, "invalid_messages", "Send 1–80 text messages ending in a user message.");
+  }
+  const messages = input.map((value: unknown) => {
+    const message = object(value);
+    const role = string(message.role);
+    const text = typeof message.content === "string" ? message.content : Array.isArray(message.content)
+      && message.content.length > 0 && message.content.every((p: unknown) => object(p).type === "text"
+        && typeof object(p).text === "string")
+      ? message.content.map((p: { text: string }) => p.text).join("\n") : "";
+    if (!["system", "developer", "user", "assistant"].includes(role) || !text.trim()
+        || message.tool_calls !== undefined || message.function_call !== undefined) {
+      throw new ChatInputError(400, "text_only", "Only text messages are supported.");
+    }
+    return { role, text };
+  });
+  if (messages.at(-1)?.role !== "user") {
+    throw new ChatInputError(400, "invalid_messages", "The last message must be a user message.");
+  }
+  // Native clients usually resend their transcript, not a stable conversation ID. Don't use a
+  // common first message, app key, or user-supplied identifier to attach them to another session.
+  const prompt = messages.length === 1 ? messages[0].text :
+    "This is a private text chat transcript, supplied for context. Answer the final user message only.\n"
+    + JSON.stringify(messages);
+  if (encoder.encode(prompt).length > INPUT_LIMIT) {
+    throw new ChatInputError(413, "input_too_large", "Chat history exceeds 48 KiB.");
+  }
+  return { prompt, stream: data.stream === true };
+}
+
+const DONE = new Set(["completed", "complete", "succeeded"]);
+const FAILED = new Set(["failed", "error", "cancelled", "canceled"]);
+type HistoryRow = Record<string, unknown> & { seq: number };
+type ChatRpc = Pick<MuseRpc, "call" | "open">;
+
+function historyRows(response: unknown, session: string): HistoryRow[] {
+  const events = object(response).chat_events;
+  if (!Array.isArray(events) || events.length > 100) throw new Error("chat_history_invalid");
+  return events.map(object).filter((row): row is HistoryRow => typeof row.seq === "number"
+    && Number.isSafeInteger(row.seq) && row.seq >= 0
+    && (!object(row.payload).session_id || object(row.payload).session_id === session))
+    .sort((a, b) => a.seq - b.seq);
+}
+
+function messageId(row: HistoryRow) {
+  return string(row.message_id) || string(object(row.payload).message_id);
+}
+
+function turnReply(rows: HistoryRow[], baseline: number, node: string, prompt: string) {
+  const users = rows.filter(row => row.seq > baseline && row.event_name === "message.user");
+  const anchor = users[0];
+  if (!anchor) return null;
+  const input = object(anchor.payload);
+  const device = string(object(input.metadata).client_device_id) || string(object(input.chat_context).device_id);
+  if (device ? device !== node : (input.display_text ?? anchor.display_text ?? input.content) !== prompt) return null;
+  // Do not bridge another user input or proactive message, even on a newly created side chat.
+  if (users.length > 1) throw new Error("chat_session_changed");
+  const latest = new Map<string | number, HistoryRow>();
+  const accepted = new Set([messageId(anchor)].filter(Boolean));
+  for (const row of rows) {
+    if (row.seq <= anchor.seq || row.event_name !== "message.assistant") continue;
+    const p = object(row.payload);
+    const id = messageId(row);
+    if (p.role && p.role !== "assistant") continue;
+    const parents = [row.reply_to_message_id, p.reply_to_message_id, row.parent_message_id, p.parent_message_id]
+      .map(string).filter(Boolean);
+    if (parents.some(parent => parent === id || !accepted.has(parent))) continue;
+    if (id) accepted.add(id);
+    latest.set(id || row.seq, row);
+  }
+  const row = [...latest.values()].at(-1);
+  if (!row) return null;
+  const p = object(row.payload);
+  if (FAILED.has(string(p.status))) throw new Error("chat_muse_failed");
+  if (p.display_text_ready === false) return null;
+  const text = string(p.display_text) || string(row.display_text);
+  if (encoder.encode(text).length > OUTPUT_LIMIT) throw new Error("chat_output_too_large");
+  return { text, id: messageId(row) || String(row.seq), complete: DONE.has(string(p.status)) };
+}
+
+function delay(ms: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** One Muse side session per request, no client-supplied session or RPC path, no replay after send. */
+export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSignal,
+  onText: (text: string) => void, wait = delay): Promise<string> {
+  signal.throwIfAborted();
+  const started = object(await rpc.call("/session/start", 0, "POST", {
+    method: "/api/session/start", params: { origin: "fresh", lifecycle: "persistent", title: "CF iOS chat" },
+  }, 10_000));
+  const session = string(started.session_id);
+  if (!session || session.length > 256) throw new Error("chat_session_unavailable");
+  const id = encodeURIComponent(session);
+  const history = async () => {
+    signal.throwIfAborted();
+    return historyRows(await rpc.call("/chat/history?session_id=" + id + "&limit=100", 0, "GET", undefined, 8_000), session);
+  };
+  const baseline = (await history()).at(-1)?.seq ?? -1;
+  let sent = false, settled = false, output = "", outputId = "";
+  const node = "cf-ios-" + crypto.randomUUID();
+  try {
+    signal.throwIfAborted();
+    sent = true;
+    await rpc.open("/chat/stream", 0, "POST", {
+      session_id: session, node_id: node, capabilities: {}, output_modality: "text",
+      items: [{ type: "text", text: prompt }],
+    });
+    // The send stream carries an acknowledgement, not threaded assistant deltas. Read only
+    // this new session. Never treat a completed progress message as a completed turn.
+    for (let attempt = 0; attempt < 24; attempt++) {
+      const reply = turnReply(await history(), baseline, node, prompt);
+      if (reply?.complete && reply.text.trim()) {
+        const raw = object(await rpc.call("/api/session/list/" + id, 0, "GET", undefined, 8_000));
+        signal.throwIfAborted();
+        const details = object(raw.session);
+        const reported = string(raw.session_id) || string(details.session_id) || string(details.id);
+        if (reported && reported !== session) throw new Error("chat_session_changed");
+        const state = string(raw.status) || string(details.status);
+        if (FAILED.has(state)) throw new Error("chat_muse_failed");
+        if (DONE.has(state)) {
+          const final = turnReply(await history(), baseline, node, prompt);
+          if (final?.complete && final.text.trim()) {
+            if (output && (outputId !== final.id || !final.text.startsWith(output))) throw new Error("chat_output_changed");
+            onText(final.text.slice(output.length));
+            settled = true;
+            return final.text;
+          }
+        }
+      } else if (reply?.text && (!output || reply.id === outputId) && reply.text.startsWith(output)) {
+        onText(reply.text.slice(output.length));
+        output = reply.text;
+        outputId = reply.id;
+      }
+      await wait(attempt < 4 ? 1_000 : 3_000, signal);
+    }
+    throw new Error("chat_timeout");
+  } finally {
+    if (sent && !settled) {
+      // Best effort only, scoped to the side session created above. Do not retry the chat.
+      await rpc.call("/chat/cancel", 0, "POST", { session_id: session }, 3_000).catch(() => {});
+    }
+  }
+}
+
+type RunChat = (prompt: string, signal: AbortSignal, onText: (text: string) => void) => Promise<string>;
+
+export async function serveChat(request: Request, run: RunChat,
+  admit: () => (() => void) | null = () => () => {}): Promise<Response> {
+  let input: ChatInput;
+  try { input = await readChatInput(request); }
+  catch (error) {
+    return error instanceof ChatInputError ? chatError(error.status, error.code, error.message)
+      : chatError(400, "invalid_request", "Invalid text chat request.");
+  }
+  if (request.signal.aborted) return chatError(408, "request_cancelled", "Request was cancelled.");
+  const release = admit();
+  if (!release) return chatError(429, "chat_busy", "Muse chat is busy. Try again shortly.", { "Retry-After": "10" });
+  const base = { id: "chatcmpl-" + crypto.randomUUID(), created: Math.floor(Date.now() / 1000), model: MODEL };
+  const operation = new AbortController();
+  const abort = () => operation.abort();
+  request.signal.addEventListener("abort", abort, { once: true });
+  if (request.signal.aborted) abort();
+  const timeout = setTimeout(abort, 80_000);
+  const finish = () => { clearTimeout(timeout); request.signal.removeEventListener("abort", abort); };
+  if (!input.stream) {
+    try {
+      const content = await run(input.prompt, operation.signal, () => {});
+      return json({ ...base, object: "chat.completion", choices: [
+        { index: 0, message: { role: "assistant", content }, finish_reason: "stop" },
+      ] });
+    } catch {
+      return operation.signal.aborted ? chatError(504, "muse_timeout", "Muse chat did not complete in time.")
+        : chatError(502, "muse_unavailable", "Muse could not complete this request.");
+    } finally { finish(); release(); }
+  }
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const sse = (value: unknown) => {
+        if (!cancelled) controller.enqueue(encoder.encode("data: " + JSON.stringify(value) + "\n\n"));
+      };
+      const chunk = (delta: Record<string, string>, reason: string | null = null) => sse({
+        ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason: reason }],
+      });
+      // Side chats can be quiet until a history poll sees text. SSE comments keep the transport open.
+      const keepalive = setInterval(() => {
+        if (!cancelled) controller.enqueue(encoder.encode(": waiting for Muse\n\n"));
+      }, 8_000);
+      try {
+        chunk({ role: "assistant", content: "" });
+        await run(input.prompt, operation.signal, text => { if (text) chunk({ content: text }); });
+        if (!cancelled) {
+          chunk({}, "stop");
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        }
+      } catch {
+        sse({ error: { message: operation.signal.aborted ? "Muse chat did not complete in time."
+          : "Muse could not complete this request.", type: "api_error",
+        code: operation.signal.aborted ? "muse_timeout" : "muse_unavailable" } });
+      } finally { clearInterval(keepalive); finish(); release(); if (!cancelled) controller.close(); }
+    },
+    cancel() { cancelled = true; abort(); finish(); },
+  });
+  return new Response(stream, { headers: { "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-store, no-transform", "X-Content-Type-Options": "nosniff" } });
+}

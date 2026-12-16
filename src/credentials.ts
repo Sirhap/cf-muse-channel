@@ -8,12 +8,13 @@ import { APPROVAL_AFTER_HEADER, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, M
   pendingApproval, pendingApprovalRows, pollApprovals, unwrapRecord, validApprovalId,
   type ApprovalDecisionState, type DecisionAudit, type HeldApproval } from "./approval-policy";
 import { inspectChannels, publishedChannelStates, unknownChannels, type ChannelHealthReport } from "./channel-health";
-import { json } from "./http";
+import { authorized, json } from "./http";
 import { APPROVAL_GADGET_SOCKET, MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER,
   MUSE_EXCLUDED_ACCOUNTS_HEADER, MUSE_GADGET_HEADER, MUSE_MANAGED_CHANNEL_HEADER, MUSE_VM_HEADER, PRIMARY_ACCOUNT_ID } from "./managed/muse-owner";
 import type { Channel } from "./managed/protocol";
 import { CookieController, type CredentialState, type CredentialStore } from "./muse";
 import { MuseRpc } from "./noise";
+import { chatError, chatKey, IOS_CHAT_PATH, runMuseChat, serveChat } from "./openai-chat";
 
 const MAX_ACCOUNTS = 20;
 const COOLDOWN_MS = 60_000;
@@ -73,6 +74,7 @@ export class MuseCredentials extends DurableObject<Env> {
   private readonly creating = new Map<string, number>();
   private readonly isolatedRequests = new Set<Promise<Response>>();
   private resetting = false;
+  private iosChatActive = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -490,6 +492,15 @@ export class MuseCredentials extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
+    if (path === IOS_CHAT_PATH) {
+      const key = chatKey(this.env);
+      if (url.hostname !== "internal" || request.method !== "POST" || this.isIsolated() || !key) {
+        return chatError(404, "not_found", "Chat API unavailable.");
+      }
+      if (!await authorized(request, key)) return chatError(401, "invalid_api_key", "Invalid chat key.");
+      return serveChat(request, (prompt, signal, onText) => this.runIosChat(prompt, signal, onText),
+        () => this.beginIosChat());
+    }
     if (path === MANAGED_MUSE_SOCKET && (url.hostname !== "internal" || request.method !== "GET")) {
       return json({ error: "not_found" }, 404);
     }
@@ -580,6 +591,28 @@ export class MuseCredentials extends DurableObject<Env> {
     }
 
     return this.handleAccountLocal(request, path);
+  }
+
+  private beginIosChat(): (() => void) | null {
+    if (this.iosChatActive) return null;
+    const minute = Math.floor(Date.now() / 60_000);
+    const previous = this.event<{ minute: number; count: number }>("ios_chat_budget");
+    const count = previous?.minute === minute ? previous.count : 0;
+    if (count >= 6) return null;
+    this.record("ios_chat_budget", { minute, count: count + 1 });
+    this.iosChatActive = true;
+    return () => { this.iosChatActive = false; };
+  }
+
+  private async runIosChat(prompt: string, signal: AbortSignal, onText: (text: string) => void) {
+    signal.throwIfAborted();
+    // A text-only call, cancellation or a Muse message error is not a Cookie failure.
+    const result = await this.controller.useRpc(async (rpc) => {
+      try { return { text: await runMuseChat(rpc, prompt, signal, onText) }; }
+      catch (error) { return { error }; }
+    });
+    if ("error" in result) throw result.error;
+    return result.text;
   }
 
   private async manageGadget(request: Request, requestedAccount: string): Promise<Response> {

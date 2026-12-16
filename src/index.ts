@@ -2,6 +2,7 @@ import { BOT_SCOPE_HEADER, MANAGED_BOTS_PATH, managedBotRoute } from "./managed/
 import { handleAdminRoute, isAdminRoute } from "./admin-route";
 import type { AdminSessions } from "./admin-session";
 import { authorized, json, relayKeyForHost, type RelayKeyBindings } from "./http";
+import { CHAT_COMPLETIONS, CHAT_MODELS, routeOpenAiChat } from "./openai-chat";
 export { ManagedChannels } from "./managed/runtime";
 export { MuseCredentials } from "./credentials";
 
@@ -78,6 +79,10 @@ async function restoreAlarm(check: () => Promise<unknown>, failureEvent: string)
 export default {
   fetch(request: Request, env: Env): Promise<Response> {
     const coordinator = env.CREDENTIALS.getByName("primary-account");
+    const pathname = new URL(request.url).pathname;
+    if (pathname === CHAT_MODELS || pathname === CHAT_COMPLETIONS) {
+      return routeOpenAiChat(request, env, (internal) => coordinator.fetch(internal));
+    }
     return handleRequest(request, env, async (forwarded) => {
       const url = new URL(forwarded.url);
       const path = url.pathname;

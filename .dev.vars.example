@@ -1,5 +1,7 @@
 # Copy to .dev.vars; provide a random key with at least 32 characters.
 DEMO_KEY=""
+# Optional chat-only credential for the OpenAI-compatible iOS routes. Leave empty to disable.
+MUSE_CHAT_API_KEY=""
 # A Cookie request header, not an entire exported cookie file.
 MUSE_COOKIE=""
 # Long Cookie headers can use two Secrets instead of MUSE_COOKIE.

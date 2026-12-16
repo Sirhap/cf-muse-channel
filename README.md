@@ -214,6 +214,7 @@ npx wrangler secret bulk .local/worker-secrets.json --config wrangler.production
 - `GET /credentials/status`、`POST /credentials/refresh`：需要相同鉴权，提供脱敏状态与手动续期。
 - `GET /approvals/status`、`POST /approvals/poll`、`POST /probe/worker-rpc`、`GET /renewal/scheduled-status`：同样鉴权，分别提供自主审批审计、手动轮询、Worker 自己执行的 Noise RPC 和 Cron 触发记录。
 - `GET /ws`：需要相同鉴权和 WebSocket Upgrade，固定连接 Muse，不接受自定义目标或 URL 凭证。
+- `GET /v1/models`、`POST /v1/chat/completions`：可选的文字聊天兼容接口，供 OpenChat Connect 等客户端使用；默认关闭，使用独立聊天密钥。见 [iOS 客户端接入](IOS_CHAT.md)。
 - Cookie 换证使用统一的浏览器请求头。Worker 按账号保存会话，按请求路径发送 Cookie，先发送更具体的路径。认证和唤醒虚机时仅采纳成功响应的 Cookie 更新，拒绝跨站重定向。Worker 不运行浏览器或网页脚本。
 - 上游原始响应和可能包含 token 的异常不返回、不记录，错误只给阶段、HTTP 状态和固定代码。
 
