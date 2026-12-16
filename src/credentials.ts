@@ -2,7 +2,7 @@ import { initializeApprovalTotals } from "./approval-totals";
 import { DurableObject } from "cloudflare:workers";
 import { readGadgetInput, verifyGadget } from "./gadget";
 import { GadgetStore } from "./gadget-store";
-import { AdminInputError, readCookieInput } from "./admin-input";
+import { AdminInputError, mediaType, readBoundedBody, readCookieInput } from "./admin-input";
 import { ADMIN_SESSION_SECONDS } from "./admin-session";
 import { APPROVAL_AFTER_HEADER, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST, approveOnce, parsePolicy,
   pendingApproval, pendingApprovalRows, pollApprovals, unwrapRecord, validApprovalId,
@@ -15,7 +15,7 @@ import type { Channel } from "./managed/protocol";
 import { CookieController, type CredentialState, type CredentialStore } from "./muse";
 import { MuseRpc } from "./noise";
 import { OPENCHAT_MEDIA_CONTENT, OPENCHAT_ORIGIN_HEADER, OpenChatVideos, verifyVideoAccess, videoAccessToken, videoUnavailable } from "./openchat-media-links";
-import { OPENCHAT_KEY_PATH, OpenChatKeyStore } from "./openchat-keys";
+import { OPENCHAT_KEY_PATH, OPENCHAT_KEY_REVEAL_PATH, OpenChatKeyStore } from "./openchat-keys";
 import { chatError, chatKey, ChatQueue, IOS_CHAT_PATH, runMuseChat, serveChat, type MuseOutputOptions } from "./openai-chat";
 
 const MAX_ACCOUNTS = 20;
@@ -85,7 +85,7 @@ export class MuseCredentials extends DurableObject<Env> {
   }
 
   private get openChatKeys() {
-    return this.openChatKeyStore ??= new OpenChatKeyStore(this.ctx.storage.sql);
+    return this.openChatKeyStore ??= new OpenChatKeyStore(this.ctx.storage);
   }
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -510,17 +510,35 @@ export class MuseCredentials extends DurableObject<Env> {
       const id = await verifyVideoAccess(videoAccessToken(request), key);
       return id ? this.openChatVideos.response(id) : videoUnavailable();
     }
-    if (path === OPENCHAT_KEY_PATH) {
+    if (path === OPENCHAT_KEY_PATH || path === OPENCHAT_KEY_REVEAL_PATH) {
       const key = chatKey(this.env);
       if (url.hostname !== "internal" || this.isIsolated() || !key) return json({ error: "not_found" }, 404);
-      if (request.method === "GET") return json({ issued: this.openChatKeys.hasKey() });
+      if (path === OPENCHAT_KEY_REVEAL_PATH) {
+        if (request.method === "POST") {
+          const revealed = await this.openChatKeys.reveal(key);
+          return revealed ? json({ key: revealed }) : json({ error: "key_not_revealable" }, 409);
+        }
+        if (request.method === "PUT") {
+          if (mediaType(request) !== "text/plain") return json({ error: "text_required" }, 415);
+          try {
+            const candidate = (await readBoundedBody(request, 256, "key_too_large")).trim();
+            return await this.openChatKeys.restore(candidate, key)
+              ? json(this.openChatKeys.status()) : json({ error: "key_does_not_match" }, 409);
+          } catch (error) {
+            if (error instanceof AdminInputError) return json({ error: error.code }, error.status);
+            throw error;
+          }
+        }
+        return json({ error: "not_found" }, 404);
+      }
+      if (request.method === "GET") return json(this.openChatKeys.status());
       if (request.method === "POST") {
         const issued = await this.openChatKeys.issue(key);
-        return issued ? json({ issued: true, key: issued }, 201) : json({ error: "key_exists" }, 409);
+        return issued ? json({ issued: true, revealable: true, key: issued }, 201) : json({ error: "key_exists" }, 409);
       }
       if (request.method === "DELETE") {
         this.openChatKeys.revoke();
-        return json({ issued: false });
+        return json({ issued: false, revealable: false });
       }
       return json({ error: "not_found" }, 404);
     }

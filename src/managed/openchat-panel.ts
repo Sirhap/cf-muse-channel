@@ -1,5 +1,5 @@
 import { CHAT_BASE_PATH, CHAT_MODEL } from "../openai-chat";
-import { OPENCHAT_KEY_PATH } from "../openchat-keys";
+import { OPENCHAT_KEY_PATH, OPENCHAT_KEY_REVEAL_PATH } from "../openchat-keys";
 
 export function openChatPanel(enabled: boolean) {
   return `<section class="panel editor section-block" id="openchat-panel" aria-labelledby="openchat-title">
@@ -15,12 +15,18 @@ export function openChatPanel(enabled: boolean) {
     ${enabled ? `<p class="muted" id="openchat-key-status">正在读取附加 Key 状态…</p>
     <div class="actions">
       <button class="primary btn-sm" type="button" id="openchat-generate" disabled>生成 Key</button>
+      <button class="secondary btn-sm" type="button" id="openchat-show" hidden>显示 Key</button>
       <button class="secondary btn-sm" type="button" id="openchat-revoke" hidden>撤销附加 Key</button>
     </div>
     <div id="openchat-key-reveal" hidden>
-      <label>新 Key（仅此处显示一次）<input id="openchat-key" type="text" readonly autocomplete="off" spellcheck="false"></label>
+      <label>附加 Key<input id="openchat-key" type="text" readonly autocomplete="off" spellcheck="false"></label>
       <button class="secondary btn-sm" type="button" id="openchat-copy">复制 Key</button>
+      <button class="secondary btn-sm" type="button" id="openchat-hide">隐藏 Key</button>
     </div>
+    <form id="openchat-restore" autocomplete="off" hidden>
+      <label>粘贴旧版生成的附加 Key<input id="openchat-legacy" type="password" maxlength="128" autocomplete="off" spellcheck="false" required></label>
+      <button class="secondary btn-sm" type="submit" id="openchat-restore-save">验证并保存旧 Key</button>
+    </form>
     <output class="status-banner" id="openchat-feedback" role="status" hidden></output>`
     : '<p class="muted">部署尚未配置聊天 API，暂不能生成 Key。</p>'}
   </section>`;
@@ -34,65 +40,101 @@ export const openChatPanelScript = `
   const generate = byId("openchat-generate");
   if (generate) {
     const revoke = byId("openchat-revoke");
+    const show = byId("openchat-show");
+    const restore = byId("openchat-restore");
+    const legacy = byId("openchat-legacy");
     const input = byId("openchat-key");
     const reveal = byId("openchat-key-reveal");
     const output = byId("openchat-feedback");
     const status = byId("openchat-key-status");
     const endpoint = ${JSON.stringify(OPENCHAT_KEY_PATH)};
+    const revealEndpoint = ${JSON.stringify(OPENCHAT_KEY_REVEAL_PATH)};
     const shell = byId("managed-shell");
     let view = 0;
     let busy = false;
-    let issued;
+    let issued, revealable, maskTimer;
     function clear() {
       view++;
+      clearTimeout(maskTimer);
       input.value = "";
+      legacy.value = "";
       reveal.hidden = true;
       showBanner(output, "");
+      update();
+    }
+    function display(key) {
+      input.value = key;
+      reveal.hidden = false;
+      clearTimeout(maskTimer);
+      maskTimer = setTimeout(clear, 30_000);
     }
     function update() {
       generate.disabled = busy || issued !== false;
+      show.hidden = issued !== true || revealable !== true || !reveal.hidden;
+      show.disabled = busy;
       revoke.hidden = issued !== true;
       revoke.disabled = busy;
-      status.textContent = issued === true ? "已有一个附加 Key。撤销后可生成新的，原有 Key 不受影响。"
+      restore.hidden = issued !== true || revealable !== false;
+      byId("openchat-restore-save").disabled = busy;
+      status.textContent = issued === true
+        ? revealable ? "已有附加 Key，默认隐藏。点「显示 Key」即可查看和复制。"
+          : "旧版只保存了校验值。可粘贴原 Key 加密保存，不会更换或停用它。"
         : issued === false ? "可为新的客户端生成一个独立 Key，原有 Key 不受影响。"
         : busy ? "正在读取附加 Key 状态…" : "暂无法读取附加 Key 状态，请刷新重试。";
     }
-    async function change(method) {
+    async function change(method, path = endpoint, body) {
       if (busy) return;
       busy = true;
       update();
       const currentView = view;
       try {
-        const response = await fetch(endpoint, { method, cache: "no-store", credentials: "same-origin" });
-        if (response.status === 409 && method === "POST") {
-          issued = true;
-          if (view === currentView) showBanner(output, "已有附加 Key，先撤销才能生成新的。", "warning");
+        const response = await fetch(path, { method, cache: "no-store", credentials: "same-origin", body,
+          headers: body ? {"Content-Type": "text/plain"} : undefined });
+        if (response.status === 409 && path === revealEndpoint) {
+          if (method === "POST") revealable = false;
+          if (view === currentView) showBanner(output, method === "PUT" ? "这个 Key 与当前附加 Key 不匹配。" : "原文不可用，可以粘贴原 Key 恢复查看。", "warning");
           return;
         }
         if (!response.ok) throw Error("openchat_key");
         const data = await response.json();
-        issued = data.issued === true;
+        if (typeof data.issued === "boolean") {
+          issued = data.issued;
+          revealable = data.revealable === true;
+          if (!issued) {
+            input.value = "";
+            reveal.hidden = true;
+          }
+        }
         if (view !== currentView) return;
         if (method === "POST") {
           if (typeof data.key !== "string" || !data.key) throw Error("openchat_key");
-          input.value = data.key;
-          reveal.hidden = false;
-          showBanner(output, "已生成。请立即复制并保存，离开页面后不会再次显示。", "good");
+          display(data.key);
+          showBanner(output, path === endpoint ? "已生成，可复制。Key 将在 30 秒后自动隐藏。" : "Key 将在 30 秒后自动隐藏。", "good");
+        } else if (method === "PUT") {
+          showBanner(output, "旧 Key 已加密保存。可点「显示 Key」查看和复制。", "good");
         } else if (method === "DELETE") {
           clear();
           showBanner(output, "附加 Key 已撤销。", "good");
         }
       } catch {
-        issued = undefined;
+        if (path === endpoint) issued = undefined;
         input.value = "";
         reveal.hidden = true;
-        if (view === currentView) showBanner(output, "未收到有效结果，请刷新后核对附加 Key 状态。", "warning");
+        if (view === currentView) showBanner(output, "操作未完成，请刷新后重试。", "warning");
       } finally {
         busy = false;
         update();
       }
     }
     generate.addEventListener("click", () => { if (issued === false) void change("POST"); });
+    show.addEventListener("click", () => { if (issued && revealable) void change("POST", revealEndpoint); });
+    byId("openchat-hide").addEventListener("click", clear);
+    restore.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const key = legacy.value.trim();
+      legacy.value = "";
+      if (key && issued && revealable === false) void change("PUT", revealEndpoint, key);
+    });
     revoke.addEventListener("click", () => {
       if (issued === true && window.confirm("撤销后，使用这个附加 Key 的客户端将无法再发送新请求。确定撤销？")) void change("DELETE");
     });

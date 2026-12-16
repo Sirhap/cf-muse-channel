@@ -7,7 +7,7 @@ import { adminSessionHash, adminSessionRedirect, adminSessionToken, newAdminSess
 import { MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST } from "./approval-policy";
 import { managedPage } from "./managed/page";
 import { chatKey } from "./openai-chat";
-import { OPENCHAT_KEY_PATH } from "./openchat-keys";
+import { OPENCHAT_KEY_PATH, OPENCHAT_KEY_REVEAL_PATH } from "./openchat-keys";
 import { authorized, json, matchesKey, validAdminKey, type RelayKeyBindings } from "./http";
 
 export function isAdminRoute(path: string) {
@@ -34,11 +34,14 @@ export async function handleAdminRoute(request: Request, env: Env & RelayKeyBind
   const token = adminSessionToken(request);
   const hash = token ? await adminSessionHash(token, key) : null;
   const signedIn = async () => Boolean(hash && sessions && await sessions.hasAdminSession(hash));
-  if (path === OPENCHAT_KEY_PATH) {
-    if (!["GET", "POST", "DELETE"].includes(request.method) || !chatKey(env)) return json({ error: "not_found" }, 404);
+  if (path === OPENCHAT_KEY_PATH || path === OPENCHAT_KEY_REVEAL_PATH) {
+    const methods = path === OPENCHAT_KEY_PATH ? ["GET", "POST", "DELETE"] : ["POST", "PUT"];
+    if (!methods.includes(request.method) || !chatKey(env)) return json({ error: "not_found" }, 404);
     if (!await signedIn()) return json({ error: "unauthorized" }, 401);
     if (request.method !== "GET" && request.headers.get("Origin") !== url.origin) return json({ error: "origin_not_allowed" }, 403);
-    return dispatch(new Request("https://internal" + OPENCHAT_KEY_PATH, { method: request.method }));
+    const body = request.method === "PUT" ? request.body : undefined;
+    return dispatch(new Request("https://internal" + path, { method: request.method, body,
+      headers: body ? { "Content-Type": request.headers.get("Content-Type") ?? "" } : undefined }));
   }
   if (path === "/admin" && request.method === "GET") return await signedIn() ? managedPage(local, undefined, "accounts", Boolean(chatKey(env))) : adminPage(local);
   if (path === "/admin/login") {
