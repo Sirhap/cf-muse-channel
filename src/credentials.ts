@@ -14,7 +14,7 @@ import { APPROVAL_GADGET_SOCKET, MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_
 import type { Channel } from "./managed/protocol";
 import { CookieController, type CredentialState, type CredentialStore } from "./muse";
 import { MuseRpc } from "./noise";
-import { chatError, chatKey, ChatQueue, IOS_CHAT_PATH, runMuseChat, serveChat } from "./openai-chat";
+import { chatError, chatKey, ChatQueue, IOS_CHAT_PATH, runMuseChat, serveChat, type MuseOutputOptions } from "./openai-chat";
 
 const MAX_ACCOUNTS = 20;
 const COOLDOWN_MS = 60_000;
@@ -498,7 +498,7 @@ export class MuseCredentials extends DurableObject<Env> {
         return chatError(404, "not_found", "Chat API unavailable.");
       }
       if (!await authorized(request, key)) return chatError(401, "invalid_api_key", "Invalid chat key.");
-      return serveChat(request, (prompt, signal, onText) => this.runIosChat(prompt, signal, onText),
+      return serveChat(request, (prompt, signal, onText, options) => this.runIosChat(prompt, signal, onText, options),
         signal => this.beginIosChat(signal));
     }
     if (path === MANAGED_MUSE_SOCKET && (url.hostname !== "internal" || request.method !== "GET")) {
@@ -609,11 +609,11 @@ export class MuseCredentials extends DurableObject<Env> {
     return release;
   }
 
-  private async runIosChat(prompt: string, signal: AbortSignal, onText: (text: string) => void) {
+  private async runIosChat(prompt: string, signal: AbortSignal, onText: (text: string) => void, options: MuseOutputOptions) {
     signal.throwIfAborted();
     // A text-only call, cancellation or a Muse message error is not a Cookie failure.
     const result = await this.controller.useRpc(async (rpc) => {
-      try { return { text: await runMuseChat(rpc, prompt, signal, onText) }; }
+      try { return { text: await runMuseChat(rpc, prompt, signal, onText, undefined, options) }; }
       catch (error) { return { error }; }
     });
     if ("error" in result) throw result.error;

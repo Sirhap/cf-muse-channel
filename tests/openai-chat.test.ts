@@ -91,6 +91,26 @@ describe("OpenChat-compatible text entry", () => {
     expect((await serveChat(request(body("hi", { stream: true })), run, () => null)).status).toBe(429);
   });
 
+  it("sends generated media in the image fields OpenChat reads, without an input vision claim", async () => {
+    const uri = "data:image/webp;base64,UklGRg==";
+    const input = body("生成个图片", { stream: true, modalities: ["image", "text"] });
+    const run = vi.fn(async (_: string, _signal: AbortSignal, emit: (text: string) => void,
+      output: { expectsImage?: boolean; onImage?: (url: string) => void }) => {
+      expect(output.expectsImage).toBe(true);
+      emit("图片已生成");
+      output.onImage?.(uri);
+      return "图片已生成";
+    });
+    const part = { type: "image_url", image_url: { url: uri } };
+    const stream = await serveChat(request(input), run);
+    const frames = (await stream.text()).trim().split("\n\n");
+    expect(frames.at(-1)).toBe("data: [DONE]");
+    expect(frames.slice(0, -1).map(frame => JSON.parse(frame.slice(6)).choices[0].delta))
+      .toContainEqual({ images: [part] });
+    const json = await serveChat(request({ ...input, stream: false }), run);
+    expect(await json.json()).toMatchObject({ choices: [{ message: { content: "图片已生成", images: [part] } }] });
+  });
+
   it("cancels a running stream and releases its admission only after the operation exits", async () => {
     const release = vi.fn();
     let signal: AbortSignal | undefined;
@@ -176,5 +196,39 @@ describe("Muse side chat transport", () => {
     await expect(runMuseChat(rpc, "Hello", new AbortController().signal, vi.fn(), async () => {})).rejects.toThrow();
     expect(rpc.open).toHaveBeenCalledOnce();
     expect(rpc.call).toHaveBeenCalledWith("/chat/cancel", 0, "POST", { session_id: "only-mine" }, 3000);
+  });
+
+  it("uses the current turn’s late image and renders widget labels as text", async () => {
+    const prompt = "生成图片";
+    const bytes = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ8sAAAAASUVORK5CYII="), x => x.charCodeAt(0));
+    const path = "workspace/imagine_media/unit-fixture.png";
+    let reads = 0;
+    const rpc = {
+      open: vi.fn(async () => 1),
+      raw: vi.fn(async () => ({ status: 200, body: bytes })),
+      call: vi.fn(async (endpoint: string): Promise<unknown> => {
+        if (endpoint === "/session/start") return { session_id: "side" };
+        if (endpoint.startsWith("/api/session/list/")) return { session_id: "side", status: "completed" };
+        if (endpoint === "/fs/stat") return { kind: "file", size: bytes.length };
+        reads++;
+        if (reads === 1) return { chat_events: [] };
+        const user = { event_name: "message.user", seq: 1, message_id: "u", payload: { session_id: "side", display_text: prompt } };
+        const answer = { event_name: "message.assistant", seq: 2, message_id: "a", payload: {
+          session_id: "side", display_text: "选一个：\n[[hatch_widget:widget-1]]", status: "completed", reply_to_message_id: "u",
+          widgets: [{ widget_id: "widget-1", kind: "option", data: { options: ["橙色", "蓝色"] } }],
+        } };
+        return { chat_events: [user, answer, ...(reads < 4 ? [] : [
+          { event_name: "delta.presentation", seq: 3, payload: { session_id: "side", role: "assistant",
+            kind: "image", data: { images: [{ path: "sandbox://" + path }] } } },
+        ])] };
+      }),
+    };
+    const image = vi.fn(); const text = vi.fn(); const wait = vi.fn(async () => {});
+    expect(await runMuseChat(rpc, prompt, new AbortController().signal, text, wait, { expectsImage: true, onImage: image }))
+      .toBe("选一个：\n\n1. 橙色\n2. 蓝色");
+    expect(wait).toHaveBeenCalledWith(2500, expect.anything());
+    expect(text).not.toHaveBeenCalledWith(expect.stringContaining("hatch_widget"));
+    expect(image).toHaveBeenCalledWith("data:image/png;base64," + btoa(String.fromCharCode(...bytes)));
+    expect(rpc.raw).toHaveBeenCalledOnce();
   });
 });

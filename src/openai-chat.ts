@@ -1,6 +1,8 @@
 import { authorized, json } from "./http";
 import { object, string } from "./managed/protocol";
 import type { MuseRpc } from "./noise";
+import { formatMuseAssistantText } from "./openai-muse-widgets";
+import { museImagePaths, readMuseImages } from "./openai-muse-images";
 
 type ChatBindings = {
   MUSE_CHAT_API_KEY?: string; DEMO_KEY?: string; MANAGED_DEMO_KEY?: string; MUSE_ADMIN_KEY?: string;
@@ -61,7 +63,11 @@ class ChatInputError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
 
-interface ChatInput { prompt: string; stream: boolean; localTitle?: string }
+interface ChatInput { prompt: string; stream: boolean; localTitle?: string; expectsImage: boolean }
+
+function asksForImage(text: string): boolean {
+  return /(?:生成|画|绘制|做|制作|给我|帮我)[^。！？\n]{0,16}(?:图片|图像|插画|海报|一幅图|一张图)|\b(?:generat(?:e|ing)|creat(?:e|ing)|draw|illustrate|make)\b[^.!?\n]{0,80}\b(?:images?|pictures?|illustrations?|photos?|posters?)\b/i.test(text);
+}
 
 function openChatTitle(messages: Array<{ role: string; text: string }>): string | undefined {
   if (messages.length !== 2 || messages[0].role !== "system" || messages[1].role !== "user"
@@ -104,8 +110,9 @@ export async function readChatInput(request: Request): Promise<ChatInput> {
   }
   if ((data.n !== undefined && data.n !== 1) || (data.stream !== undefined && typeof data.stream !== "boolean")
       || (data.modalities !== undefined && (!Array.isArray(data.modalities)
-        || data.modalities.length !== 1 || data.modalities[0] !== "text"))) {
-    throw new ChatInputError(400, "unsupported_option", "Only a single text response is supported.");
+        || !data.modalities.includes("text") || new Set(data.modalities).size !== data.modalities.length
+        || !data.modalities.every(modality => modality === "text" || modality === "image")))) {
+    throw new ChatInputError(400, "unsupported_option", "Only a single text response with optional generated images is supported.");
   }
   const input = data.messages;
   if (!Array.isArray(input) || input.length < 1 || input.length > 80) {
@@ -129,7 +136,8 @@ export async function readChatInput(request: Request): Promise<ChatInput> {
   }
   const localTitle = openChatTitle(messages);
   // Client-only Skills and system prompts cannot change the private Muse agent's instructions.
-  const transcript = messages.filter(message => message.role === "user" || message.role === "assistant");
+  const transcript = messages.filter(message => message.role === "user" || message.role === "assistant")
+    .map(message => message.role === "assistant" ? { ...message, text: formatMuseAssistantText(message.text) } : message);
   // Native clients usually resend their transcript, not a stable conversation ID. Don't use a
   // common first message, app key, or user-supplied identifier to attach them to another session.
   const prompt = transcript.length === 1 ? transcript[0].text :
@@ -138,13 +146,14 @@ export async function readChatInput(request: Request): Promise<ChatInput> {
   if (encoder.encode(prompt).length > INPUT_LIMIT) {
     throw new ChatInputError(413, "input_too_large", "Chat history exceeds 48 KiB.");
   }
-  return { prompt, stream: data.stream === true, localTitle };
+  return { prompt, stream: data.stream === true, localTitle, expectsImage: asksForImage(messages.at(-1)!.text) };
 }
 
 const DONE = new Set(["completed", "complete", "succeeded"]);
 const FAILED = new Set(["failed", "error", "cancelled", "canceled"]);
 type HistoryRow = Record<string, unknown> & { seq: number };
-type ChatRpc = Pick<MuseRpc, "call" | "open">;
+type ChatRpc = Pick<MuseRpc, "call" | "open"> & Partial<Pick<MuseRpc, "raw">>;
+export interface MuseOutputOptions { expectsImage?: boolean; onImage?: (dataUrl: string) => void }
 
 function historyRows(response: unknown, session: string): HistoryRow[] {
   const events = object(response).chat_events;
@@ -159,7 +168,7 @@ function messageId(row: HistoryRow) {
   return string(row.message_id) || string(object(row.payload).message_id);
 }
 
-function turnReply(rows: HistoryRow[], baseline: number, node: string, prompt: string) {
+function turnReply(rows: HistoryRow[], baseline: number, node: string, prompt: string, session: string) {
   const users = rows.filter(row => row.seq > baseline && row.event_name === "message.user");
   const anchor = users[0];
   if (!anchor) return null;
@@ -181,14 +190,16 @@ function turnReply(rows: HistoryRow[], baseline: number, node: string, prompt: s
     if (id) accepted.add(id);
     latest.set(id || row.seq, row);
   }
+  const images = museImagePaths(rows, session, anchor.seq, accepted);
   const row = [...latest.values()].at(-1);
-  if (!row) return null;
+  if (!row) return images.length ? { text: "", widgets: undefined, id: "", complete: true, images } : null;
   const p = object(row.payload);
   if (FAILED.has(string(p.status))) throw new Error("chat_muse_failed");
   if (p.display_text_ready === false) return null;
   const text = string(p.display_text) || string(row.display_text);
   if (encoder.encode(text).length > OUTPUT_LIMIT) throw new Error("chat_output_too_large");
-  return { text, id: messageId(row) || String(row.seq), complete: DONE.has(string(p.status)) };
+  return { text, widgets: p.widgets ?? object(p.message).widgets, id: messageId(row) || String(row.seq),
+    complete: DONE.has(string(p.status)), images };
 }
 
 function delay(ms: number, signal: AbortSignal) {
@@ -202,7 +213,7 @@ function delay(ms: number, signal: AbortSignal) {
 
 /** One Muse side session per request, no client-supplied session or RPC path, no replay after send. */
 export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSignal,
-  onText: (text: string) => void, wait = delay): Promise<string> {
+  onText: (text: string) => void, wait = delay, options: MuseOutputOptions = {}): Promise<string> {
   signal.throwIfAborted();
   const started = object(await rpc.call("/session/start", 0, "POST", {
     method: "/api/session/start", params: { origin: "fresh", lifecycle: "persistent", title: "CF iOS chat" },
@@ -215,7 +226,7 @@ export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSig
     return historyRows(await rpc.call("/chat/history?session_id=" + id + "&limit=100", 0, "GET", undefined, 8_000), session);
   };
   const baseline = (await history()).at(-1)?.seq ?? -1;
-  let sent = false, settled = false, output = "", outputId = "";
+  let sent = false, settled = false, output = "", outputId = "", imageDeadline: number | undefined;
   const node = "cf-ios-" + crypto.randomUUID();
   try {
     signal.throwIfAborted();
@@ -226,9 +237,9 @@ export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSig
     });
     // The send stream carries an acknowledgement, not threaded assistant deltas. Read only
     // this new session. Never treat a completed progress message as a completed turn.
-    for (let attempt = 0; attempt < 24; attempt++) {
-      const reply = turnReply(await history(), baseline, node, prompt);
-      if (reply?.complete && reply.text.trim()) {
+    for (let attempt = 0; attempt < (options.expectsImage ? 33 : 24); attempt++) {
+      const reply = turnReply(await history(), baseline, node, prompt, session);
+      if (reply?.complete && (reply.text.trim() || reply.images.length)) {
         const raw = object(await rpc.call("/api/session/list/" + id, 0, "GET", undefined, 8_000));
         signal.throwIfAborted();
         const details = object(raw.session);
@@ -237,18 +248,33 @@ export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSig
         const state = string(raw.status) || string(details.status);
         if (FAILED.has(state)) throw new Error("chat_muse_failed");
         if (DONE.has(state)) {
-          const final = turnReply(await history(), baseline, node, prompt);
-          if (final?.complete && final.text.trim()) {
-            if (output && (outputId !== final.id || !final.text.startsWith(output))) throw new Error("chat_output_changed");
-            onText(final.text.slice(output.length));
+          const final = turnReply(await history(), baseline, node, prompt, session);
+          if (final?.complete && (final.text.trim() || final.images.length)) {
+            imageDeadline ??= Date.now() + 23_000;
+            if (options.expectsImage && !final.images.length && Date.now() < imageDeadline) {
+              await wait(2_500, signal);
+              continue;
+            }
+            const images = final.images.length && options.onImage ? await readMuseImages(rpc, final.images, signal) : [];
+            const clean = formatMuseAssistantText(final.text, final.widgets, true);
+            const text = !images.length && (options.expectsImage || final.images.length)
+              ? (clean ? clean + "\n\n" : "") + "这次没有收到可显示的图片。" : clean;
+            if (encoder.encode(text).length > OUTPUT_LIMIT) throw new Error("chat_output_too_large");
+            if (output && (outputId !== final.id || !text.startsWith(output))) throw new Error("chat_output_changed");
+            onText(text.slice(output.length));
+            for (const image of images) options.onImage?.(image);
             settled = true;
-            return final.text;
+            return text;
           }
         }
-      } else if (reply?.text && (!output || reply.id === outputId) && reply.text.startsWith(output)) {
-        onText(reply.text.slice(output.length));
-        output = reply.text;
-        outputId = reply.id;
+      } else if (!options.expectsImage && reply?.text && (!output || reply.id === outputId)) {
+        // Hold markup from the first "[" until final, including a partially arrived widget token.
+        const safePrefix = reply.text.split("[", 1)[0].trimEnd();
+        if (safePrefix.startsWith(output)) {
+          onText(safePrefix.slice(output.length));
+          output = safePrefix;
+          outputId = reply.id;
+        }
       }
       await wait(attempt < 4 ? 1_000 : 3_000, signal);
     }
@@ -261,8 +287,10 @@ export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSig
   }
 }
 
-type RunChat = (prompt: string, signal: AbortSignal, onText: (text: string) => void) => Promise<string>;
+type RunChat = (prompt: string, signal: AbortSignal, onText: (text: string) => void,
+  options: MuseOutputOptions) => Promise<string>;
 type Admission = (() => void) | { rateLimited: true; retrySeconds: number } | null;
+const imagePart = (url: string) => ({ type: "image_url", image_url: { url } });
 
 /** One running chat, with bounded FIFO waiting. A disconnected waiter never starts a Muse turn. */
 export class ChatQueue {
@@ -338,13 +366,16 @@ export async function serveChat(request: Request, run: RunChat,
   const abort = () => operation.abort();
   request.signal.addEventListener("abort", abort, { once: true });
   if (request.signal.aborted) abort();
-  const timeout = setTimeout(abort, 80_000);
+  const timeout = setTimeout(abort, input.expectsImage ? 110_000 : 80_000);
   const finish = () => { clearTimeout(timeout); request.signal.removeEventListener("abort", abort); };
   if (!input.stream) {
     try {
-      const content = await runText(input.prompt, operation.signal, () => {});
+      const images: ReturnType<typeof imagePart>[] = [];
+      const content = await runText(input.prompt, operation.signal, () => {}, {
+        expectsImage: input.expectsImage, onImage: url => images.push(imagePart(url)),
+      });
       return json({ ...base, object: "chat.completion", choices: [
-        { index: 0, message: { role: "assistant", content }, finish_reason: "stop" },
+        { index: 0, message: { role: "assistant", content, ...(images.length ? { images } : {}) }, finish_reason: "stop" },
       ] });
     } catch {
       return operation.signal.aborted ? chatError(504, "muse_timeout", "Muse chat did not complete in time.")
@@ -357,7 +388,7 @@ export async function serveChat(request: Request, run: RunChat,
       const sse = (value: unknown) => {
         if (!cancelled) controller.enqueue(encoder.encode("data: " + JSON.stringify(value) + "\n\n"));
       };
-      const chunk = (delta: Record<string, string>, reason: string | null = null) => sse({
+      const chunk = (delta: Record<string, unknown>, reason: string | null = null) => sse({
         ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason: reason }],
       });
       // Side chats can be quiet until a history poll sees text. SSE comments keep the transport open.
@@ -366,7 +397,9 @@ export async function serveChat(request: Request, run: RunChat,
       }, 8_000);
       try {
         chunk({ role: "assistant", content: "" });
-        await runText(input.prompt, operation.signal, text => { if (text) chunk({ content: text }); });
+        await runText(input.prompt, operation.signal, text => { if (text) chunk({ content: text }); }, {
+          expectsImage: input.expectsImage, onImage: url => chunk({ images: [imagePart(url)] }),
+        });
         if (!cancelled) {
           chunk({}, "stop");
           controller.enqueue(encoder.encode("data: [DONE]\n\n"));
