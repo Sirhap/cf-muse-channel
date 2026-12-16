@@ -18,6 +18,11 @@ import { MuseRpc } from "./noise";
 const MAX_ACCOUNTS = 20;
 const COOLDOWN_MS = 60_000;
 const PRIMARY_APPROVAL_RECONCILE_MS = 300_000;
+const ACCOUNT_GENERATION = "X-Muse-Internal-Generation";
+const ACCOUNT_LOOKUP_TIMEOUT_MS = 3_000;
+const ALERT_RETRY_MS = 60_000;
+
+type IsolatedAccount = { isolated: boolean; account?: string; generation?: number; deleted?: boolean };
 
 export type PoolStrategy = "failover" | "round_robin" | "lru";
 
@@ -48,6 +53,8 @@ type AccountRow = {
   fail_count: number;
   created_at: number;
   managed_channels: string | null;
+  generation: number;
+  deleting: number;
 };
 
 /** One coordinator owns the multi-account registry and each named DO owns its personal rotating Cookie. */
@@ -57,6 +64,9 @@ export class MuseCredentials extends DurableObject<Env> {
   private channelProbe?: Promise<ChannelHealthReport>;
   private schemaReady = false;
   private rrCursor = 0;
+  private readonly creating = new Map<string, number>();
+  private readonly isolatedRequests = new Set<Promise<Response>>();
+  private resetting = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -64,6 +74,7 @@ export class MuseCredentials extends DurableObject<Env> {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS approval_decisions (id TEXT PRIMARY KEY, state TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL, started INTEGER NOT NULL, finished INTEGER)");
     initializeApprovalTotals(ctx.storage);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS approval_notifications (id TEXT PRIMARY KEY, notified_at INTEGER NOT NULL)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS alert_retries (id TEXT PRIMARY KEY, text TEXT NOT NULL, due INTEGER NOT NULL, expires INTEGER)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS service_events (kind TEXT PRIMARY KEY, value TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS admin_sessions (hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS muse_accounts (id TEXT PRIMARY KEY, label TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, last_used_at INTEGER NOT NULL DEFAULT 0, cooldown_until INTEGER NOT NULL DEFAULT 0, success_count INTEGER NOT NULL DEFAULT 0, fail_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, managed_channels TEXT)");
@@ -92,6 +103,8 @@ export class MuseCredentials extends DurableObject<Env> {
       ["success_count", "INTEGER NOT NULL DEFAULT 0"],
       ["fail_count", "INTEGER NOT NULL DEFAULT 0"],
       ["managed_channels", "TEXT"],
+      ["generation", "INTEGER NOT NULL DEFAULT 0"],
+      ["deleting", "INTEGER NOT NULL DEFAULT 0"],
     ];
     for (const [col, ddl] of additions) {
       if (!cols.has(col)) {
@@ -120,9 +133,55 @@ export class MuseCredentials extends DurableObject<Env> {
     return Boolean(this.event<{ isolated?: boolean }>("isolated_account")?.isolated);
   }
 
-  private markIsolated(account?: string) {
-    const saved = this.event<{ isolated: boolean; account?: string }>("isolated_account");
-    if (!saved?.isolated || (account && !saved.account)) this.record("isolated_account", { isolated: true, account });
+  /** Drain request bodies, rotations and audit writes before replacing the account generation. */
+  private async isolatedRequest(request: Request, path: string): Promise<Response> {
+    const account = request.headers.get("X-Muse-Internal-Account") ?? undefined;
+    const generation = Number(request.headers.get(ACCOUNT_GENERATION) ?? 0);
+    const saved = this.event<IsolatedAccount>("isolated_account");
+    const current = saved?.generation ?? 0;
+    const initialize = path === "/admin/internal-init" && request.method === "POST";
+    const wipe = path === "/admin/internal-wipe" && request.method === "POST";
+    if (this.resetting || !Number.isSafeInteger(generation) || generation < current
+        || (generation > current && !initialize) || (saved?.deleted && generation === current && !wipe)) {
+      return json({ error: "account_generation_conflict" }, 409);
+    }
+    if (wipe || (initialize && generation > current)) {
+      this.resetting = true;
+      try {
+        await Promise.allSettled(this.isolatedRequests);
+        await this.controller.resetAccount(() => this.ctx.storage.transactionSync(() => {
+          for (const table of ["credential_state", "approval_decisions", "approval_notifications", "alert_retries", "service_events"]) {
+            this.ctx.storage.sql.exec(`DELETE FROM ${table}`);
+          }
+          this.record("isolated_account", { isolated: true, account, generation, deleted: wipe });
+        }));
+        return json({ ok: true, generation });
+      } finally {
+        this.resetting = false;
+      }
+    }
+    if (!saved?.isolated || (account && !saved.account)) this.record("isolated_account", { isolated: true, account, generation });
+    if (initialize) return json({ ok: true, generation });
+    const operation = this.handleIsolated(request, path);
+    this.isolatedRequests.add(operation);
+    try { return await operation; }
+    finally { this.isolatedRequests.delete(operation); }
+  }
+
+  private async handleIsolated(request: Request, path: string): Promise<Response> {
+    if (path === "/admin/internal-scheduled-renew" && request.method === "POST") {
+      const body = await request.json<{ scheduledTime?: number; cron?: string; accountLabel?: string }>().catch(
+        (): { scheduledTime?: number; cron?: string; accountLabel?: string } => ({}),
+      );
+      return json(await this.scheduledRenewal(body.scheduledTime ?? Date.now(), body.cron ?? "54 20 * * *", body.accountLabel));
+    }
+    if (path === "/admin/internal-poll-approvals" && request.method === "POST") {
+      const body = await request.json<{ source?: string; accountLabel?: string; accountId?: string }>().catch(
+        (): { source?: string; accountLabel?: string; accountId?: string } => ({}),
+      );
+      return json(await this.pollLocal(body.source ?? "durable_object_alarm", body.accountLabel, body.accountId));
+    }
+    return this.handleAccountLocal(request, path);
   }
 
   private ensurePrimaryAccountRow() {
@@ -159,11 +218,22 @@ export class MuseCredentials extends DurableObject<Env> {
 
   private hasAccount(id: string): boolean {
     if (id === PRIMARY_ACCOUNT_ID) return true;
-    return this.ctx.storage.sql.exec("SELECT 1 FROM muse_accounts WHERE id=?", id).toArray().length > 0;
+    this.ensureAccountSchema();
+    return this.ctx.storage.sql.exec("SELECT 1 FROM muse_accounts WHERE id=? AND deleting=0", id).toArray().length > 0;
   }
 
-  private forwardToAccount(accountId: string, request: Request): Promise<Response> {
+  private activeGeneration(id: string) {
+    return this.ctx.storage.sql.exec<{ generation: number }>(
+      "SELECT generation FROM muse_accounts WHERE id=? AND deleting=0", id,
+    ).toArray()[0]?.generation;
+  }
+
+  private forwardToAccount(accountId: string, request: Request, generation?: number): Promise<Response> {
+    this.ensureAccountSchema();
+    generation ??= this.activeGeneration(accountId);
+    if (generation === undefined) return Promise.resolve(json({ error: "account_not_found" }, 404));
     const headers = new Headers(request.headers);
+    headers.set(ACCOUNT_GENERATION, String(generation));
     headers.set("X-Muse-Internal-Isolated", "1");
     headers.set("X-Muse-Internal-Account", accountId);
     headers.delete("X-Muse-Account");
@@ -326,35 +396,16 @@ export class MuseCredentials extends DurableObject<Env> {
     }
 
     const now = Date.now();
-    const snapshots = await Promise.all(
-      enabledRows.map(async (row) => ({
-        row,
-        snap: await this.accountStatusSnapshot(row.id).catch((error: unknown) => {
-          if (path !== MANAGED_MUSE_SOCKET) throw error;
-          return {} as Record<string, unknown>;
-        }),
-      })),
-    );
-    let candidates = snapshots.filter(({ row, snap }) => (Boolean(snap.configured) && !snap.needs_login)
-      || (path === MANAGED_MUSE_SOCKET && this.gadgets.status(row.id).configured));
-    if (!candidates.length) {
-      // 保留冷启动时从 env.MUSE_COOKIE 自动初始化的能力
-      candidates = snapshots.filter(({ row }) => row.id === PRIMARY_ACCOUNT_ID);
-      if (!candidates.length) {
-        return json({ ok: false, error: "no_healthy_accounts_in_pool" }, 503);
-      }
-    }
-
     const strategy = this.poolStrategy();
-    const ready = candidates.filter(({ row }) => (row.cooldown_until ?? 0) <= now);
-    const cooling = candidates.filter(({ row }) => (row.cooldown_until ?? 0) > now)
-      .sort((a, b) => (a.row.cooldown_until ?? 0) - (b.row.cooldown_until ?? 0));
+    const ready = enabledRows.filter((row) => (row.cooldown_until ?? 0) <= now);
+    const cooling = enabledRows.filter((row) => (row.cooldown_until ?? 0) > now)
+      .sort((a, b) => (a.cooldown_until ?? 0) - (b.cooldown_until ?? 0));
 
     let orderedReady = ready;
     if (strategy === "failover") {
-      orderedReady = [...ready].sort((a, b) => (b.row.is_default - a.row.is_default) || (a.row.created_at - b.row.created_at));
+      orderedReady = [...ready].sort((a, b) => (b.is_default - a.is_default) || (a.created_at - b.created_at));
     } else if (strategy === "lru") {
-      orderedReady = [...ready].sort((a, b) => ((a.row.last_used_at ?? 0) - (b.row.last_used_at ?? 0)) || (a.row.created_at - b.row.created_at));
+      orderedReady = [...ready].sort((a, b) => ((a.last_used_at ?? 0) - (b.last_used_at ?? 0)) || (a.created_at - b.created_at));
     } else if (strategy === "round_robin" && ready.length > 0) {
       const offset = this.rrCursor % ready.length;
       this.rrCursor = (this.rrCursor + 1) % 1_000_000;
@@ -363,21 +414,44 @@ export class MuseCredentials extends DurableObject<Env> {
 
     const sequence = [...orderedReady, ...cooling];
     let lastResponse: Response | null = null;
-    for (let i = 0; i < sequence.length; i++) {
-      const candidate = sequence[i];
-      const attemptReq = i === sequence.length - 1 ? request : request.clone();
+    for (const [index, row] of sequence.entries()) {
+      // Never block the first healthy account on a backup's dashboard or rotation lock.
+      const snapshot = await this.poolSnapshot(row.id).catch(() => null);
+      if (!snapshot?.configured || snapshot.needs_login) {
+        if (!managed || !this.gadgets.status(row.id).configured) continue;
+      }
+      if (!this.ctx.storage.sql.exec(
+        "SELECT 1 FROM muse_accounts WHERE id=? AND generation=? AND enabled=1", row.id, row.generation,
+      ).toArray().length) continue;
+      const attempt = index === sequence.length - 1 ? request : request.clone();
       try {
-        const res = await this.dispatchAccount(candidate.row.id, attemptReq, path,
-          typeof candidate.snap.vm_id === "string" ? candidate.snap.vm_id : undefined);
-        const ok = res.status === 101 || res.ok;
-        if (!managed || !ok) this.markPoolOutcome(candidate.row.id, ok);
-        if (ok) return this.markManagedSocket(request, path, candidate.row.id, res);
-        lastResponse = res;
+        const response = await this.dispatchAccount(row.id, attempt, path,
+          typeof snapshot?.vm_id === "string" ? snapshot.vm_id : undefined);
+        const ok = response.status === 101 || response.ok;
+        if (!managed || !ok) this.markPoolOutcome(row.id, ok);
+        if (ok) return this.markManagedSocket(request, path, row.id, response);
+        lastResponse = response;
       } catch {
-        this.markPoolOutcome(candidate.row.id, false);
+        this.markPoolOutcome(row.id, false);
       }
     }
-    return lastResponse ?? json({ ok: false, error: "pool_dispatch_failed" }, 502);
+    return lastResponse ?? json({ ok: false, error: "no_healthy_accounts_in_pool" }, 503);
+  }
+
+  private async poolSnapshot(id: string) {
+    const read = async () => {
+      const response = id === PRIMARY_ACCOUNT_ID ? await this.controller.adminStatus()
+        : await this.forwardToAccount(id, new Request("https://internal/credentials/status"));
+      return response.json<{ configured?: boolean; needs_login?: boolean; vm_id?: string }>();
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([read(), new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), ACCOUNT_LOOKUP_TIMEOUT_MS);
+      })]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   private markManagedSocket(request: Request, path: string, id: string, response: Response) {
@@ -405,32 +479,8 @@ export class MuseCredentials extends DurableObject<Env> {
     if (path === MANAGED_MUSE_SOCKET && (url.hostname !== "internal" || request.method !== "GET")) {
       return json({ error: "not_found" }, 404);
     }
-    const isInternalIsolated = request.headers.get("X-Muse-Internal-Isolated") === "1";
-    if (isInternalIsolated) {
-      this.markIsolated(url.hostname === "internal" ? request.headers.get("X-Muse-Internal-Account") ?? undefined : undefined);
-      if (path === "/admin/internal-init" && request.method === "POST") {
-        return json({ ok: true });
-      }
-      if (path === "/admin/internal-wipe" && request.method === "POST") {
-        this.ctx.storage.sql.exec("DELETE FROM credential_state");
-        this.ctx.storage.sql.exec("DELETE FROM approval_decisions");
-        this.ctx.storage.sql.exec("DELETE FROM approval_notifications");
-        this.ctx.storage.sql.exec("DELETE FROM service_events");
-        return json({ ok: true });
-      }
-      if (path === "/admin/internal-scheduled-renew" && request.method === "POST") {
-        const body = await request.json<{ scheduledTime?: number; cron?: string; accountLabel?: string }>().catch(
-          (): { scheduledTime?: number; cron?: string; accountLabel?: string } => ({}),
-        );
-        return json(await this.scheduledRenewal(body.scheduledTime ?? Date.now(), body.cron ?? "54 20 * * *", body.accountLabel));
-      }
-      if (path === "/admin/internal-poll-approvals" && request.method === "POST") {
-        const body = await request.json<{ source?: string; accountLabel?: string; accountId?: string }>().catch(
-          (): { source?: string; accountLabel?: string; accountId?: string } => ({}),
-        );
-        return json(await this.pollLocal(body.source ?? "durable_object_alarm", body.accountLabel, body.accountId));
-      }
-      return this.handleAccountLocal(request, path);
+    if (request.headers.get("X-Muse-Internal-Isolated") === "1") {
+      return this.isolatedRequest(request, path);
     }
 
     if (path === "/admin/accounts") {
@@ -494,7 +544,7 @@ export class MuseCredentials extends DurableObject<Env> {
           const payload = await forwarded.json<Record<string, unknown>>().catch(() => null);
           if (payload) {
             const [renewal, approval] = await Promise.all([
-              this.serviceStatus("/renewal/scheduled-status").catch(() => null),
+              this.serviceStatus("/renewal/scheduled-status", true).catch(() => null),
               this.serviceStatus("/approvals/status").catch(() => null),
             ]);
             return json({ ...payload, renewal: renewal ?? payload.renewal, approval: approval ?? payload.approval });
@@ -512,7 +562,7 @@ export class MuseCredentials extends DurableObject<Env> {
     this.ensurePrimaryAccountRow();
     const id = requestedAccount || this.defaultAccountId();
     const sql = this.ctx.storage.sql;
-    const account = sql.exec<{ created_at: number }>("SELECT created_at FROM muse_accounts WHERE id=?", id).toArray()[0];
+    const account = sql.exec<{ created_at: number; generation: number }>("SELECT created_at,generation FROM muse_accounts WHERE id=? AND deleting=0", id).toArray()[0];
     if (!account) return json({ error: "account_not_found" }, 404);
 
     if (request.method === "GET") return json(this.gadgets.status(id));
@@ -522,6 +572,7 @@ export class MuseCredentials extends DurableObject<Env> {
       const response = await this.gadgets.exclusive(id, async () => {
         const result = await verifyGadget(credentials);
         if (!result.ok) return json(result, 502);
+        if (account.generation !== this.activeGeneration(id)) return json({ error: "account_generation_conflict" }, 409);
         const saved = this.gadgets.saveImport(id, account.created_at, credentials);
         if (saved !== "saved") return json({ error: saved }, saved === "account_not_found" ? 404 : 409);
         return json(this.gadgets.status(id));
@@ -556,12 +607,13 @@ export class MuseCredentials extends DurableObject<Env> {
        LEFT JOIN gadget_credentials gadget ON gadget.account_id=accounts.id ORDER BY accounts.created_at ASC, accounts.id ASC`,
     ).toArray();
     const accounts = await Promise.all(rows.map(async (row) => {
-      const snap = await this.accountStatusSnapshot(row.id);
+      const snap: Record<string, unknown> = row.deleting ? {} : await this.accountStatusSnapshot(row.id).catch(() => ({}));
       return {
         id: row.id,
         label: row.label,
         is_default: row.is_default === 1,
         enabled: row.enabled === 1,
+        deleting: Boolean(row.deleting),
         managed_channels: readManagedChannels(row.managed_channels),
         last_used_at: row.last_used_at || null,
         cooldown_until: (row.cooldown_until && row.cooldown_until > now) ? row.cooldown_until : null,
@@ -613,7 +665,7 @@ export class MuseCredentials extends DurableObject<Env> {
     setDefault?: boolean;
     managedChannels?: unknown;
   }): Promise<{ ok: true; id: string } | { ok: false; response: Response; error: string }> {
-    const count = this.ctx.storage.sql.exec<{ count: number }>("SELECT COUNT(*) count FROM muse_accounts").one().count;
+    const count = this.ctx.storage.sql.exec<{ count: number }>("SELECT COUNT(*) count FROM muse_accounts").one().count + this.creating.size;
     if (count >= MAX_ACCOUNTS) {
       return { ok: false, response: json({ error: "account_limit_reached" }, 409), error: "account_limit_reached" };
     }
@@ -631,7 +683,7 @@ export class MuseCredentials extends DurableObject<Env> {
     if (!/^[a-z0-9][a-z0-9_-]{1,31}$/.test(id)) {
       return { ok: false, response: json({ error: "invalid_account_id" }, 400), error: "invalid_account_id" };
     }
-    if (this.hasAccount(id)) {
+    if (this.creating.has(id) || this.ctx.storage.sql.exec("SELECT 1 FROM muse_accounts WHERE id=?", id).toArray().length) {
       return { ok: false, response: json({ error: "account_already_exists" }, 409), error: "account_already_exists" };
     }
 
@@ -641,29 +693,34 @@ export class MuseCredentials extends DurableObject<Env> {
         ? JSON.stringify(params.cookiePayload)
         : "";
 
-    if (initialCookie) {
-      const verifyRes = await this.forwardToAccount(id, new Request("https://internal/admin/cookie", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cookie: initialCookie }),
-      }));
-      if (!verifyRes.ok) {
-        return { ok: false, response: verifyRes, error: "cookie_not_saved" };
+    // The coordinator is a singleton. Reserve both ID and capacity before any await.
+    // A restart releases reservations. A durable counter fences late writes from abandoned imports.
+    const generation = (this.event<number>("account_sequence") ?? 0) + 1;
+    this.record("account_sequence", generation);
+    this.creating.set(id, generation);
+    try {
+      const init = await this.forwardToAccount(id, new Request("https://internal/admin/internal-init", { method: "POST" }), generation);
+      // A still-running older account object may acknowledge init without resetting its previous jar.
+      const initialized = init.ok ? await init.json<{ ok?: boolean; generation?: number }>().catch(() => null) : null;
+      if (!initialized?.ok || initialized.generation !== generation) {
+        return { ok: false, response: json({ error: "account_init_failed" }, 503), error: "account_init_failed" };
       }
-    } else {
-      await this.forwardToAccount(id, new Request("https://internal/admin/internal-init", { method: "POST" }));
+      if (initialCookie) {
+        const verifyRes = await this.forwardToAccount(id, new Request("https://internal/admin/cookie", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cookie: initialCookie }),
+        }), generation);
+        if (!verifyRes.ok) return { ok: false, response: verifyRes, error: "cookie_not_saved" };
+      }
+      this.ctx.storage.sql.exec(
+        "INSERT INTO muse_accounts (id,label,enabled,created_at,managed_channels,generation) VALUES (?,?,?,?,?,?)",
+        id, label, initialCookie && params.enabled !== false ? 1 : 0, Date.now(),
+        channels === undefined ? null : JSON.stringify(channels), generation,
+      );
+    } finally {
+      this.creating.delete(id);
     }
-
-    const enabled = (initialCookie && params.enabled !== false) ? 1 : 0;
-    const now = Date.now();
-    this.ctx.storage.sql.exec(
-      "INSERT INTO muse_accounts (id, label, is_default, enabled, last_used_at, cooldown_until, success_count, fail_count, created_at, managed_channels) VALUES (?,?,0,?,0,0,0,0,?,?)",
-      id,
-      label,
-      enabled,
-      now,
-      channels === undefined ? null : JSON.stringify(channels),
-    );
     if (params.setDefault === true && initialCookie) {
       this.ctx.storage.sql.exec("UPDATE muse_accounts SET is_default = CASE WHEN id=? THEN 1 ELSE 0 END, enabled = CASE WHEN id=? THEN 1 ELSE enabled END", id, id);
       await this.notifyManagedReconnect();
@@ -743,7 +800,9 @@ export class MuseCredentials extends DurableObject<Env> {
       if (!id || !this.hasAccount(id)) return json({ error: "account_not_found" }, 404);
       const nextEnabled = body.enabled === true ? 1 : 0;
       if (nextEnabled === 1) {
+        const generation = this.activeGeneration(id);
         const snap = await this.accountStatusSnapshot(id);
+        if (generation === undefined || this.activeGeneration(id) !== generation) return json({ error: "account_generation_conflict" }, 409);
         if (!snap.configured && !this.gadgets.status(id).configured) return json({ error: "account_cookie_not_configured" }, 409);
       }
       this.ctx.storage.sql.exec("UPDATE muse_accounts SET enabled=?, cooldown_until=0 WHERE id=?", nextEnabled, id);
@@ -797,8 +856,8 @@ export class MuseCredentials extends DurableObject<Env> {
         accounts_ok: accountsOk,
         per_account: results,
       };
-      this.record("scheduled_renewal", {
-        source: "cloudflare_scheduled",
+      this.record("manual_renewal", {
+        source: "manual_admin",
         scheduled_time: started,
         cron: "manual_admin",
         started_at: started,
@@ -812,7 +871,9 @@ export class MuseCredentials extends DurableObject<Env> {
     if (action === "activate") {
       const id = typeof body.id === "string" ? body.id.trim() : "";
       if (!id || !this.hasAccount(id)) return json({ error: "account_not_found" }, 404);
+      const generation = this.activeGeneration(id);
       const snap = await this.accountStatusSnapshot(id);
+      if (generation === undefined || this.activeGeneration(id) !== generation) return json({ error: "account_generation_conflict" }, 409);
       if (!snap.configured && !this.gadgets.status(id).configured) return json({ error: "account_cookie_not_configured" }, 409);
       this.ctx.storage.sql.exec("UPDATE muse_accounts SET is_default = CASE WHEN id=? THEN 1 ELSE 0 END, enabled = CASE WHEN id=? THEN 1 ELSE enabled END", id, id);
       await this.notifyManagedReconnect();
@@ -830,11 +891,21 @@ export class MuseCredentials extends DurableObject<Env> {
 
     if (action === "delete") {
       const id = typeof body.id === "string" ? body.id.trim() : "";
-      if (!id || !this.hasAccount(id)) return json({ error: "account_not_found" }, 404);
       if (id === PRIMARY_ACCOUNT_ID) return json({ error: "cannot_delete_primary_account" }, 400);
       if (this.defaultAccountId() === id) return json({ error: "cannot_delete_active_default_account" }, 409);
-      await this.forwardToAccount(id, new Request("https://internal/admin/internal-wipe", { method: "POST" })).catch(() => {});
-      this.ctx.storage.sql.exec("DELETE FROM muse_accounts WHERE id=?", id);
+      const row = this.ctx.storage.sql.exec<{ generation: number }>(
+        "UPDATE muse_accounts SET deleting=1,enabled=0,cooldown_until=0 WHERE id=? RETURNING generation", id,
+      ).toArray()[0];
+      if (!row) return json({ error: "account_not_found" }, 404);
+      const result = await this.forwardToAccount(id, new Request("https://internal/admin/internal-wipe", { method: "POST" }), row.generation)
+        .then((response) => response.ok ? response.json<{ ok?: boolean; generation?: number }>() : null)
+        .catch(() => null);
+      // Failed cleanup remains disabled and can be retried even after a coordinator restart.
+      if (!result?.ok || result.generation !== row.generation) {
+        await this.notifyManagedReconnect();
+        return json({ error: "account_cleanup_failed" }, 503);
+      }
+      this.ctx.storage.sql.exec("DELETE FROM muse_accounts WHERE id=? AND generation=? AND deleting=1", id, row.generation);
       await this.notifyManagedReconnect();
       return this.listAccounts();
     }
@@ -881,20 +952,24 @@ export class MuseCredentials extends DurableObject<Env> {
     if (!response.ok) return response;
     const [credentials, renewal, approval] = await Promise.all([
       response.json<Record<string, unknown>>(),
-      this.serviceStatus("/renewal/scheduled-status").catch(() => null),
+      this.serviceStatus("/renewal/scheduled-status", true).catch(() => null),
       this.serviceStatus("/approvals/status").catch(() => null),
     ]);
     return json({ ...credentials, renewal, approval });
   }
 
-  private async serviceStatus(path: string) {
+  private async serviceStatus(path: string, dashboard = false) {
     const kind = path === "/approvals/status" ? "approval_poll" : "scheduled_renewal";
     const latest = this.event<Record<string, unknown>>(kind);
     if (kind === "scheduled_renewal") {
+      // Legacy versions stored manual runs in this same key. Never publish them as Cron evidence.
+      const scheduled = latest?.cron === "manual_admin" ? null : latest;
+      const manual = dashboard ? this.event<Record<string, unknown>>("manual_renewal") : null;
+      const last = manual && Number(manual.completed_at) >= Number(scheduled?.completed_at ?? 0) ? manual : scheduled;
       return {
-        trigger: "cloudflare_cron",
+        trigger: last?.cron === "manual_admin" ? "manual_admin" : "cloudflare_cron",
         daily_cron_utc: "54 20 * * *",
-        last_event: latest,
+        last_event: last,
       };
     }
     const localSummary = this.ctx.storage.sql.exec<{ state: string; count: number }>(
@@ -934,33 +1009,51 @@ export class MuseCredentials extends DurableObject<Env> {
       await this.ctx.storage.setAlarm(Date.now() + 10000);
     }
   }
-  /** 通过托管渠道发送低噪音一次性告警（审批待办 / Cookie 失效），失败不阻断凭证主流程。 */
-  private async pushAlert(id: string, text: string) {
-    if (this.env.MANAGED_CHANNELS_ENABLED !== "true" || !this.env.MOBILE) return;
+  /** Retry only a known routing rejection, never a transport failure or an ambiguous delivery receipt. */
+  private async pushAlert(id: string, text: string, first: boolean, expires: number | null = null) {
     try {
-      if (id.length > 128) {
-        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id));
-        id = "alert-" + Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      const sql = this.ctx.storage.sql;
+      if (!first) {
+        const retry = sql.exec<{ text: string }>(
+          "DELETE FROM alert_retries WHERE id=? AND due<=? RETURNING text", id, Date.now(),
+        ).toArray()[0];
+        if (!retry) return;
+        text = retry.text;
       }
-      await this.env.MOBILE.getByName("channels").fetch(new Request("https://internal/managed/push", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id, channel: "auto", text }),
-      }));
-    } catch { /* 告警通道异常不得影响凭证与审批主逻辑 */ }
+      if (expires !== null && expires <= Date.now()) return;
+      if (this.env.MANAGED_CHANNELS_ENABLED === "true" && this.env.MOBILE) {
+        let pushId = id;
+        if (id.length > 128) {
+          const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id));
+          pushId = "alert-" + Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+        }
+        const response = await this.env.MOBILE.getByName("channels").fetch(new Request("https://internal/managed/push", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: pushId, channel: "auto", text }),
+        }));
+        if (response.status !== 403 && response.status !== 409) {
+          await response.body?.cancel();
+          return;
+        }
+        const result = await response.json<{ error?: string }>();
+        if (!["no_push_channel_available", "channel_not_enabled", "recipient_not_allowed", "weixin_context_unavailable"].includes(result.error ?? "")) return;
+      }
+      sql.exec("INSERT OR REPLACE INTO alert_retries VALUES (?,?,?,?)", id, text, Date.now() + ALERT_RETRY_MS, expires);
+    } catch { /* Unknown receipt: keep the claim. Alerts must not disrupt the caller. */ }
   }
 
   private async checkCookieExpiryAlert(accountLabel?: string) {
     const state = await this.controller.publicCookieState().catch(() => "unverified");
-    const alerted = this.event<{ at: number }>("cookie_expired_alert");
+    const alerted = this.event<{ id?: string }>("cookie_expired_alert");
     if (state === "needs_login") {
-      if (!alerted) {
-        const at = Date.now();
-        this.record("cookie_expired_alert", { at });
-        const suffix = accountLabel ? `（账号：${accountLabel}）` : "";
-        await this.pushAlert("cookie-expired-" + at, `⚠️ Muse Cookie 已过期（401）${suffix}，请登录管理台 /admin 重新导入新 Cookie。`);
-      }
+      if (alerted && !alerted.id) return; // Previously claimed by a version without retry tracking.
+      const id = alerted?.id ?? "cookie-expired-" + crypto.randomUUID();
+      if (!alerted) this.record("cookie_expired_alert", { at: Date.now(), id });
+      const suffix = accountLabel ? `（账号：${accountLabel}）` : "";
+      await this.pushAlert(id, `⚠️ Muse Cookie 已过期（401）${suffix}，请登录管理台 /admin 重新导入新 Cookie。`, !alerted);
     } else if (state === "healthy" && alerted) {
+      if (alerted.id) this.ctx.storage.sql.exec("DELETE FROM alert_retries WHERE id=?", alerted.id);
       this.ctx.storage.sql.exec("DELETE FROM service_events WHERE kind='cookie_expired_alert'");
     }
   }
@@ -970,8 +1063,9 @@ export class MuseCredentials extends DurableObject<Env> {
     const isolated = this.isIsolated();
     if (isolated || cron === "manual_admin") {
       const result = await this.controller.refresh();
-      this.record("scheduled_renewal", {
-        source: "cloudflare_scheduled",
+      const manual = cron === "manual_admin";
+      this.record(manual ? "manual_renewal" : "scheduled_renewal", {
+        source: manual ? "manual_admin" : "cloudflare_scheduled",
         scheduled_time: scheduledTime,
         cron,
         started_at: started,
@@ -1244,17 +1338,17 @@ export class MuseCredentials extends DurableObject<Env> {
         const now = Date.now();
         this.ctx.storage.sql.exec("DELETE FROM approval_notifications WHERE notified_at < ?", now - 7 * 24 * 3600 * 1000);
         const labelSuffix = accountLabel ? `\n账号：${accountLabel}` : "";
-        const commandAccount = isolated ? accountId : PRIMARY_ACCOUNT_ID;
+        this.ctx.storage.sql.exec("DELETE FROM alert_retries WHERE expires<=?", now);
+        const commandAccount = isolated ? accountId ?? account : PRIMARY_ACCOUNT_ID;
         for (const item of heldItems) {
           const inserted = this.ctx.storage.sql.exec(
             "INSERT OR IGNORE INTO approval_notifications VALUES (?,?) RETURNING id", item.id, now,
           ).toArray().length === 1;
-          if (!inserted) continue;
-          const remainMin = Math.max(1, Math.round((item.expiresAt - now) / 60_000));
+          const expires = new Date(item.expiresAt).toISOString();
           const command = commandAccount ? `\n授权成员可在私聊发送：/approve ${commandAccount} ${item.id}` : "";
           const pushId = isolated && commandAccount ? `approval:${commandAccount}:${item.id}` : `approval-${item.id}`;
           await this.pushAlert(pushId,
-            `⚠️ Muse 有待人工确认的外网访问审批${labelSuffix}\n目标：${item.method} ${item.host}:${item.port} (${item.scheme})\n剩余约 ${remainMin} 分钟过期，未匹配自动放行规则。可在管理界面放行一次。${command}`);
+            `⚠️ Muse 有待人工确认的外网访问审批${labelSuffix}\n目标：${item.method} ${item.host}:${item.port} (${item.scheme})\n到期时间：${expires}，未匹配自动放行规则。可在管理界面放行一次。${command}`, inserted, item.expiresAt);
         }
       }
       await this.checkCookieExpiryAlert(accountLabel);

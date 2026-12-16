@@ -332,7 +332,7 @@ describe("出站媒体发送与微信 context_token 失效/缺失自动企微兜
         raw: async (p: string, _s?: number, _m?: string, h?: Record<string, string>) => {
           const m = /^bytes=(\d+)-(\d+)$/.exec(h?.range ?? "")!;
           const key = p.replace(/^\/media\/raw\//, "");
-          return { status: 206, body: files[key].slice(Number(m[1]), Number(m[2]) + 1) };
+          return { status: 206, headers: new Headers({ "Content-Range": `bytes ${m[1]}-${m[2]}/${files[key].length}` }), body: files[key].slice(Number(m[1]), Number(m[2]) + 1) };
         },
       } as unknown as MuseRpc;
       const relay = new OutboxRelay(store, (op) => op(fakeRpc, { account: "primary-account", vm: "fixture-vm" }), (op) => state.storage.transactionSync(op), (c, a, ch, g) => native.latestRoute(c, a, ch, g));
@@ -602,4 +602,50 @@ describe("MuseCredentials 非白名单审批提醒与 Cookie 过期告警去重"
     const list3 = await delRes.json() as { accounts: Array<{ id: string }> };
     expect(list3.accounts.some((a) => a.id === "muse-backup")).toBe(false);
   });
+});
+
+it("stages all inbound images while keeping the full UTF-8 chat request within the inline budget", async () => {
+  await runInDurableObject(env.MOBILE.getByName("combined-inline-media"), async (_, state) => {
+    const store = new ManagedStore(state.storage.sql);
+    const files = new Set<string>();
+    const sent: {items: {type: string; text?: string}[]}[] = [];
+    const client = {
+      call: async (path: string, _service: number, _method: string, body: { path: string }) => {
+        if (path === "/session/start") return { session_id: "media-session" };
+        if (path === "/fs/write") files.add(body.path);
+        return {};
+      },
+      open: async (_path: string, _service: number, _method: string, body: typeof sent[number]) => { sent.push(body); return 1; },
+    } as unknown as MuseRpc;
+    const native = new NativeConversations(store, op => op(client, { account: "primary-account", vm: "vm" }),
+      op => state.storage.transactionSync(op), vi.fn(), async () => ["primary-account"]);
+    const key = "00112233445566778899aabbccddeeff";
+    const image = { kind: "image" as const, channel: "weixin" as const, aesKey: key, aesKeyHex: true,
+      url: "https://novac2c.cdn.weixin.qq.com/c2c/download?encrypted_query_param=test" };
+    const bytes = new Uint8Array(850_000);
+    bytes.set([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
+    const ct = aes128EcbEncrypt(bytes, hexToBytes(key));
+    vi.stubGlobal("fetch", async () => new Response(ct));
+    const message = { channel: "weixin" as const, account: "wx", chat: "alice", sender: "alice", group: false, context: "ctx" };
+    await native.forward(store.ingest({ ...message, id: "pair", text: "看看", media: [image, image] })!);
+    expect(files.size).toBe(2);
+    expect(sent[0].items.map(item => item.type)).toEqual(["text", "image"]);
+    for (const file of files) expect(sent[0].items[0].text).toContain(file);
+    await native.forward(store.ingest({ ...message, id: "large-text", text: "图".repeat(330_000), media: [image] })!);
+    expect(sent[1].items.map(item => item.type)).toEqual(["text"]);
+    expect(files.size).toBe(3);
+    for (const body of sent) expect(new TextEncoder().encode(JSON.stringify(body)).length).toBeLessThanOrEqual(2 * 1024 * 1024);
+  });
+});
+
+it("keeps AES-ECB block boundaries and validates every padding byte after scratch-buffer reuse", () => {
+  const key = hexToBytes("00112233445566778899aabbccddeeff");
+  for (const n of [0, 1, 15, 16, 17, 511, 8192]) {
+    const data = Uint8Array.from({ length: n }, (_, i) => i % 251);
+    const cipher = aes128EcbEncrypt(data, key);
+    expect(aes128EcbDecrypt(cipher, key)).toEqual(data);
+    expect(() => aes128EcbDecrypt(cipher.subarray(1), key)).toThrow("invalid_aes_ciphertext");
+  }
+  const bad = aes128EcbEncrypt(Uint8Array.of(...new Uint8Array(15), 2), key);
+  expect(() => aes128EcbDecrypt(bad.subarray(0, 16), key)).toThrow("invalid_pkcs7_padding");
 });

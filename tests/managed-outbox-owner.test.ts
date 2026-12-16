@@ -20,7 +20,7 @@ it("does not replay unchanged outbox rows after connecting to a smaller VM", asy
       }),
       raw: async (_path: string, _service: number, _method: string, headers: Record<string, string>) => {
         const match = /^bytes=(\d+)-(\d+)$/.exec(headers.range)!;
-        return { status: 206, body: new TextEncoder().encode(current).slice(Number(match[1]), Number(match[2]) + 1) };
+        return { status: 206, headers: new Headers({ "Content-Range": `bytes ${match[1]}-${match[2]}/${current.length}` }), body: new TextEncoder().encode(current).slice(Number(match[1]), Number(match[2]) + 1) };
       },
     } as unknown as MuseRpc;
     const relay = new OutboxRelay(store, op => op(client, { account: "primary-account", vm: current === other ? "vm-b" : "vm-a" }), op => state.storage.transactionSync(op), () => null);
@@ -51,7 +51,7 @@ it("pauses an unaudited legacy offset and adopts only a complete boundary on the
         call: async () => ({ entries: [{ kind: "file", path: outboxPath("wecom"), size: file.length }] }),
         raw: async (_path: string, _service: number, _method: string, headers: Record<string, string>) => {
           const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(headers.range)!;
-          return { status: 206, body: file.slice(Number(start), Number(end) + 1) };
+          return { status: 206, headers: new Headers({ "Content-Range": `bytes ${start}-${end}/${file.length}` }), body: file.slice(Number(start), Number(end) + 1) };
         },
       } as unknown as MuseRpc, owner);
     };
@@ -117,7 +117,7 @@ it("resumes the primary outbox in a new channel runtime and records both gateway
       raw: async (path: string, _service: number, _method: string, headers: Record<string, string>) => {
         const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(headers.range)!;
         const data = new TextEncoder().encode(files[path.slice("/media/raw/".length)]);
-        return { status: 206, body: data.slice(Number(start), Number(end) + 1) };
+        return { status: 206, headers: new Headers({ "Content-Range": `bytes ${start}-${end}/${data.length}` }), body: data.slice(Number(start), Number(end) + 1) };
       },
     } as unknown as MuseRpc;
     function runtime() {

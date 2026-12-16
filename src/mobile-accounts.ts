@@ -105,6 +105,12 @@ if (signedIn) mobileConsole(byId("accounts-shell"), ({ root, main, page, el, act
       status.append(controls.health,el("small","",tags.join(" · ") || "未分配渠道"));
       const actions = el("div","m-quick");
       const quick = (button) => action(button.textContent,()=>button.click());
+      if (acc.deleting && controls.remove) {
+        actions.append(quick(controls.remove));
+        card.append(top, status, actions);
+        cards.append(card);
+        return;
+      }
       if (!controls.probe || acc.needs_login) actions.append(quick(controls.cookie));
       if (controls.probe) actions.append(quick(controls.probe));
       if (controls.renew && !acc.needs_login) actions.append(quick(controls.renew));

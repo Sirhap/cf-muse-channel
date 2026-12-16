@@ -13,7 +13,8 @@
     "deploy:fast": ".venv/bin/python scripts/deploy.py",
     "test:python": ".venv/bin/python -m unittest discover -s tests -p \"test_*.py\"",
     "test:restart": "node --test tests/runtime-restart.test.mjs",
-    "test:all": "npm run check && npm test && npm run test:python && npm run test:restart"
+    "test:console": "node --test tests/console.test.mjs tests/credential-popup.test.mjs",
+    "test:all": "npm run check && npm test && npm run test:python && npm run test:console && node --test tests/account-concurrency.test.mjs && npm run test:restart"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.18.0",

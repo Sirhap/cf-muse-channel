@@ -443,15 +443,6 @@ async function refreshAll() {
   const errors = [];
   try {
     try {
-      current.cookies = await fetchMuseCookies();
-      if (current.cookies.length === 0) {
-        errors.push('未检测到 muse.ai 的 Cookie，请先登录 https://muse.ai');
-      }
-    } catch (err) {
-      errors.push(`读取 Cookie 失败：${err.message}`);
-    }
-
-    try {
       const tokenObj = await fetchMuseTokenResilient();
       current.tokenObj = tokenObj;
       current.vmId = tokenObj.vm_id || '';
@@ -460,6 +451,16 @@ async function refreshAll() {
       }
     } catch (err) {
       errors.push(`拉取 Token/vm_id 提示：${err.message}`);
+    }
+
+    // Even a failed token exchange may have rotated cookies via Set-Cookie.
+    try {
+      current.cookies = await fetchMuseCookies();
+      if (current.cookies.length === 0) {
+        errors.push('未检测到 muse.ai 的 Cookie，请先登录 https://muse.ai');
+      }
+    } catch (err) {
+      errors.push(`读取 Cookie 失败：${err.message}`);
     }
 
     if (current.cookies.length || current.tokenObj || current.vmId) current.exportedAt = new Date().toISOString();

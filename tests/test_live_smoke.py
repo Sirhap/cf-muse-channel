@@ -19,7 +19,8 @@ KEY = "test-key-with-more-than-thirty-two-characters"
 def response(method, url, headers, **kwargs):
     path = urlsplit(url).path
     status = 200
-    body = {"ok": True, "configured": True, "needs_login": False,
+    body = {"ok": True, "configured": True, "needs_login": False, "vm_id": "fixture",
+            "last_imported_at": None, "last_checked_at": 1000, "last_error": None,
             "last_verified_at": 1000, "last_rotated_at": 1000}
     if path == "/health":
         body = {"ok": True, "service": "cf-muse-channel"}
@@ -86,6 +87,22 @@ class LiveRunnerTests(unittest.TestCase):
             self.assertEqual(code, 1)
             chat.assert_not_called()
             self.assertNotIn("do-not-print", output + report.read_text())
+
+    def test_unexpected_status_fields_or_failed_renewal_skip_dependent_checks(self):
+        for endpoint in ("/credentials/status", "/credentials/refresh"):
+            def unexpected(*args, **kwargs):
+                result = response(*args, **kwargs)
+                if args[1].endswith(endpoint) and result.status_code == 200:
+                    result.json.return_value["cookie"] = "do-not-print"
+                return result
+            gateway = Mock()
+            gateway.return_value.call_json.return_value = {"sessions": []}
+            with self.subTest(endpoint=endpoint), tempfile.TemporaryDirectory() as folder:
+                code, report, _, output = self.run_smoke(folder, "--renew", request=unexpected, gateway=gateway)
+                self.assertEqual(code, 1)
+                self.assertNotIn("do-not-print", output + report.read_text())
+                self.assertNotIn("read back", output)
+                self.assertEqual(len([c for c in json.loads(report.read_text())["checks"] if not c["passed"]]), 1)
 
     def test_explicit_chat_sends_one_marker_and_recovers_only_by_reading(self):
         marker = "CF_SMOKE_" + "a" * 12

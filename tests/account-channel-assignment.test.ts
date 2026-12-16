@@ -11,7 +11,9 @@ const accountsUrl = "https://internal/admin/accounts";
 const json = (payload: unknown) => ({ method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json" } });
 const accountEnv = () => ({
   ...env,
-  CREDENTIALS: { getByName: () => ({ fetch: async () => Response.json({ ok: true, configured: false }) }) },
+  CREDENTIALS: { getByName: () => ({ fetch: async (request: Request) => Response.json({
+    ok: true, configured: false, generation: Number(request.headers.get("X-Muse-Internal-Generation")),
+  }) }) },
 }) as unknown as Env;
 type Account = { id: string; managed_channels: string[] };
 type AccountList = { accounts: Account[] };

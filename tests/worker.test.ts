@@ -178,3 +178,20 @@ describe("authenticated Muse relay", () => {
     socket.close(1000, "Test complete");
   });
 });
+
+it("keeps internal account routing and generation headers off both public dispatch paths", async () => {
+  const adminKey = "local-only-admin-test-key";
+  const internal = ["X-Muse-Internal-Account", "X-Muse-Internal-Isolated", "X-Muse-Internal-Generation"];
+  for (const path of ["/ws", "/admin/cookie"]) {
+    const input = request(path, "GET", {
+      "X-Muse-Account": "selected", Upgrade: "websocket",
+      Authorization: "Bearer " + (path === "/ws" ? key : adminKey),
+      ...Object.fromEntries(internal.map(name => [name, "1"])),
+    });
+    const dispatch = vi.fn(async (_r: Request) => new Response());
+    await handleRequest(input, { ...bindings, MUSE_ADMIN_KEY: adminKey }, dispatch);
+    const forwarded = dispatch.mock.calls[0][0];
+    expect(forwarded.headers.get("X-Muse-Account")).toBe("selected");
+    expect(internal.some(name => forwarded.headers.has(name))).toBe(false);
+  }
+});

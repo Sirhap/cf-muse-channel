@@ -121,13 +121,13 @@ export function managedPage(local = false, bot?: { slot: string }, entry: "chann
     <section class="panel editor section-block" aria-labelledby="push-title">
       <div class="panel-heading">
         <h2 id="push-title">主动消息推送 / 渠道测试台</h2>
-        <p>${scope ? "向此机器人的白名单会话发送测试消息，不会转到其他机器人。" : "向已认证的白名单会话主动推送通知或测试沙盒媒体回发（支持微信优先、无令牌自动企微兜底）。"}</p>
+        <p>${scope ? "向此机器人的白名单会话发送测试消息，不会转到其他机器人。" : "向已认证的白名单会话主动推送通知或测试沙盒媒体回发（未指定收件人时优先最近活跃渠道）。"}</p>
       </div>
       <form id="push-form" autocomplete="off">
         <div class="inline-fields">
           <label>推送渠道策略
             <select name="channel">
-              <option value="auto">自动优选（微信优先 · 企微自动兜底）</option>
+              <option value="auto">自动选择最近活跃渠道</option>
               <option value="weixin">仅微信（需已有近期对话 context_token）</option>
               <option value="wecom">仅企业微信（支持随时主动推送）</option>
             </select>
@@ -136,7 +136,7 @@ export function managedPage(local = false, bot?: { slot: string }, entry: "chann
             <input name="chat" maxlength="512" placeholder="留空自动选择；同一 ID 在两个渠道存在时需指定渠道">
           </label>
         </div>
-        <label>消息内容（支持独占一行的 <code>[[FILE:workspace/...]]</code> 沙盒文件指令）
+        <label>消息内容（发送附件请指定目标会话 ID，独占一行输入 <code>[[FILE:workspace/...]]</code>。文件来自该会话当前绑定的虚机）
           <textarea name="text" required maxlength="16000" placeholder="输入要主动发送到手机微信/企业微信的消息正文…"></textarea>
         </label>
         <div class="actions">
@@ -205,6 +205,8 @@ const apiPath = (action) => apiBase + "/" + action;
 let latestStatus = null;
 let mobileChannelStatus = null;
 const dirtyForms = { weixin: false, wecom: false };
+const formRevision = { weixin: 0, wecom: 0 };
+let refreshRevision = 0;
 const secretMaskTimers = { weixin: null, wecom: null };
 const MASKED_SENTINEL = "••••••••••••••••";
 const EYE_OPEN_SVG = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
@@ -430,12 +432,14 @@ function renderStatus(d) {
 }
 
 async function refresh(forceDefaults = false) {
+  const revision = ++refreshRevision;
   try {
     const r = await fetch(apiPath("status"), { cache: "no-store", credentials: "same-origin",
       headers: { [${JSON.stringify(ADMIN_EDITOR_HEADER)}]: "1" } });
     if (r.status === 401) { location.assign("/admin/login"); return; }
     if (!r.ok) { showBanner(byId("ops-feedback"), "状态读取失败（HTTP " + r.status + "）", "warning"); return; }
     const statusData = await r.json();
+    if (revision !== refreshRevision) return;
     renderStatus(statusData);
     mobileChannelStatus?.();
     if (statusData.editor_configs) renderChannelDefaults(statusData.editor_configs);
@@ -558,12 +562,15 @@ for (const form of document.querySelectorAll("form[data-channel]")) {
     });
   }
   for (const el of form.querySelectorAll("input, textarea")) {
-    el.addEventListener("input", () => { dirtyForms[ch] = true; });
-    el.addEventListener("change", () => { dirtyForms[ch] = true; });
+    const edited = () => { dirtyForms[ch] = true; formRevision[ch]++; };
+    el.addEventListener("input", edited);
+    el.addEventListener("change", edited);
   }
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
+    const revision = formRevision[ch];
     const button = form.querySelector("button[type=submit]");
+    if (button.disabled) return;
     const output = form.querySelector("output");
     button.disabled = true;
     try {
@@ -595,7 +602,10 @@ for (const form of document.querySelectorAll("form[data-channel]")) {
         : saveErrors[responseBody.error] || (r.status === 409 ? "存在正在处理的任务或当前实例未开放托管，请等任务完成后再替换密钥。"
         : "配置保存失败，请检查输入格式，并确认审批人员都在允许的发送者名单内。");
       showBanner(output, msg, r.ok ? "good" : "warning");
-      if (r.ok) {
+      if (r.ok && revision !== formRevision[ch]) {
+        showBanner(output, "上次提交已保存，当前改动尚未保存。");
+        await refresh();
+      } else if (r.ok) {
         dirtyForms[ch] = false;
         setSecretMaskUI(ch, false);
         form.elements.secret.value = MASKED_SENTINEL;
@@ -654,18 +664,28 @@ byId("conn-btn").addEventListener("click", async () => {
 });
 
 const pushForm = byId("push-form");
+let pushRevision = 0;
+// Rechecking the same unconfirmed request must not enqueue it twice.
+const uncertainPushes = new Map();
+const editPush = () => { pushRevision++; };
+pushForm.addEventListener("input", editPush);
+pushForm.addEventListener("change", editPush);
 pushForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const btn = pushForm.querySelector("button[type=submit]");
   const out = byId("push-feedback");
   const text = pushForm.elements.text.value.trim();
-  if (!text) return;
+  if (!text || btn.disabled) return;
+  const revision = pushRevision;
+  const payload = { channel: pushForm.elements.channel.value, text };
+  const chat = pushForm.elements.chat.value.trim();
+  if (chat) payload.chat = chat;
+  const intent = JSON.stringify(payload);
+  payload.id = uncertainPushes.get(intent) || crypto.randomUUID();
+  uncertainPushes.set(intent, payload.id);
   btn.disabled = true;
   showBanner(out, "正在提交主动推送任务…");
   try {
-    const payload = { channel: pushForm.elements.channel.value, text };
-    const chat = pushForm.elements.chat.value.trim();
-    if (chat) payload.chat = chat;
     const r = await fetch(apiPath("push"), {
       method: "POST", credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -673,21 +693,41 @@ pushForm.addEventListener("submit", async (e) => {
     });
     if (r.status === 401) { location.assign("/admin/login"); return; }
     const d = await r.json();
-    if (r.ok && d.ok) {
-      showBanner(out, "推送已入队：任务 #" + d.task_id + " → 渠道 [" + (labels[d.channel] ?? d.channel) + "] · 目标会话 [" + d.chat + "]（状态：" + (phases[d.outbound_state] ?? d.outbound_state) + "）", "good");
-      pushForm.elements.text.value = "";
+    const state = d.delivery_state;
+    const target = d.chat || chat;
+    const receipt = "任务 #" + d.task_id + " · " + (labels[d.channel] || "自动选择")
+      + (target ? " · 目标会话 " + target : "");
+    if (state === "unknown") {
+      showBanner(out, receipt + " · 投递结果待核对，请先确认收件情况，避免重复发送。", "warning");
+    } else if (state === "cancelled") {
+      uncertainPushes.delete(intent);
+      showBanner(out, receipt + " · 投递已取消，请核对收件人授权。", "warning");
+    } else if (r.ok && d.ok) {
+      uncertainPushes.delete(intent);
+      showBanner(out, receipt + " · " + (phases[state] || "已入队"), "good");
+      if (revision === pushRevision) pushForm.elements.text.value = "";
       setTimeout(() => void refresh(), 800);
     } else {
-      showBanner(out, d.error === "explicit_channel_required" ? "此收件人 ID 在两个渠道都存在，请明确选择微信或企业微信。" : "推送未成功：" + (d.error ?? ("HTTP " + r.status)), "warning");
+      const messages = {
+        explicit_channel_required: "此收件人 ID 在两个渠道都存在，请明确选择微信或企业微信。",
+        file_owner_unresolved: "该会话还未绑定虚机，请先在对应渠道发起对话。",
+        file_recipient_required: "发送附件需要指定目标会话 ID。",
+        invalid_push_files: "请检查文件路径，每行一个 workspace 文件，最多 6 个。",
+        recipient_not_allowed: "目标会话未获授权，请检查白名单。",
+      };
+      if (r.status < 500) uncertainPushes.delete(intent);
+      showBanner(out, messages[d.error] || (r.status >= 500 ? "推送结果待核对，请先查看投递记录。"
+        : "推送未成功（HTTP " + r.status + "）。"), "warning");
     }
   } catch {
-    showBanner(out, "推送请求异常，请刷新状态确认是否已入队。", "warning");
+    showBanner(out, "未收到推送回执，请先核对投递记录。再次提交相同内容会复用原请求编号。", "warning");
   } finally {
     btn.disabled = false;
   }
 });
 
 byId("push-clear").addEventListener("click", () => {
+  editPush();
   pushForm.elements.text.value = "";
   showBanner(byId("push-feedback"), "");
   pushForm.elements.text.focus();

@@ -90,6 +90,7 @@ class GatewayDeadlineTests(unittest.TestCase):
     def setUp(self):
         self.gateway = probe.RelayGateway.__new__(probe.RelayGateway)
         self.gateway.ws = Mock()
+        self.gateway._request_lock = threading.Lock()
         self.gateway._recv_lock = threading.Lock()
         self.gateway._chunks = {}
         self.gateway.noise = Mock()
@@ -98,11 +99,18 @@ class GatewayDeadlineTests(unittest.TestCase):
     def test_quiet_transport_receives_remaining_rpc_timeout(self):
         self.gateway._open = Mock(return_value=1)
         self.gateway.ws.recv.side_effect = TimeoutError("fixture quiet socket")
-        with patch.object(probe.time, "monotonic", side_effect=[10.0, 10.0, 10.1, 10.25]):
+        with patch.object(probe.time, "monotonic", side_effect=[10.0, 10.0, 10.0, 10.1, 10.25]):
             with self.assertRaisesRegex(TimeoutError, "response body incomplete"):
                 self.gateway.request("sessions.list", timeout=1)
         self.gateway.ws.recv.assert_called_once_with(timeout=0.75)
         self.assertFalse(self.gateway._recv_lock.locked())
+        self.assertFalse(self.gateway._request_lock.locked())
+
+    def test_timed_out_queued_rpc_never_sends(self):
+        self.gateway._open = Mock()
+        with self.gateway._request_lock, self.assertRaises(TimeoutError):
+            self.gateway.request("sessions.list", timeout=0.01)
+        self.gateway._open.assert_not_called()
 
     def test_deadline_spans_all_noise_fragments(self):
         inner = probe.ServiceFrame(stream_id=42).SerializeToString()

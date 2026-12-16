@@ -6,15 +6,16 @@ import { json } from "../http";
 import { APPROVAL_AFTER_HEADER, APPROVAL_COMMAND, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_LIST,
   unwrapRecord, validApprovalId, type HeldApproval } from "../approval-policy";
 import { MuseRpc } from "../noise";
-import { ManagedStore, type Task, type Outbound } from "./store";
+import { initializeManagedTotals, managedTotals, resetSafety } from "./totals";
+import { conversationId, ManagedStore, type Task, type Outbound } from "./store";
 import { isMissingMuseSession, NativeConversations } from "./native";
 import { OutboxRelay } from "./outbox";
 import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER, MUSE_EXCLUDED_ACCOUNTS_HEADER, MUSE_GADGET_HEADER, MUSE_MANAGED_CHANNEL_HEADER,
   MUSE_VM_HEADER, MuseOwnerUnavailable, PRIMARY_ACCOUNT_ID, museOwnerKey,
   type MuseOwner, type MuseTarget, type MuseTransport } from "./muse-owner";
-import { readSandboxFile, uploadWecomMedia, uploadWeixinMedia } from "./media";
+import { extractOutboundFiles, readSandboxFile, uploadWecomMedia, uploadWeixinMedia } from "./media";
 import { channelReply } from "./reply";
-import { assertPlatformSuccess, boundedJson, failureCode, object, string, validConfig, WEIXIN_ORIGIN, wecomFallbackTarget, wecomMessage, weixinCall, weixinMessages, type Channel, type ChannelConfig, type FallbackOrigin, type Incoming } from "./protocol";
+import { assertPlatformSuccess, boundedJson, failureCode, object, PlatformRejection, string, validConfig, WEIXIN_ORIGIN, wecomFallbackTarget, wecomMessage, weixinCall, weixinMessages, type Channel, type ChannelConfig, type FallbackOrigin, type Incoming } from "./protocol";
 
 // Used by both authenticated Admin reads. Never serialize full configuration.
 function editorConfig(cfg: ChannelConfig | null) {
@@ -63,6 +64,7 @@ export class ManagedChannels extends DurableObject<Env> {
   private pendingFullScan = false;
   private lastWecomPing = 0;
   private lastOutboxSync = 0;
+  private outboxSource?: { connection: MuseConnection; expires: number };
   private eventRevision = 0;
   private pumping?: Promise<void>;
   private delivering?: Promise<void>;
@@ -78,6 +80,7 @@ export class ManagedChannels extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.store = new ManagedStore(ctx.storage.sql);
+    initializeManagedTotals(ctx.storage);
     this.slot = this.store.get<string>("managed-bot-scope") ?? null;
     this.native = new NativeConversations(this.store, (operation, target, excluded, channel) => this.rpc(operation, target, excluded, channel),
       (operation) => ctx.storage.transactionSync(operation),
@@ -86,7 +89,12 @@ export class ManagedChannels extends DurableObject<Env> {
       (receipt) => ctx.waitUntil(receipt.then((produced) => { if (produced) return this.pump(false); }).catch(() => {})));
     this.outbox = new OutboxRelay(this.store, (operation, target) => this.rpc(operation, target),
       (operation) => ctx.storage.transactionSync(operation),
-      (channel, account, chat, group) => this.native.latestRoute(channel, account, chat, group));
+      (channel, account, chat, group, allowed) => this.native.latestRoute(channel, account, chat, group, allowed),
+      () => {
+        const source = this.outboxSource;
+        return source && source.expires > Date.now() && source.connection.client.alive
+          && this.muse.get(museOwnerKey(source.connection.owner)) === source.connection ? source.connection.owner : undefined;
+      });
     // A worker may have died after sending. Such tasks always require reconciliation.
     ctx.storage.sql.exec("UPDATE tasks SET state='unknown' WHERE state='submitting'");
     this.native.turns.recoverInterrupted();
@@ -257,8 +265,8 @@ export class ManagedChannels extends DurableObject<Env> {
       return json({
         ...(request.headers.get(ADMIN_EDITOR_HEADER) === "1" ? {
           editor_configs: { weixin: editorConfig(configurations.weixin), wecom: editorConfig(configurations.wecom) },
-        } : {}),
-        runtime_version: "managed-20261124-wecom-upload-retry",
+        } : { reset_safety: resetSafety(this.ctx.storage.sql) }),
+        runtime_version: "managed-20261216",
         mode: "native",
         last_alarm_at: this.store.get("last_alarm_at"),
         next_alarm_at: await this.ctx.storage.getAlarm(),
@@ -273,8 +281,8 @@ export class ManagedChannels extends DurableObject<Env> {
             ...this.health[channel],
           }];
         })),
-        tasks: this.ctx.storage.sql.exec("SELECT state,COUNT(*) count FROM tasks GROUP BY state").toArray(),
-        outbound: this.ctx.storage.sql.exec("SELECT state,COUNT(*) count FROM outbound GROUP BY state").toArray(),
+        tasks: managedTotals(this.ctx.storage.sql, "tasks").toArray(),
+        outbound: managedTotals(this.ctx.storage.sql, "outbound").toArray(),
         pending: this.ctx.storage.sql.exec("SELECT id,state,created_at FROM tasks WHERE state IN ('queued','submitting','running','unknown') ORDER BY id LIMIT 20").toArray(),
         recent: this.ctx.storage.sql.exec<{ id: number; state: string; channel: string; message_id: string; created_at: number }>(
           "SELECT id,state,json_extract(route,'$.channel') channel,message_id,created_at FROM tasks ORDER BY id DESC LIMIT 10").toArray()
@@ -464,6 +472,7 @@ export class ManagedChannels extends DurableObject<Env> {
       || (rawChannel === "weixin" && rawGroup === true)) {
       return json({ error: "invalid_push_payload" }, 400);
     }
+    const admin = new URL(request.url).pathname === "/admin/managed/push";
     const pushId = rawId || crypto.randomUUID();
     const identity = "push:" + pushId;
     const intent = JSON.stringify([rawChannel, rawChat ?? null, rawGroup ?? null, text]);
@@ -483,9 +492,26 @@ export class ManagedChannels extends DurableObject<Env> {
       }
       const resolved = this.resolvePushRoute(rawChannel as Channel | "auto", pushId, text, rawChat, rawGroup as boolean | undefined);
       if ("error" in resolved) return resolved;
+      // Only the admin form may read from a sandbox. Never infer its owner from the pool or a past /new.
+      const markers = admin ? text.split(/\r?\n/).filter(line => line.trimStart().startsWith("[[FILE:")) : [];
+      const content = markers.length ? extractOutboundFiles(text) : { text, files: [] };
+      let owner: MuseOwner | undefined;
+      if (markers.length) {
+        if (content.files.length !== markers.length || content.files.some(path => /[%?#\\]/.test(path))) {
+          return { error: "invalid_push_files", status: 400 } as const;
+        }
+        if (!rawChat) return { error: "file_recipient_required", status: 400 } as const;
+        const binding = this.ctx.storage.sql.exec<{ account: string | null; vm: string | null }>(
+          `SELECT n.muse_account AS account, n.muse_vm AS vm FROM conversations c
+            JOIN native_sessions n ON n.conversation=c.id AND n.generation=c.generation
+            WHERE c.id=?`, conversationId(resolved.route)).toArray()[0];
+        if (!binding?.account || !binding.vm) return { error: "file_owner_unresolved", status: 409 } as const;
+        owner = { account: binding.account, vm: binding.vm };
+      }
       const created = this.store.ingest(resolved.route);
       if (!created) return { error: "idempotency_key_conflict", status: 409 } as const;
-      this.store.complete(created, channelReply(text));
+      this.store.complete(created, content.text ? channelReply(content.text) : "");
+      if (owner) this.store.setOutboundFiles(created.id, content.files, owner);
       this.store.set("push-intent:" + created.id, intent);
       return { route: resolved.route, taskId: created.id, deduplicated: false } as const;
     });
@@ -500,13 +526,14 @@ export class ManagedChannels extends DurableObject<Env> {
       : undefined;
     const deliveryState = outbound?.state ?? "pending";
     return json({
-      ok: deliveryState !== "unknown",
+      ok: deliveryState !== "unknown" && deliveryState !== "cancelled",
       id: pushId,
       task_id: taskId,
       channel: route.channel,
+      ...(admin ? { chat: route.chat } : {}),
       deduplicated,
       delivery_state: deliveryState,
-    }, deliveryState === "unknown" ? 502 : 200);
+    }, deliveryState === "unknown" ? 502 : deliveryState === "cancelled" ? 409 : 200);
   }
 
   /** 解析主动推送目标渠道与合法路由；严格遵守白名单，微信自动复用最新 context_token。 */
@@ -517,21 +544,23 @@ export class ManagedChannels extends DurableObject<Env> {
     chat?: string,
     group?: boolean,
   ): { route: Incoming } | { error: string; status: number } {
-    const pick = (channel: Channel): { route: Incoming } | { error: string; status: number } => {
+    const pick = (channel: Channel): { route: Incoming; lastInput: number } | { error: string; status: number } => {
       const config = this.config(channel);
       if (!config?.enabled) return { error: "channel_not_enabled", status: 409 };
       if (channel === "weixin" && group === true) return { error: "invalid_push_payload", status: 400 };
       const requestedGroup = group ?? (chat === undefined ? undefined : false);
-      const recent = this.native.latestRoute(channel, config.account, chat, requestedGroup);
-      if (requestedGroup === true ? !recent : chat !== undefined && !config.allowedSenders.includes(chat)) {
-        return { error: "recipient_not_allowed", status: 403 };
-      }
+      const input = this.native.latestInbound(channel, config.account, chat, requestedGroup, config.allowedSenders);
+      const recent = input?.route;
       const targetChat = chat ?? recent?.chat ?? config.allowedSenders[0];
       const targetGroup = requestedGroup ?? (recent ? Boolean(recent.group) : false);
-      const targetSender = recent?.sender ?? config.allowedSenders[0];
+      if (targetGroup ? !recent || channel !== "wecom" : !config.allowedSenders.includes(targetChat)) {
+        return { error: "recipient_not_allowed", status: 403 };
+      }
+      const targetSender = recent?.sender ?? targetChat;
       const context = channel === "weixin" ? (recent?.context ?? "") : "";
       if (channel === "weixin" && !context) return { error: "weixin_context_unavailable", status: 409 };
       return {
+        lastInput: input?.id ?? 0,
         route: {
           id: "push:" + pushId,
           channel,
@@ -560,19 +589,14 @@ export class ManagedChannels extends DurableObject<Env> {
     if (wx?.enabled) candidates.push("weixin");
     if (wc?.enabled) candidates.push("wecom");
     if (!candidates.length) return { error: "no_push_channel_available", status: 409 };
-    // 若两渠道均启用，优先有最新活跃会话路由的一方，否则回退到不依赖 context_token 的企微。
-    if (candidates.length === 2) {
-      const latest = this.ctx.storage.sql.exec<{ channel: string }>(
-        "SELECT json_extract(route,'$.channel') channel FROM native_sessions ORDER BY last_checked DESC LIMIT 1").toArray()[0]?.channel;
-      if (latest === "wecom") candidates.reverse();
-    }
+    let best: { route: Incoming; lastInput: number } | undefined;
     let lastError: { error: string; status: number } = { error: "no_push_channel_available", status: 409 };
     for (const channel of candidates) {
       const result = pick(channel);
-      if ("route" in result) return result;
-      lastError = result;
+      if ("error" in result) lastError = result;
+      else if (!best || result.lastInput > best.lastInput) best = result;
     }
-    return lastError;
+    return best ?? lastError;
   }
 
   private requestMuseSocket(warm: boolean,
@@ -662,6 +686,7 @@ export class ManagedChannels extends DurableObject<Env> {
 
   private closeMuse() {
     this.museEpoch++;
+    this.outboxSource = undefined;
     for (const { client } of this.muse.values()) client.close();
     this.muse.clear();
     this.museConnecting.clear();
@@ -743,14 +768,19 @@ export class ManagedChannels extends DurableObject<Env> {
     }
     const key = museOwnerKey(conn.owner);
     const previous = this.muse.get(key);
-    if (previous?.client.alive) {
-      conn.client.close();
-      return previous;
+    const current = previous?.client.alive ? previous : conn;
+    if (current === previous) conn.client.close();
+    else {
+      previous?.client.close();
+      this.muse.set(key, conn);
+      if (conn.approvalEvents && !this.slot) this.followApprovals(conn.client);
     }
-    previous?.client.close();
-    this.muse.set(key, conn);
-    if (conn.approvalEvents && !this.slot) this.followApprovals(conn.client);
-    return conn;
+    if (current.owner.account === PRIMARY_ACCOUNT_ID) {
+      // A historical session pinned to an old VM cannot establish the current primary.
+      if (target && !("vm" in target)) this.outboxSource = { connection: current, expires: Date.now() + 120_000 };
+      else if (this.outboxSource?.connection !== current) this.outboxSource = undefined;
+    }
+    return current;
   }
 
   /** Only session creation uses the pool. Other operations reuse an exact account connection. */
@@ -834,13 +864,14 @@ export class ManagedChannels extends DurableObject<Env> {
       }
       this.ctx.waitUntil(this.polling);
     }
-    if (wecom?.enabled && (!this.wecomReady || this.wecom?.readyState !== WebSocket.OPEN || Date.now() - this.lastWecomPing >= 25_000)) {
+    if (wecom?.enabled && !this.wecomDeferred()
+        && (!this.wecomReady || this.wecom?.readyState !== WebSocket.OPEN || Date.now() - this.lastWecomPing >= 25_000)) {
       try {
         await this.ensureWecom(wecom);
         assertPlatformSuccess(await this.frame({ cmd: "ping", headers: { req_id: crypto.randomUUID() } }));
         this.lastWecomPing = Date.now();
         this.healthResult("wecom");
-      } catch (error) { this.healthResult("wecom", failureCode(error)); this.closeWecom(); }
+      } catch (error) { this.closeWecom(); this.deferWecom(failureCode(error)); }
     }
     await this.pump(true);
   }
@@ -894,6 +925,21 @@ export class ManagedChannels extends DurableObject<Env> {
     }
   }
 
+  private wecomDeferred() {
+    return (this.store.get<number>("wecom-retry-at") ?? 0) > Date.now();
+  }
+
+  private deferWecom(code: string) {
+    this.healthResult("wecom", code);
+    this.store.set("wecom-retry-at", Date.now() + 15_000);
+  }
+
+  private async prepareWecomDelivery(config: ChannelConfig) {
+    if (this.wecomDeferred()) return false;
+    try { await this.ensureWecom(config); return true; }
+    catch { this.deferWecom("gateway_connect_failed"); return false; }
+  }
+
   private async ensureWecom(config: ChannelConfig) {
     if (this.wecomStarting) return this.wecomStarting;
     if (this.wecomReady && this.wecom?.readyState === WebSocket.OPEN) return;
@@ -926,7 +972,7 @@ export class ManagedChannels extends DurableObject<Env> {
         if (pending) { pending.resolve(frame); return; }
         const current = this.config("wecom");
         if (!current?.enabled || current.account !== config.account || current.secret !== config.secret) return;
-        const message = wecomMessage(frame, config);
+        const message = wecomMessage(frame, current);
         if (message) {
           this.ctx.storage.transactionSync(() => this.ingest(message));
           this.ctx.waitUntil(this.pump());
@@ -1288,31 +1334,38 @@ export class ManagedChannels extends DurableObject<Env> {
 
   private async deliverPending() {
     let fallbackCreated = false;
-    const rows = this.ctx.storage.sql.exec<Outbound>(`SELECT o.* FROM outbound o
-      JOIN config c ON c.channel=json_extract(o.route,'$.channel') AND json_extract(c.value,'$.enabled')=1
-        AND json_extract(c.value,'$.account')=json_extract(o.route,'$.account')
+    // Reserve half the batch for each enabled transport. A broken socket backs off as a unit.
+    const channels = (["weixin", "wecom"] as const).filter((channel) =>
+      this.config(channel)?.enabled && (channel !== "wecom" || !this.wecomDeferred()));
+    const rows = channels.flatMap((channel) => this.ctx.storage.sql.exec<Outbound>(`SELECT o.* FROM outbound o
       LEFT JOIN metadata m ON m.key='outbound-error:' || o.id
-      WHERE o.state='pending' AND COALESCE(json_extract(m.value,'$.retry_after'),0)<=? ORDER BY o.id LIMIT 10`, Date.now()).toArray();
+      WHERE o.state='pending' AND json_extract(o.route,'$.channel')=? AND json_extract(o.route,'$.account')=?
+        AND COALESCE(json_extract(m.value,'$.retry_after'),0)<=? ORDER BY o.id LIMIT ?`,
+      channel, this.config(channel)!.account, Date.now(), 10 / channels.length).toArray());
     for (const row of rows) {
       const route = JSON.parse(row.route) as Incoming;
       const config = this.config(route.channel);
       if (!config?.enabled || config.account !== route.account) continue;
       const task = this.store.task(row.task_id);
       const fallback = route.channel === "wecom" && /^(?:fallback:(?:push|outbox):|outbox:wx-fallback:)/.test(task.message_id);
-      const fallbackAllowed = () => {
-        if (!fallback) return true;
-        const origin = this.store.get<FallbackOrigin>("wecom-fallback-origin:" + task.id);
-        const current = this.config("wecom");
-        if (origin && !route.group && current?.account === route.account
-            && wecomFallbackTarget(this.config("weixin"), current, origin) === route.chat) return true;
-        // Never send legacy or revoked fallbacks without a verifiable recipient binding.
+      const deliveryAllowed = () => {
+        const current = this.config(route.channel);
+        if (!current?.enabled || current.account !== route.account) return false;
+        const recipientAllowed = route.group
+          ? route.channel === "wecom" && current.allowedSenders.includes(route.sender)
+            && this.native.latestRoute("wecom", route.account, route.chat, true, [route.sender]) !== null
+          : current.allowedSenders.includes(route.chat);
+        const origin = fallback && this.store.get<FallbackOrigin>("wecom-fallback-origin:" + task.id);
+        if (recipientAllowed && (!fallback || (origin && !route.group
+            && wecomFallbackTarget(this.config("weixin"), current, origin) === route.chat))) return true;
+        const code = fallback ? "fallback_recipient_unverified" : "recipient_not_allowed";
         this.ctx.storage.transactionSync(() => {
-          this.store.set("outbound-error:" + row.id, { code: "fallback_recipient_unverified", at: Date.now() });
+          this.store.set("outbound-error:" + row.id, { code, at: Date.now() });
           this.ctx.storage.sql.exec("UPDATE outbound SET state='cancelled' WHERE id=?", row.id);
         });
         return false;
       };
-      if (!fallbackAllowed()) continue;
+      if (!deliveryAllowed()) continue;
       const files = this.store.get<string[]>("outbound-files:" + row.task_id) ?? [];
       // Each chunk has its own persisted send boundary. Ambiguous chunks are never replayed.
       const parts = this.store.get<number>("outbound-part:" + row.id) ?? 0;
@@ -1323,11 +1376,8 @@ export class ManagedChannels extends DurableObject<Env> {
 
       let failed = false;
       for (let i = parts; i < chunks.length; i++) {
-        if (route.channel === "wecom") {
-          try { await this.ensureWecom(config); }
-          catch { this.healthResult("wecom", "gateway_connect_failed"); failed = true; break; }
-        }
-        if (!fallbackAllowed()) { failed = true; break; }
+        if (route.channel === "wecom" && !await this.prepareWecomDelivery(config)) { failed = true; break; }
+        if (!deliveryAllowed()) { failed = true; break; }
         this.ctx.storage.sql.exec("UPDATE outbound SET state='sending' WHERE id=?", row.id);
         try {
           await this.sendTextBubble(route, config, "cf-" + identity + "-" + i, chunks[i]);
@@ -1341,7 +1391,7 @@ export class ManagedChannels extends DurableObject<Env> {
           this.store.set("outbound-error:" + row.id, { code, at: Date.now() });
           this.ctx.storage.sql.exec("UPDATE outbound SET state='unknown' WHERE id=?", row.id);
           // 仅在首片被腾讯明确业务拒收（确定未送达）时触发企微兜底，绝不对超时不确定的发送重放。
-          if (route.channel === "weixin" && i === 0 && code.startsWith("platform_rejected_")) {
+          if (route.channel === "weixin" && i === 0 && error instanceof PlatformRejection) {
             if (this.queueWecomFallback(row, files)) fallbackCreated = true;
           }
           failed = true;
@@ -1351,10 +1401,7 @@ export class ManagedChannels extends DurableObject<Env> {
       if (failed) continue;
 
       attachments: for (let f = filePart; f < files.length; f++) {
-        if (route.channel === "wecom") {
-          try { await this.ensureWecom(config); }
-          catch { this.healthResult("wecom", "gateway_connect_failed"); break; }
-        }
+        if (route.channel === "wecom" && !await this.prepareWecomDelivery(config)) break;
         const sandboxPath = files[f];
         let payload: { bytes: Uint8Array; fileName: string };
         try {
@@ -1375,7 +1422,7 @@ export class ManagedChannels extends DurableObject<Env> {
           const reason = error instanceof Error && error.message === "media_too_large"
             ? `附件 ${sandboxPath.split("/").pop()} 超过 CF 托管 6MB 单文件上限，已保留在沙箱：/home/hatch/${sandboxPath}`
             : `附件 ${sandboxPath.split("/").pop()} 暂时无法读取（/home/hatch/${sandboxPath}）`;
-          if (!fallbackAllowed()) break attachments;
+          if (!deliveryAllowed()) break attachments;
           this.ctx.storage.sql.exec("UPDATE outbound SET state='sending' WHERE id=?", row.id);
           try {
             await this.sendTextBubble(route, config, "cf-" + identity + "-fn-" + f, reason);
@@ -1416,7 +1463,7 @@ export class ManagedChannels extends DurableObject<Env> {
             break attachments;
           }
 
-          if (!fallbackAllowed()) break attachments;
+          if (!deliveryAllowed()) break attachments;
           this.ctx.storage.sql.exec("UPDATE outbound SET state='sending' WHERE id=?", row.id);
           try {
             if (route.channel === "weixin") {
@@ -1442,7 +1489,7 @@ export class ManagedChannels extends DurableObject<Env> {
             }
             this.store.set("outbound-error:" + row.id, { code, at: Date.now() });
             this.ctx.storage.sql.exec("UPDATE outbound SET state='unknown' WHERE id=?", row.id);
-            if (route.channel === "weixin" && f === 0 && chunks.length === 0 && code.startsWith("platform_rejected_")) {
+            if (route.channel === "weixin" && f === 0 && chunks.length === 0 && error instanceof PlatformRejection) {
               if (this.queueWecomFallback(row, files)) fallbackCreated = true;
             }
             break attachments;

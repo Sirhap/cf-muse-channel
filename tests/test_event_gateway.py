@@ -109,3 +109,25 @@ class EventGatewayTests(unittest.TestCase):
         self.client._read_frame.assert_not_called()
         connection.close.assert_called_once()
         self.gateway._subscription = None
+
+    def test_large_batch_is_bounded_per_record_and_keeps_the_final_partial_line(self):
+        self.gateway._session = "sid"
+        for chunks, expected in [
+            ([b"abc\n\ndef\ng", b"hi"], [b"abc", b"def", b"ghi"]),
+            ([b"abc", b"d\nok\n"], []),
+            ([b"ok\nabcd\n"], [b"ok"]),
+        ]:
+            with self.subTest(chunks=chunks), patch.object(events, "MAX_RECORD_BYTES", 3):
+                self.gateway._stopped.clear()
+                self.gateway._record = Mock()
+                connection = Mock()
+                connection._open.return_value = 3
+                connection._read_frame.side_effect = [
+                    SimpleNamespace(stream_id=3, WhichOneof=lambda _: "body_chunk",
+                                    body_chunk=SimpleNamespace(data=data, end_body=i == len(chunks) - 1))
+                    for i, data in enumerate(chunks)
+                ]
+                connection.close.side_effect = self.gateway._stopped.set
+                self.gateway._factory = Mock(return_value=connection)
+                self.gateway._observe("sid")
+                self.assertEqual([call.args[0] for call in self.gateway._record.call_args_list], expected)

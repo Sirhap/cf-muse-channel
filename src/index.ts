@@ -5,6 +5,10 @@ import { authorized, json, relayKeyForHost, type RelayKeyBindings } from "./http
 export { ManagedChannels } from "./managed/runtime";
 export { MuseCredentials } from "./credentials";
 
+const INTERNAL_HEADERS = [
+  BOT_SCOPE_HEADER, "X-Muse-Internal-Isolated", "X-Muse-Internal-Account", "X-Muse-Internal-Generation",
+];
+
 const MUSE_ORIGIN = "https://muse.ai";
 const GATEWAY_ORIGIN = "https://hatch.metaaivm.com";
 const ALARM_WATCHDOG_CRON = "*/5 * * * *";
@@ -37,6 +41,11 @@ export async function handleRequest(request: Request, env: Env & RelayKeyBinding
     return json({ ok: true, service: "cf-muse-channel", version: "1.0.0" });
   }
   if (url.search) return json({ error: "query_parameters_not_supported" }, 400);
+  // Only trusted DO-to-DO calls may set an account generation or bot scope.
+  if (INTERNAL_HEADERS.some((name) => request.headers.has(name))) {
+    request = new Request(request);
+    for (const name of INTERNAL_HEADERS) request.headers.delete(name);
+  }
   if (isAdminRoute(url.pathname)) {
     try { return await handleAdminRoute(request, env, dispatch, sessions); }
     catch { return json({ error: "credential_service_unavailable" }, 503); }
@@ -72,8 +81,6 @@ export default {
     return handleRequest(request, env, async (forwarded) => {
       const url = new URL(forwarded.url);
       const path = url.pathname;
-      const clean = forwarded.headers.has(BOT_SCOPE_HEADER) ? new Request(forwarded) : forwarded;
-      if (clean !== forwarded) clean.headers.delete(BOT_SCOPE_HEADER);
       if (path === MANAGED_BOTS_PATH) {
         return json({ bots: await env.MOBILE.getByName("channels").listManagedBots() });
       }
@@ -83,14 +90,14 @@ export default {
         // Same canonical path during a rolling deployment; scope is already
         // persisted on older active bot objects.
         url.pathname = "/admin/managed/" + bot.action;
-        const scoped = new Request(url, clean);
+        const scoped = new Request(url, forwarded);
         scoped.headers.set(BOT_SCOPE_HEADER, bot.slot);
         return stub.fetch(scoped);
       }
-      if (path === "/admin/managed/probe-native") return env.MOBILE.getByName("native-verification").fetch(clean);
+      if (path === "/admin/managed/probe-native") return env.MOBILE.getByName("native-verification").fetch(forwarded);
       const managed = path.startsWith("/admin/managed/") || path === "/managed/push" || env.MANAGED_CHANNELS_ENABLED === "true"
         && ["/channel-health", "/admin/channels"].includes(path);
-      return managed ? env.MOBILE.getByName("channels").fetch(clean) : coordinator.fetch(clean);
+      return managed ? env.MOBILE.getByName("channels").fetch(forwarded) : coordinator.fetch(forwarded);
     }, coordinator);
   },
   async scheduled(event: ScheduledController, env: Env): Promise<void> {

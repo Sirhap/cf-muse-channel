@@ -1,5 +1,5 @@
 import { x25519 } from '@noble/curves/ed25519';
-import { bytesField as b, numberField as n, fields, getBytes, getNumber, join, utf8 } from './wire';
+import { bytesField as b, bytesPrefix, numberField as n, fields, getBytes, getNumber, join, utf8 } from './wire';
 
 const EMPTY: Uint8Array = new Uint8Array();
 const MAX_SOCKET_QUEUE = 1024;
@@ -233,19 +233,24 @@ export class MuseRpc {
   ): Promise<number> {
     const work = this.sendSerial.then(async () => {
       if (this.closedError) throw this.closedError;
-      let request = join(b(1, method), b(2, path), b(3, join(b(1, 'x-request-id'), b(2, crypto.randomUUID()))), n(5, 1));
-      if (headers) {
-        for (const [key, value] of Object.entries(headers)) {
-          request = join(request, b(3, join(b(1, key), b(2, value))));
-        }
-      }
-      if (body !== undefined) request = join(request, b(3, join(b(1, 'content-type'), b(2, 'application/json'))), b(4, JSON.stringify(body)));
-      const frame = join(n(1, stream), b(2, request));
-      const envelope = join(n(1, service), b(2, frame));
-      const total = Math.max(1, Math.ceil(envelope.length / NOISE_SEND_CHUNK));
+      const header = (name: string, value: string) => b(3, join(b(1, name), b(2, value)));
+      const head = [b(1, method), b(2, path), header('x-request-id', crypto.randomUUID()), n(5, 1)];
+      for (const [key, value] of Object.entries(headers ?? {})) head.push(header(key, value));
+      const payload = body === undefined ? EMPTY : utf8.encode(JSON.stringify(body));
+      if (body !== undefined) head.push(header('content-type', 'application/json'), bytesPrefix(4, payload.length));
+
+      // Compute the nested lengths inside out. Keep the large body separate until encryption.
+      const requestHead = join(...head);
+      const frameHead = join(n(1, stream), bytesPrefix(2, requestHead.length + payload.length), requestHead);
+      const prefix = join(n(1, service), bytesPrefix(2, frameHead.length + payload.length), frameHead);
+      const length = prefix.length + payload.length;
+      const total = Math.ceil(length / NOISE_SEND_CHUNK);
       for (let index = 0; index < total; index++) {
-        const slice = envelope.subarray(index * NOISE_SEND_CHUNK, Math.min(envelope.length, (index + 1) * NOISE_SEND_CHUNK));
-        const transport = join(n(1, BigInt(stream)), n(2, index), n(3, total), b(4, slice));
+        const start = index * NOISE_SEND_CHUNK;
+        const end = Math.min(length, start + NOISE_SEND_CHUNK);
+        const transport = join(n(1, stream), n(2, index), n(3, total), bytesPrefix(4, end - start),
+          prefix.subarray(start, end),
+          payload.subarray(Math.max(0, start - prefix.length), Math.max(0, end - prefix.length)));
         this.frames.socket.send(owned(await this.noise.encrypt(transport)));
       }
       return stream;

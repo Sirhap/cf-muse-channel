@@ -74,6 +74,15 @@ export class CookieController {
     this.cachedVmId = undefined;
   }
 
+  /** Remove an isolated account only after all queued credential rotations have finished. */
+  resetAccount(clearStorage: () => void): Promise<void> {
+    return this.exclusive(async () => {
+      clearStorage();
+      this.clearAuthCaches();
+      this.cachedSeed = undefined;
+    });
+  }
+
   private persist(state: CredentialState): void {
     try {
       this.store.save(state);
@@ -192,7 +201,8 @@ export class CookieController {
     persistedVmId?: string,
   ): Promise<{ url: URL; vmId: string; accessToken: string }> {
     const envVmId = this.isIsolated() ? "" : (this.env.MUSE_VM_ID ?? "");
-    let vmId = envVmId || persistedVmId || (this.cachedVmId?.seed === seed ? this.cachedVmId.id : "");
+    // A replacement jar shares the slot seed, but may belong to a different VM.
+    let vmId = envVmId || persistedVmId || (allowAccessCache && this.cachedVmId?.seed === seed ? this.cachedVmId.id : "");
     let fromCache = Boolean(vmId && !envVmId);
     if (!vmId) {
       const info = await authJson("/api/session", session);

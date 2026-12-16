@@ -98,6 +98,10 @@ for (let i = 0; i < 256; i++) INV_SBOX[SBOX[i]] = i;
 const RCON = [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
 function xtime(x: number): number { return ((x << 1) ^ (x & 0x80 ? 0x1b : 0)) & 0xff; }
+// InvMixColumns uses only four constant coefficients. Compute the 1 KiB of products once.
+const [MUL9, MUL11, MUL13, MUL14] = [9, 11, 13, 14].map((factor) =>
+  Uint8Array.from({ length: 256 }, (_, byte) => mul(byte, factor)));
+
 function mul(a: number, b: number): number {
   let p = 0;
   for (let i = 0; i < 8; i++) {
@@ -129,8 +133,7 @@ function expandAes128Key(key: Uint8Array): Uint8Array {
   return rk;
 }
 
-function encryptBlock(inp: Uint8Array, inpOff: number, out: Uint8Array, outOff: number, rk: Uint8Array) {
-  const s = new Uint8Array(16);
+function encryptBlock(inp: Uint8Array, inpOff: number, out: Uint8Array, outOff: number, rk: Uint8Array, s: Uint8Array) {
   for (let i = 0; i < 16; i++) s[i] = inp[inpOff + i] ^ rk[i];
   for (let round = 1; round <= 10; round++) {
     for (let i = 0; i < 16; i++) s[i] = SBOX[s[i]];
@@ -154,8 +157,7 @@ function encryptBlock(inp: Uint8Array, inpOff: number, out: Uint8Array, outOff: 
   out.set(s, outOff);
 }
 
-function decryptBlock(inp: Uint8Array, inpOff: number, out: Uint8Array, outOff: number, rk: Uint8Array) {
-  const s = new Uint8Array(16);
+function decryptBlock(inp: Uint8Array, inpOff: number, out: Uint8Array, outOff: number, rk: Uint8Array, s: Uint8Array) {
   for (let i = 0; i < 16; i++) s[i] = inp[inpOff + i] ^ rk[160 + i];
   for (let round = 9; round >= 0; round--) {
     // InvShiftRows
@@ -168,10 +170,10 @@ function decryptBlock(inp: Uint8Array, inpOff: number, out: Uint8Array, outOff: 
     if (round > 0) {
       for (let c = 0; c < 16; c += 4) {
         const a0 = s[c], a1 = s[c + 1], a2 = s[c + 2], a3 = s[c + 3];
-        s[c] = mul(a0, 14) ^ mul(a1, 11) ^ mul(a2, 13) ^ mul(a3, 9);
-        s[c + 1] = mul(a0, 9) ^ mul(a1, 14) ^ mul(a2, 11) ^ mul(a3, 13);
-        s[c + 2] = mul(a0, 13) ^ mul(a1, 9) ^ mul(a2, 14) ^ mul(a3, 11);
-        s[c + 3] = mul(a0, 11) ^ mul(a1, 13) ^ mul(a2, 9) ^ mul(a3, 14);
+        s[c] = MUL14[a0] ^ MUL11[a1] ^ MUL13[a2] ^ MUL9[a3];
+        s[c + 1] = MUL9[a0] ^ MUL14[a1] ^ MUL11[a2] ^ MUL13[a3];
+        s[c + 2] = MUL13[a0] ^ MUL9[a1] ^ MUL14[a2] ^ MUL11[a3];
+        s[c + 3] = MUL11[a0] ^ MUL13[a1] ^ MUL9[a2] ^ MUL14[a3];
       }
     }
   }
@@ -180,20 +182,22 @@ function decryptBlock(inp: Uint8Array, inpOff: number, out: Uint8Array, outOff: 
 
 export function aes128EcbEncrypt(plain: Uint8Array, key: Uint8Array): Uint8Array {
   const rk = expandAes128Key(key);
+  const scratch = new Uint8Array(16);
   const pad = 16 - (plain.length % 16);
   const padded = new Uint8Array(plain.length + pad);
   padded.set(plain, 0);
   padded.fill(pad, plain.length);
   const out = new Uint8Array(padded.length);
-  for (let i = 0; i < padded.length; i += 16) encryptBlock(padded, i, out, i, rk);
+  for (let i = 0; i < padded.length; i += 16) encryptBlock(padded, i, out, i, rk, scratch);
   return out;
 }
 
 export function aes128EcbDecrypt(ciphertext: Uint8Array, key: Uint8Array): Uint8Array {
   if (!ciphertext.length || ciphertext.length % 16 !== 0) throw new Error("invalid_aes_ciphertext");
   const rk = expandAes128Key(key);
+  const scratch = new Uint8Array(16);
   const plain = new Uint8Array(ciphertext.length);
-  for (let i = 0; i < ciphertext.length; i += 16) decryptBlock(ciphertext, i, plain, i, rk);
+  for (let i = 0; i < ciphertext.length; i += 16) decryptBlock(ciphertext, i, plain, i, rk, scratch);
   const pad = plain[plain.length - 1];
   if (pad < 1 || pad > 16 || pad > plain.length) throw new Error("invalid_pkcs7_padding");
   for (let i = plain.length - pad; i < plain.length; i++) {

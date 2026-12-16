@@ -167,7 +167,7 @@ mobileConsole(byId("managed-shell"), ({ root, main, page, el, action, row, glyph
   const originalLabel = document.createDocumentFragment();
   while (description.firstChild !== message) originalLabel.append(description.firstChild);
   const shortLabel = document.createTextNode("消息内容");
-  const fileHint = el("small","m-hint","可用 [[FILE:workspace/...]] 单独一行发送文件。");
+  const fileHint = el("small","m-hint","发送文件请指定已有对话的会话 ID，单独一行填写 [[FILE:workspace/...]]。");
   description.prepend(shortLabel);
   description.after(fileHint);
   undo.push(()=>{
@@ -182,7 +182,7 @@ mobileConsole(byId("managed-shell"), ({ root, main, page, el, action, row, glyph
   const options = Array.from(select.options).filter(option=>!option.hidden);
   function selectMode() {
     options.forEach((option,i)=>picker.children[i].setAttribute("aria-pressed",String(option.selected)));
-    help.textContent = select.value === "auto" ? "优先使用微信，无法发送时尝试企业微信。" : select.selectedOptions[0].textContent;
+    help.textContent = select.value === "auto" ? "留空时优先选择最近活跃的渠道。" : select.selectedOptions[0].textContent;
     hint.hidden = select.value !== "auto";
   }
   for (const option of options) {

@@ -21,6 +21,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,7 @@ VERSION_ID_RE = re.compile(r"Current Version ID:\s*([0-9a-fA-F-]{36})")
 UPLOADED_RE = re.compile(r"Uploaded\s+.+?\(([\d.]+\s*sec)\)")
 DEPLOYED_TRIGGERS_RE = re.compile(r"Deployed\s+.+?\s+triggers\s*\(([\d.]+\s*sec)\)")
 BEARER_REDACT_RE = re.compile(r"(Bearer\s+)[^\s\"',;]+", re.IGNORECASE)
+BOT_SLOT_RE = re.compile(r"(weixin|wecom)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -283,24 +285,30 @@ def resolve_wrangler_command(root: Path = ROOT) -> list[str]:
     return ["npx", "wrangler"]
 
 
-def _terminate_process(proc: subprocess.Popen[str]) -> None:
-    """优雅终止子进程，超时未退则强制 kill。"""
-    if proc.poll() is not None:
-        return
-    try:
-        proc.terminate()
-    except OSError:
-        return
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return
-        time.sleep(0.05)
-    if proc.poll() is None:
+def _finish_process(proc: subprocess.Popen[str], reader: threading.Thread) -> None:
+    """Reap our isolated process group, even if a wrapper exited before its children."""
+    deadline = time.monotonic() + 0.8
+    for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
-            proc.kill()
-        except OSError:
-            pass
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        if sig == signal.SIGTERM:
+            grace = time.monotonic() + 0.3
+            while time.monotonic() < grace:
+                proc.poll()
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.02)
+    try:
+        proc.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        pass
+    # A detached descendant can still own a pipe writer. Only the daemon
+    # reader closes stdout, so the caller never waits on its buffered read.
+    reader.join(timeout=max(0, deadline - time.monotonic()))
 
 
 def deploy_target(
@@ -354,6 +362,7 @@ def deploy_target(
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            start_new_session=True,
         )
     except Exception as exc:
         if temp_outdir:
@@ -370,10 +379,9 @@ def deploy_target(
     def _reader() -> None:
         assert proc.stdout is not None
         try:
-            for raw_line in proc.stdout:
-                line_queue.put(raw_line.rstrip("\r\n"))
-        except Exception:
-            pass
+            with proc.stdout:
+                for raw_line in proc.stdout:
+                    line_queue.put(raw_line.rstrip("\r\n"))
         finally:
             line_queue.put(None)
 
@@ -415,31 +423,21 @@ def deploy_target(
 
             now = time.monotonic()
             rc = proc.poll()
-            if rc is not None and (eof_seen or line_queue.empty()):
+            if rc is not None and eof_seen:
                 break
 
             if completion_seen_at is not None and (now - completion_seen_at) >= exit_grace_sec:
-                if proc.poll() is None:
-                    terminated_hanging = True
-                    _terminate_process(proc)
+                terminated_hanging = proc.poll() is None
                 break
 
             if (now - started) >= timeout_sec:
                 timed_out = True
-                _terminate_process(proc)
                 break
 
             time.sleep(0.04)
     finally:
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except Exception:
-                pass
-        try:
-            proc.wait(timeout=1.0)
-        except Exception:
-            pass
+        if not eof_seen or proc.poll() is None:
+            _finish_process(proc, reader_thread)
         if temp_outdir:
             shutil.rmtree(temp_outdir, ignore_errors=True)
 
@@ -638,6 +636,15 @@ def check_managed_safe_for_reset(status_body: Mapping[str, Any], mode: str = "se
             return False, "not_isolated_and_idle"
         return True, "idle_ok"
 
+    # A submitted input remains in tasks after its native turn settles.
+    # Older objects cannot establish that distinction from grouped counts.
+    if any(isinstance(t, dict) and t.get("state") == "submitted" for t in tasks):
+        safety = status_body.get("reset_safety")
+        count = safety.get("unsettled_submitted") if isinstance(safety, dict) else None
+        if type(count) is not int or count != 0:
+            return False, "unsettled_or_unverified_submissions"
+        tasks = [t for t in tasks if not isinstance(t, dict) or t.get("state") != "submitted"]
+
     if mode == "settled":
         outbound_ok = all(
             isinstance(o, dict) and o.get("state") in ("delivered", "unknown", "cancelled") for o in outbound
@@ -664,6 +671,45 @@ def check_managed_safe_for_reset(status_body: Mapping[str, Any], mode: str = "se
 
 
 HttpCallable = Callable[..., tuple[int, dict[str, Any]]]
+
+
+def check_managed_objects(origin: str, admin_key: str, mode: str, http_json: HttpCallable) -> tuple[bool, str]:
+    """Check the default DO and every registered bot. Missing status is unsafe."""
+    headers = {"Authorization": f"Bearer {admin_key}"}
+    base = f"{origin}/admin/managed"
+
+    def status(url: str) -> tuple[bool, str]:
+        code, body = http_json("GET", url, headers=headers, timeout=20.0)
+        if code != 200:
+            return False, f"managed_status_http_{code}"
+        if not isinstance(body, dict):
+            return False, "invalid_managed_status_payload"
+        return check_managed_safe_for_reset(body, mode)
+
+    try:
+        safe, reason = status(f"{base}/status")
+        if not safe:
+            return False, reason
+        code, body = http_json("GET", f"{base}/bots", headers=headers, timeout=20.0)
+        if code != 200:
+            return False, f"managed_bots_http_{code}"
+        bots = body.get("bots") if isinstance(body, dict) else None
+        if not isinstance(bots, list):
+            return False, "invalid_managed_bot_list"
+        urls = []
+        for bot in bots:
+            slot = bot.get("slot") if isinstance(bot, dict) else None
+            if not isinstance(slot, str) or not BOT_SLOT_RE.fullmatch(slot):
+                return False, "invalid_managed_bot_slot"
+            urls.append(f"{base}/bots/{slot}/status")
+        if urls:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for safe, reason in pool.map(status, urls):
+                    if not safe:
+                        return False, f"managed_bot_{reason}"
+        return True, "managed_objects_ready"
+    except Exception as exc:
+        return False, f"managed_check_failed:{type(exc).__name__}"
 
 
 def apply_immediate_deployment(
@@ -709,22 +755,7 @@ def apply_immediate_deployment(
                 mode=mode,
                 reason="missing_worker_origin",
             )
-        status_code, status_body = http_json(
-            "GET",
-            f"{origin}/admin/managed/status",
-            headers={"Authorization": f"Bearer {admin_key}"},
-            timeout=20.0,
-        )
-        if status_code != 200:
-            return ImmediateResult(
-                name=target.name,
-                ok=False,
-                skipped=True,
-                elapsed_sec=round(time.monotonic() - started, 2),
-                mode=mode,
-                reason=f"managed_status_http_{status_code}",
-            )
-        safe, reason = check_managed_safe_for_reset(status_body, mode=mode)
+        safe, reason = check_managed_objects(origin, admin_key, mode, http_json)
         if not safe:
             return ImmediateResult(
                 name=target.name,
@@ -804,6 +835,15 @@ def apply_immediate_deployment(
             mode=mode,
             reason="version_mismatch",
         )
+
+    # Deployment discovery can take several round trips. Re-read the registry
+    # and the queues immediately before the irreversible request.
+    if target.owns_managed_do and mode != "force":
+        safe, reason = check_managed_objects(origin, admin_key, mode, http_json)
+        if not safe:
+            return ImmediateResult(name=target.name, ok=False, skipped=True, mode=mode,
+                                   version_id=active_version_id, reason=reason,
+                                   elapsed_sec=round(time.monotonic() - started, 2))
 
     post_code, post_body = http_json(
         "POST",

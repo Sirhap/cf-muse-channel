@@ -253,20 +253,27 @@ export async function boundedJson(response: Response, limit = 1024 * 1024): Prom
   for (const part of parts) { bytes.set(part, at); at += part.length; }
   // Tencent message IDs are 64-bit JSON integers. The reviver's original source
   // preserves them before Number rounding can corrupt routing and deduplication.
-  return object(JSON.parse(new TextDecoder().decode(bytes), (_key, value: unknown, context?: { source?: string }) => {
+  const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes), (_key, value: unknown, context?: { source?: string }) => {
     if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) {
       if (!context?.source || !/^-?\d+$/.test(context.source)) throw new Error("unsafe_json_integer");
       return context.source;
     }
     return value;
-  }));
+  });
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("platform_response_unknown");
+  return object(parsed);
 }
+
+/** Only a real nonzero business code can authorize a second delivery. */
+export class PlatformRejection extends Error {
+  constructor(readonly code: number) { super("platform_rejected_" + code); }
+}
+
 export function assertPlatformSuccess(result: Record<string, unknown>) {
-  if (!("ret" in result || "errcode" in result) || (result.ret !== undefined && result.ret !== 0)
-      || (result.errcode !== undefined && result.errcode !== 0)) {
-    const code = result.ret ?? result.errcode;
-    throw new Error("platform_rejected_" + (typeof code === "number" && Number.isSafeInteger(code) ? code : -999999));
-  }
+  const codes = [result.ret, result.errcode].filter((value) => value !== undefined);
+  if (!codes.length || !codes.every(Number.isSafeInteger)) throw new Error("platform_response_unknown");
+  const rejection = codes.find((value) => value !== 0);
+  if (typeof rejection === "number") throw new PlatformRejection(rejection);
 }
 export const WEIXIN_ORIGIN = "https://ilinkai.weixin.qq.com";
 export function trustedWeixinApiOrigin(value: unknown): string | null {

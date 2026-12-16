@@ -16,6 +16,12 @@ sys.path.insert(0, str(ROOT / "client"))
 import probe
 
 
+def require(condition):
+    """Smoke checks must still run under Python's optimization modes."""
+    if not condition:
+        raise ValueError("unexpected_smoke_response")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", required=True)
@@ -51,14 +57,14 @@ def main() -> int:
         headers = {} if authorization is None else {"Authorization": authorization}
         response = probe.requests.request(method, origin + path, headers=headers,
                                           timeout=30, allow_redirects=False)
-        assert response.status_code == status
+        require(response.status_code == status)
         if validate:
-            assert response.headers.get("Content-Type", "").startswith("application/json")
+            require(response.headers.get("Content-Type", "").startswith("application/json"))
             validate(response.json())
         return response
 
     def assert_health(body):
-        assert body.get("ok") is True and body.get("service") == "cf-muse-channel"
+        require(body.get("ok") is True and body.get("service") == "cf-muse-channel")
 
     # Do not send the test key until the public endpoint identifies the intended service.
     if not check("public deployment identity", lambda: http("/health", validate=assert_health)):
@@ -77,40 +83,43 @@ def main() -> int:
     ]:
         check(name, lambda p=path, m=method, s=expected, a=authorization: http(p, m, s, a))
 
-    states = []
     def assert_status(body):
-        allowed = {"ok", "configured", "needs_login", "last_checked_at", "last_verified_at", "last_rotated_at", "last_error"}
-        assert set(body) <= allowed and body.get("configured") is True
-        assert body.get("needs_login") is False
-        states.append(body)
+        allowed = {"ok", "configured", "needs_login", "vm_id", "last_imported_at",
+                   "last_checked_at", "last_verified_at", "last_rotated_at", "last_error"}
+        require(isinstance(body, dict) and set(body) <= allowed and body.get("configured") is True)
+        require(body.get("needs_login") is False)
 
-    check("credential status is private and sanitized", lambda: http("/credentials/status", authorization=token, validate=assert_status))
+    status_ok = check("credential status is private and sanitized",
+                      lambda: http("/credentials/status", authorization=token, validate=assert_status))
     def cache_headers():
         response = http("/health")
-        assert response.headers.get("Cache-Control") == "no-store"
-        assert response.headers.get("X-Content-Type-Options") == "nosniff"
+        require(response.headers.get("Cache-Control") == "no-store")
+        require(response.headers.get("X-Content-Type-Options") == "nosniff")
     check("diagnostics are not cached", cache_headers)
 
-    if args.renew:
+    if args.renew and status_ok:
+        renewed = {}
+
         def renewal():
-            response = http("/credentials/refresh", "POST", authorization=token)
+            response = http("/credentials/refresh", "POST", authorization=token, validate=assert_status)
             body = response.json()
-            assert_status(body)
-            assert body.get("ok") is True and body.get("last_verified_at") and body.get("last_rotated_at")
-        check("real Cookie renewal", renewal)
+            require(body.get("ok") is True and body.get("last_verified_at") and body.get("last_rotated_at"))
+            renewed.update(body)
+
         def persisted():
-            previous = states[-1]
-            body = http("/credentials/status", authorization=token).json()
-            assert_status(body)
-            assert body.get("last_verified_at", 0) >= previous.get("last_verified_at", 0)
-            assert body.get("last_rotated_at", 0) >= previous.get("last_rotated_at", 0)
-        check("rotated credential state can be read back", persisted)
+            body = http("/credentials/status", authorization=token, validate=assert_status).json()
+            require(body.get("last_verified_at", 0) >= renewed["last_verified_at"])
+            require(body.get("last_rotated_at", 0) >= renewed["last_rotated_at"])
+
+        if check("real Cookie renewal", renewal):
+            check("rotated credential state can be read back", persisted)
 
     def rpc():
         client = probe.RelayGateway(origin, key)
         try:
             result = client.call_json("sessions.list", timeout=15)
-            assert isinstance(result, (dict, list))
+            require(isinstance(result, (dict, list)))
+            require(not isinstance(result, dict) or (result.get("ok") is not False and not result.get("error")))
         finally:
             client.close()
     connected = check("real Noise handshake and read-only RPC", rpc)
@@ -123,8 +132,8 @@ def main() -> int:
                 message = (f"这是通信回显测试，不代表任何项目已通过验收。请只原样回复标记 {marker}。"
                            "不要检查项目、查询历史状态或执行其他操作。")
                 result = probe.chat_once(client, message, 120, args.receipt)
-                assert result.get("state") == "succeeded" and result.get("submission_confirmed") is True
-                assert marker in result.get("text", "")
+                require(result.get("state") == "succeeded" and result.get("submission_confirmed") is True)
+                require(marker in result.get("text", ""))
             finally:
                 client.close()
         completed = check("one real test message and correlated reply", chat)
@@ -138,7 +147,7 @@ def main() -> int:
                 client = probe.RelayGateway(origin, key)
                 try:
                     result = probe.wait_result(client, 30, recovery_path)
-                    assert result.get("state") == "succeeded" and marker in result.get("text", "")
+                    require(result.get("state") == "succeeded" and marker in result.get("text", ""))
                 finally:
                     client.close()
             check("new connection recovers the existing reply without resending", recovery)

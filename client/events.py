@@ -3,6 +3,8 @@ import json
 import threading
 import time
 
+MAX_RECORD_BYTES = 2 * 1024 * 1024
+
 
 class EventGateway:
     """Delegate RPCs to one socket and consume subscriptions on a separate socket."""
@@ -78,12 +80,16 @@ class EventGateway:
                         accepted = True
                         self._changed()  # Reconcile any events missed before reconnect.
                         print("[cf-events] subscription accepted", flush=True)
-                    buffer += bytes(response.body if kind == "response" else response.data)
-                    if len(buffer) > 2 * 1024 * 1024:
+                    chunk = bytes(response.body if kind == "response" else response.data)
+                    records = (buffer + chunk).split(b"\n")
+                    buffer = records.pop()
+                    for raw in records:
+                        if len(raw) > MAX_RECORD_BYTES:
+                            raise ValueError("Subscription record too large")
+                        if raw.strip():
+                            self._record(raw, session)
+                    if len(buffer) > MAX_RECORD_BYTES:
                         raise ValueError("Subscription record too large")
-                    while b"\n" in buffer:
-                        raw, buffer = buffer.split(b"\n", 1)
-                        self._record(raw, session)
                     if response.end_body:
                         if buffer.strip():
                             self._record(buffer, session)

@@ -84,6 +84,39 @@ class ClientBoundaryTests(unittest.TestCase):
             "status": "completed", "display_text": "Uncorrelated reply"}}])
         self.assertEqual(result["state"], "result_unknown")
 
+    def test_recovery_does_not_use_another_turns_success(self):
+        self.seed()
+        result = self.poll_once([
+            {"seq": 11, "event_name": "message.user"},
+            {"seq": 12, "event_name": "message.assistant", "payload": {"status": "failed"}},
+            {"seq": 13, "event_name": "message.user"},
+            {"seq": 14, "event_name": "message.assistant", "payload": {"status": "completed", "display_text": "Wrong"}},
+        ])
+        self.assertEqual(result["state"], "failed")
+        self.assertNotIn("text", result)
+
+    def test_missing_reply_stays_unknown_after_next_user_scrolls_away(self):
+        self.seed(anchor_seq=11)
+        self.poll_once([{"seq": 12, "event_name": "message.user"}])
+        result = self.poll_once([{"seq": 99, "event_name": "message.assistant", "payload": {
+            "status": "completed", "display_text": "Wrong"}}])
+        self.assertEqual(result["state"], "result_unknown")
+
+    def test_device_and_reply_parent_allow_a_late_correlated_response_only(self):
+        self.seed(node_id="ours")
+        result = self.poll_once([
+            {"seq": 11, "event_name": "message.user", "payload": {"metadata": {"client_device_id": "other"}}},
+            {"seq": 12, "event_name": "message.user", "message_id": "target",
+             "payload": {"chat_context": {"device_id": "ours"}}},
+            {"seq": 13, "event_name": "message.user"},
+            {"seq": 14, "event_name": "message.assistant", "payload": {
+                "reply_to_message_id": "target", "status": "completed", "display_text": "Correct"}},
+            {"seq": 15, "event_name": "message.assistant", "payload": {
+                "reply_to_message_id": "foreign", "status": "completed", "display_text": "Wrong"}},
+        ])
+        self.assertEqual(result["anchor_seq"], 12)
+        self.assertEqual(result["text"], "Correct")
+
     def test_recorded_anchor_survives_history_window_truncation(self):
         self.seed(anchor_seq=11, submission_confirmed=True)
         result = self.poll_once([{"seq": 150, "event_name": "message.assistant", "payload": {

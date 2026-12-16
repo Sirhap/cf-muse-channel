@@ -1,5 +1,7 @@
 """Actual Noise XX + protobuf RPC, backed by an in-memory peer, without network access."""
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import json
 import os
 import unittest
@@ -83,6 +85,34 @@ class NoiseTests(unittest.TestCase):
             client.close()
         self.assertTrue(peer.closed)
 
+    def test_shared_connection_does_not_consume_the_other_callers_frame(self):
+        peer = NoisePeer()
+        client = self.gateway(peer)
+        self.addCleanup(client.close)
+        sent = threading.Event()
+        release = threading.Event()
+        opened = client._open
+
+        def delay_first(*args, **kwargs):
+            stream = opened(*args, **kwargs)
+            if len(peer.requests) == 1:
+                sent.set()
+                release.wait(2)
+            return stream
+
+        with patch.object(client, "_open", side_effect=delay_first), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(client.call_json, "sessions.list")
+            self.assertTrue(sent.wait(1))
+            second = pool.submit(client.call_json, "sessions.list")
+            try:
+                with self.assertRaises(TimeoutError):
+                    second.result(timeout=0.05)
+            finally:
+                release.set()
+            for future in (first, second):
+                self.assertEqual(future.result(timeout=2)["marker"], "encrypted-rpc")
+            self.assertEqual(len(peer.requests), 2)
+
     def test_out_of_order_protobuf_chunks_are_reassembled(self):
         peer = NoisePeer(chunked=True)
         client = self.gateway(peer)
@@ -157,7 +187,7 @@ class NoiseTests(unittest.TestCase):
         frame.response.end_body = False
         try:
             with patch.object(client, "_open", return_value=1), patch.object(client, "_read_frame", return_value=frame), \
-                    patch.object(probe.time, "monotonic", side_effect=[0, 0, 2]):
+                    patch.object(probe.time, "monotonic", side_effect=[0, 0, 0, 2]):
                 with self.assertRaises(TimeoutError):
                     client.request("sessions.list", timeout=1)
         finally:

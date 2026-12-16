@@ -310,6 +310,9 @@ describe("Worker Cookie management", () => {
             return {
               async fetch(req: Request) {
                 const p = new URL(req.url).pathname;
+                if (p === "/admin/internal-init") {
+                  return Response.json({ ok: true, generation: Number(req.headers.get("X-Muse-Internal-Generation")) });
+                }
                 if (p === "/admin/cookie" && req.method === "POST") {
                   return Response.json({ configured: true, ok: true, needs_login: false, vm_id: "vm-" + name });
                 }

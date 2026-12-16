@@ -467,7 +467,7 @@ describe("OutboxRelay 纯 CF 侧 Range 增量同步 VM 定时任务发件箱", (
         const match = /^bytes=(\d+)-(\d+)$/.exec(range)!;
         const start = Number(match[1]), end = Number(match[2]);
         const key = path.replace(/^\/media\/raw\//, "");
-        return { status: 206, body: files[key].slice(start, end + 1) };
+        return { status: 206, headers: new Headers({ "Content-Range": `bytes ${start}-${end}/${files[key].length}` }), body: files[key].slice(start, end + 1) };
       });
       const client = { call, raw } as unknown as MuseRpc;
       const relay = new OutboxRelay(

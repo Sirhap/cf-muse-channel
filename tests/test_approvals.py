@@ -11,6 +11,12 @@ def record(**kw):return dict({'approval_id':'approval-1','host':'parity.example.
 class PolicyTests(unittest.TestCase):
  def test_exact_allowed_target(self):
   self.assertEqual(approvals.evaluate(record(),RULES,NOW*1000),(True,'exact_network_rule'))
+ def test_a_later_thread_rule_can_match_the_same_target(self):
+  rules=[{**RULES[0],'thread_ids':[thread]} for thread in ('a','b')]
+  for order in (rules,rules[::-1]):
+   for thread in ('a','b','c'):
+    r=record(runtime_request_trace={'thread_id':thread})
+    self.assertEqual(approvals.evaluate(r,order,NOW*1000)[0],thread!='c')
  def test_host_confusions_are_held(self):
   for host in ['parity.example.com.evil.test','evil@parity.example.com','parity.example.com/evil','parity.example.com%00','127.0.0.1','*.example.com',' parity.example.com']:
    with self.subTest(host=host):self.assertFalse(approvals.evaluate(record(host=host),RULES,NOW*1000)[0])

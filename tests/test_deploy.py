@@ -111,6 +111,66 @@ class DeployScriptTests(unittest.TestCase):
             self.assertTrue(res.terminated_hanging_process)
             self.assertLess(dt, 3.0)
 
+    def test_timeout_reaps_a_descendant_holding_the_output_pipe(self) -> None:
+        command = ("import subprocess,sys,time\n"
+                   "subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(4)'])\n"
+                   "print('ready',flush=True)\n"
+                   "time.sleep(6)\n")
+        target = deploy.WranglerTarget(Path("fixture"), "worker")
+        result = deploy.deploy_target(target, wrangler_cmd=[sys.executable, "-c", command, "--"],
+                                      timeout_sec=0.5)
+        self.assertFalse(result.ok)
+        self.assertIn("ready", result.output_tail)
+        self.assertLess(result.elapsed_sec, 2.5)
+
+    def test_submitted_history_requires_explicit_settlement_evidence(self) -> None:
+        status = {"channels": {}, "tasks": [{"state": "submitted", "count": 2}], "outbound": []}
+        for mode in ("settled", "recover"):
+            for value in (None, 1, False, -1, "0", 0):
+                with self.subTest(mode=mode, value=value):
+                    payload = dict(status)
+                    if value is not None:
+                        payload["reset_safety"] = {"unsettled_submitted": value}
+                    ok, _ = deploy.check_managed_safe_for_reset(payload, mode)
+                    self.assertEqual(ok, type(value) is int and value == 0)
+
+    def test_immediate_checks_all_bots_and_rechecks_before_post(self) -> None:
+        target = deploy.WranglerTarget(Path("fixture"), "worker", "account", "demo.invalid", True)
+        slots = [f"weixin-00000000-0000-0000-0000-{n:012d}" for n in range(3)]
+        idle = {"channels": {}, "tasks": [], "outbound": []}
+        for case in ("sending", "timeout", "registry_failed", "new_bot", "idle"):
+            calls = []
+
+            def http(method, url, **kwargs):
+                calls.append((method, url))
+                if url.endswith("/managed/status"):
+                    return 200, idle
+                if url.endswith("/bots"):
+                    if case == "registry_failed":
+                        return 503, {}
+                    new = case == "new_bot" and not any(u.endswith("/deployments") for _, u in calls)
+                    return 200, {"bots": [{"slot": s} for s in (slots[:2] if new else slots)]}
+                if url.endswith("/status"):
+                    if slots[-1] in url:
+                        if case == "timeout":
+                            raise TimeoutError()
+                        if case in ("sending", "new_bot"):
+                            return 200, {**idle, "outbound": [{"state": "sending", "count": 1}]}
+                    return 200, idle
+                if method == "GET":
+                    return 200, {"success": True, "result": {"deployments": [
+                        {"versions": [{"version_id": "v1", "percentage": 100}]}]}}
+                return 200, {"success": True}
+
+            with self.subTest(case=case):
+                result = deploy.apply_immediate_deployment(target, admin_key="fixture", cf_token="fixture",
+                                                           expected_version_id="v1", http_json=http)
+                self.assertEqual(result.ok, case == "idle")
+                self.assertEqual(sum(m == "POST" for m, _ in calls), int(case == "idle"))
+                if case == "idle":
+                    for slot in slots:
+                        self.assertEqual(sum(u.endswith(f"/bots/{slot}/status") for _, u in calls), 2)
+
     def test_deploy_targets_runs_in_parallel_and_propagates_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg1 = Path(tmp) / "w1.jsonc"
@@ -197,6 +257,8 @@ class DeployScriptTests(unittest.TestCase):
         posted_bodies: list[dict] = []
 
         def fake_http_settled(method: str, url: str, **kwargs):
+            if url.endswith("/admin/managed/bots"):
+                return 200, {"bots": []}
             if url.endswith("/admin/managed/status"):
                 return 200, {
                     "channels": {"wechat": {"enabled": True}},

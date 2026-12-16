@@ -86,7 +86,7 @@ it("reports an ignored Range without losing the persisted offset, and recovers",
       call: async () => ({ entries: [{ kind: "file", path, size: data.length }] }),
       raw: async (_path: string, _service: number, _method: string, headers: Record<string, string>) => {
         const offset = Number(/bytes=(\d+)-/.exec(headers.range)?.[1]);
-        return honorsRange ? { status: 206, body: data.slice(offset) } : { status: 200, body: data };
+        return honorsRange ? { status: 206, headers: new Headers({ "Content-Range": `bytes ${offset}-${data.length-1}/${data.length}` }), body: data.slice(offset) } : { status: 200, body: data };
       },
     } as unknown as MuseRpc;
     const relay = new OutboxRelay(store, (op) => op(client, owner), (op) => state.storage.transactionSync(op), () => null);

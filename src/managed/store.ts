@@ -6,6 +6,20 @@ export interface Task extends Record<string, SqlStorageValue> {
   session: string | null; baseline: number; result: string | null; created_at: number; generation: number;
 }
 export interface Outbound extends Record<string, SqlStorageValue> { id: number; task_id: number; route: string; text: string; state: string; }
+
+export function conversationId(message: Incoming): string {
+  return JSON.stringify([message.channel, message.account, message.group, message.chat]);
+}
+
+// Generated deliveries also live in tasks. They never establish recipient authorization or activity.
+const INBOUND_ROUTE = `message_id NOT GLOB 'push:*' AND message_id NOT GLOB 'native:*'
+  AND message_id NOT GLOB 'outbox:*' AND message_id NOT GLOB 'fallback:*'
+  AND message_id NOT GLOB 'control:*' AND message_id NOT GLOB 'native-probe-*'
+  AND json_valid(route) AND json_type(route,'$.group') IN ('true','false', 'integer')
+  AND length(json_extract(route,'$.account'))>0 AND length(json_extract(route,'$.sender'))>0
+  AND length(json_extract(route,'$.chat'))>0 AND (json_extract(route,'$.channel')='wecom'
+    OR (json_extract(route,'$.channel')='weixin' AND length(json_extract(route,'$.context'))>0))`;
+
 export class ManagedStore {
   constructor(readonly sql: SqlStorage) {
     sql.exec("CREATE TABLE IF NOT EXISTS config(channel TEXT PRIMARY KEY,value TEXT NOT NULL)");
@@ -21,6 +35,19 @@ export class ManagedStore {
     sql.exec("CREATE INDEX IF NOT EXISTS tasks_message_id ON tasks(message_id,id)");
     sql.exec("CREATE INDEX IF NOT EXISTS tasks_session_state ON tasks(session,state,id)");
     sql.exec("CREATE INDEX IF NOT EXISTS outbound_state ON outbound(state,id)");
+    sql.exec(`CREATE INDEX IF NOT EXISTS pending_outbound_channel
+      ON outbound(json_extract(route,'$.channel'),json_extract(route,'$.account'),id) WHERE state='pending'`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS inbound_routes(
+      channel TEXT NOT NULL, account TEXT NOT NULL, chat TEXT NOT NULL, is_group INTEGER NOT NULL,
+      sender TEXT NOT NULL, task_id INTEGER NOT NULL, PRIMARY KEY(channel,account,chat,is_group,sender))`);
+    sql.exec("CREATE INDEX IF NOT EXISTS inbound_routes_recent ON inbound_routes(channel,account,task_id DESC)");
+    if (!this.get("inbound-routes-v1")) {
+      sql.exec(`INSERT OR REPLACE INTO inbound_routes
+        SELECT json_extract(route,'$.channel'),json_extract(route,'$.account'),json_extract(route,'$.chat'),
+          json_extract(route,'$.group'),json_extract(route,'$.sender'),MAX(id)
+        FROM tasks WHERE ${INBOUND_ROUTE} GROUP BY 1,2,3,4,5`);
+      this.set("inbound-routes-v1", true);
+    }
   }
   get<T>(key: string): T | null {
     const row = this.sql.exec<{ value: string }>("SELECT value FROM metadata WHERE key=?", key).toArray()[0];
@@ -34,12 +61,17 @@ export class ManagedStore {
     this.set("outbound-owner:" + taskId, owner);
   }
   ingest(message: Incoming): Task | null {
-    const conversation = JSON.stringify([message.channel, message.account, message.group, message.chat]);
+    const conversation = conversationId(message);
     this.sql.exec("INSERT OR IGNORE INTO conversations(id) VALUES (?)", conversation);
     const { generation } = this.sql.exec<{ generation: number }>("SELECT generation FROM conversations WHERE id=?", conversation).one();
     const rows = this.sql.exec<Task>(`INSERT OR IGNORE INTO tasks(message_id,route,conversation,generation,text,state,created_at)
       VALUES (?,?,?,?,?,'queued',?) RETURNING *`, message.id, JSON.stringify(message), conversation, generation, message.text, Date.now()).toArray();
-    return rows[0] ?? null;
+    const task = rows[0];
+    if (!task) return null;
+    this.sql.exec(`INSERT INTO inbound_routes SELECT ?,?,?,?,?,id FROM tasks WHERE id=? AND ${INBOUND_ROUTE}
+      ON CONFLICT(channel,account,chat,is_group,sender) DO UPDATE SET task_id=excluded.task_id`,
+      message.channel, message.account, message.chat, Number(message.group), message.sender, task.id);
+    return task;
   }
   complete(task: Task, text: string, state: TaskState = "succeeded") {
     const current = this.task(task.id);

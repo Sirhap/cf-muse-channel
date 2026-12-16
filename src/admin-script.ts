@@ -21,6 +21,9 @@ export const adminScript = String.raw`
   let poolStrategy = "failover";
   let poolStats = null;
   let accountList = [];
+  let accountsRequest = null;
+  let overviewRequest = null;
+  let cookieAccount = null;
   let modalMode = "replace"; // "replace" | "create" | "batch"
   let currentParsed = null;
   let currentBatchParsed = null;
@@ -136,7 +139,7 @@ export const adminScript = String.raw`
     try {
       const response = await fetch("/admin/current-cookie", {
         method: "POST",
-        headers: accountHeaders(),
+        headers: { "X-Muse-Account": cookieAccount },
         cache: "no-store", credentials: "same-origin", redirect: "error", signal: request.signal,
       });
       const data = await response.json();
@@ -663,6 +666,7 @@ export const adminScript = String.raw`
   function openCookieModal(mode, targetAccountId) {
     if (!signedIn) { location.assign("/admin/login"); return; }
     modalMode = mode;
+    cookieAccount = targetAccountId ?? null;
     if (targetAccountId) {
       selectedAccount = targetAccountId;
     }
@@ -849,7 +853,7 @@ export const adminScript = String.raw`
         }
         dialog.close();
         label("feedback", "Gadget 凭证已验证并保存。", "good");
-        void loadAccounts();
+        void loadAccounts(true);
       } catch { showFeedback("连接管理台失败，请稍后重试。", "warning"); }
       finally { probe.disabled = submit.disabled = cancel.disabled = fileInput.disabled = jsonInput.disabled = false; }
     });
@@ -934,11 +938,11 @@ export const adminScript = String.raw`
     }
     if (save) hideCurrentCookie();
     const submitBtn = byId("modal-submit-btn");
-    if (submitBtn) submitBtn.disabled = true;
-    cookie.readOnly = true;
+    if (save && submitBtn) submitBtn.disabled = true;
+    if (save) cookie.readOnly = true;
     if (save) setModalFeedback("正在向 Muse 验证新 Cookie，请稍候…");
     try {
-      const headers = accountHeaders();
+      const headers = save ? { "X-Muse-Account": cookieAccount } : accountHeaders();
       const options = { method: save ? "POST" : "GET", headers, cache: "no-store", credentials: "same-origin", redirect: "error" };
       if (save) {
         headers["Content-Type"] = "application/json";
@@ -970,8 +974,8 @@ export const adminScript = String.raw`
       }
       renderSummary(result, headers["X-Muse-Account"]);
       void refreshChannels();
-      void loadAccounts();
       if (save) {
+        void loadAccounts(true);
         const imported = hasTime(result.last_imported_at) ? "（更换时间 " + stamp(result.last_imported_at) + "）" : "";
         const sleepNote = result.vm_sleeping ? "；当前账号 VM 处于休眠状态，将在首次连接时唤醒" : "";
         closeCookieModal();
@@ -982,8 +986,8 @@ export const adminScript = String.raw`
       if (save) setModalFeedback(msg, "warning");
       else label("feedback", msg, "warning");
     } finally {
-      if (submitBtn) submitBtn.disabled = false;
-      cookie.readOnly = false;
+      if (save && submitBtn) submitBtn.disabled = false;
+      if (save) cookie.readOnly = false;
     }
   }
 
@@ -1074,7 +1078,8 @@ export const adminScript = String.raw`
     if (pollBtn) pollBtn.disabled = true;
     label("feedback", progressText);
     try {
-      const headers = accountHeaders();
+      // No account header means an explicit pool-wide poll, independent of the last edited row.
+      const headers = targetAccId ? { "X-Muse-Account": targetAccId } : {};
       const response = await fetch(endpoint, {
         method: "POST", headers, cache: "no-store", credentials: "same-origin", redirect: "error",
       });
@@ -1089,8 +1094,8 @@ export const adminScript = String.raw`
         label("feedback", "操作未成功（状态码 " + response.status + "），请检查 Cookie 与上游连接。", "warning");
         return;
       }
-      if ("configured" in data) renderSummary(data, headers["X-Muse-Account"]);
-      void loadAccounts();
+      if ("configured" in data) renderSummary(data, targetAccId || "primary-account");
+      void loadAccounts(true);
       const msg = formatSuccess(data, response.ok);
       label("feedback", msg.text, msg.tone ?? "good");
     } catch {
@@ -1101,7 +1106,12 @@ export const adminScript = String.raw`
   }
 
   form?.addEventListener("submit", (event) => { event.preventDefault(); void run(true); });
-  byId("check")?.addEventListener("click", () => { void loadAccounts(); void run(false); });
+  function refreshOverview() {
+    if (overviewRequest) return overviewRequest;
+    overviewRequest = Promise.all([loadAccounts(), run(false)]).finally(() => { overviewRequest = null; });
+    return overviewRequest;
+  }
+  byId("check")?.addEventListener("click", () => void refreshOverview());
   byId("renew-all-btn")?.addEventListener("click", () => {
     void mutateAccount({ action: "renew_all" }, "已向账号池中全部已开启账号发起续期。");
   });
@@ -1236,7 +1246,7 @@ export const adminScript = String.raw`
   byId("clear")?.addEventListener("click", () => { resetModalInput(); cookie?.focus(); });
   const accountsVisible = () => !document.hidden && !byId("accounts-shell").hidden;
   setInterval(() => { if (accountsVisible()) renderChannels(); }, 5000);
-  setInterval(() => { if (accountsVisible()) void loadPublicChannels(); }, 30_000);
+  setInterval(() => { if (accountsVisible() && (!signedIn || !readings)) void loadPublicChannels(); }, 30_000);
   setInterval(() => { if (!document.hidden && !signedIn) void loadPublicCookie(); }, 30_000);
   setInterval(() => { if (signedIn && accountsVisible()) void refreshChannels(); }, 60_000);
   document.addEventListener("visibilitychange", () => {
@@ -1244,6 +1254,7 @@ export const adminScript = String.raw`
     if (signedIn) void refreshChannels();
     else { void loadPublicChannels(); void loadPublicCookie(); }
   });
+  byId("accounts-shell")?.addEventListener("console-leave", hideCurrentCookie);
   addEventListener("pagehide", () => { form?.reset(); clearStatus(); });
   addEventListener("pageshow", (event) => { if (event.persisted) location.reload(); });
 
@@ -1365,7 +1376,7 @@ export const adminScript = String.raw`
       swInput.checked = Boolean(acc.enabled);
       const hasGadget = hasTime(acc.gadget_verified_at);
       const hasTransportCredential = acc.configured || hasGadget;
-      swInput.disabled = !hasTransportCredential && !acc.enabled;
+      swInput.disabled = acc.deleting || (!hasTransportCredential && !acc.enabled);
       swInput.addEventListener("change", () => {
         const targetState = swInput.checked;
         void mutateAccount(
@@ -1407,7 +1418,9 @@ export const adminScript = String.raw`
         defTag.textContent = "首选兜底";
         titleRow.appendChild(defTag);
       }
-      tdName.append(titleRow, accountChannelControl(acc));
+      if (acc.deleting) renameBtn.hidden = true;
+      tdName.append(titleRow);
+      if (!acc.deleting) tdName.append(accountChannelControl(acc));
 
       const isVmSleeping = Boolean(
         acc.configured
@@ -1443,7 +1456,10 @@ export const adminScript = String.raw`
       } else {
         const stateTag = document.createElement("span");
         stateTag.className = "tag";
-        if (!acc.enabled && hasTransportCredential) {
+        if (acc.deleting) {
+          stateTag.dataset.tone = "warning";
+          stateTag.textContent = "待完成删除";
+        } else if (!acc.enabled && hasTransportCredential) {
           stateTag.textContent = "⏸ 已停用";
         } else if (!acc.configured && hasGadget) {
           stateTag.textContent = "仅 Gadget";
@@ -1485,14 +1501,14 @@ export const adminScript = String.raw`
       replaceBtn.className = "primary btn-sm";
       replaceBtn.textContent = acc.configured ? "更换 Cookie" : "导入 Cookie";
       replaceBtn.addEventListener("click", () => openCookieModal("replace", acc.id));
-      actionWrap.appendChild(replaceBtn);
+      if (!acc.deleting) actionWrap.appendChild(replaceBtn);
 
       const gadgetBtn = document.createElement("button");
       gadgetBtn.type = "button";
       gadgetBtn.className = "secondary btn-sm";
       gadgetBtn.textContent = hasTime(acc.gadget_verified_at) ? "更换 Gadget" : "添加 Gadget";
       gadgetBtn.addEventListener("click", () => openGadgetDialog(acc));
-      actionWrap.appendChild(gadgetBtn);
+      if (!acc.deleting) actionWrap.appendChild(gadgetBtn);
 
       let probeBtn, renewBtn, actBtn, delBtn;
       if (acc.configured) {
@@ -1530,7 +1546,7 @@ export const adminScript = String.raw`
         actionWrap.appendChild(renewBtn);
       }
 
-      if (!acc.is_default && hasTransportCredential) {
+      if (!acc.deleting && !acc.is_default && hasTransportCredential) {
         actBtn = document.createElement("button");
         actBtn.type = "button";
         actBtn.className = "quiet btn-sm";
@@ -1543,7 +1559,7 @@ export const adminScript = String.raw`
         delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "quiet btn-sm btn-danger-quiet";
-        delBtn.textContent = "删除";
+        delBtn.textContent = acc.deleting ? "重试删除" : "删除";
         delBtn.addEventListener("click", () => void mutateAccount({ action: "delete", id: acc.id }, "已删除副账号 [" + acc.label + "]。"));
         actionWrap.appendChild(delBtn);
       }
@@ -1560,6 +1576,8 @@ export const adminScript = String.raw`
   }
 
   function applyAccountsData(data) {
+    // A mutation may have superseded a pending list read.
+    accountsRequest = null;
     defaultAccount = data.default_account || "primary-account";
     poolStrategy = data.pool_strategy || "failover";
     poolStats = data.stats || null;
@@ -1572,14 +1590,21 @@ export const adminScript = String.raw`
     renderAccountsTable();
   }
 
-  async function loadAccounts() {
+  function loadAccounts(force = false) {
     if (!signedIn) return;
-    try {
-      const response = await fetch("/admin/accounts", { cache: "no-store", credentials: "same-origin" });
-      if (response.status === 401) { clearStatus(); location.assign("/admin/login"); return; }
-      if (!response.ok) { mobileAccountView?.error(); return; }
-      applyAccountsData(await response.json());
-    } catch { mobileAccountView?.error(); }
+    if (accountsRequest && !force) return accountsRequest;
+    const request = fetch("/admin/accounts", { cache: "no-store", credentials: "same-origin" })
+      .then(async (response) => {
+        if (accountsRequest !== request) return;
+        if (response.status === 401) { clearStatus(); location.assign("/admin/login"); return; }
+        if (!response.ok) { mobileAccountView?.error(); return; }
+        const data = await response.json();
+        if (accountsRequest === request) applyAccountsData(data);
+      })
+      .catch(() => { if (accountsRequest === request) mobileAccountView?.error(); })
+      .finally(() => { if (accountsRequest === request) accountsRequest = null; });
+    accountsRequest = request;
+    return request;
   }
 
   async function mutateAccount(payload, successMessage) {
@@ -1599,17 +1624,19 @@ export const adminScript = String.raw`
           ? " [" + data.last_error.stage + ": " + data.last_error.error + (data.last_error.upstream_status ? " (" + data.last_error.upstream_status + ")" : "") + "]"
           : "";
         const msg = data.error === "cookie_not_saved" ? "新账号 Cookie 未通过 Muse 认证验证，账号未创建。" + errDetail
+          : data.error === "account_cleanup_failed" ? "账号已停用，凭证清理未确认。请点击「重试删除」。"
           : data.error === "account_already_exists" ? "该账号标识 ID 已存在，请换一个 ID。"
           : data.error === "account_cookie_not_configured" ? "请先为该账号导入有效 Cookie 或 Gadget，再开启或设为首选。"
           : "账号池操作未成功（" + (data.error ?? response.status) + "）。" + errDetail;
         if (out) { out.hidden = false; out.textContent = msg; out.dataset.tone = "warning"; }
         setModalFeedback(msg, "warning");
         label("feedback", msg, "warning");
-        void loadAccounts();
+        void loadAccounts(true);
         return false;
       }
+      const removedSelection = payload.action === "delete" && selectedAccount === payload.id;
       applyAccountsData(data);
-      if (payload.action === "delete" && selectedAccount === payload.id) {
+      if (removedSelection) {
         selectedAccount = defaultAccount;
         void run(false);
       } else if (payload.action === "activate") {
@@ -1634,7 +1661,6 @@ export const adminScript = String.raw`
 
   initModalAndPreview();
   initGadgetDialog();
-  void loadPublicChannels();
-  void loadPublicCookie();
-  if (signedIn) { void loadAccounts(); void run(false); }
+  if (signedIn) void refreshOverview();
+  else { void loadPublicChannels(); void loadPublicCookie(); }
 `;

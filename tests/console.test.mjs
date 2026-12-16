@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import vm from "node:vm";
+import { build } from "esbuild";
+
+const bundle = await build({ entryPoints: ["src/managed/page.ts"], bundle: true, platform: "node", format: "esm", write: false });
+const { managedPage } = await import("data:text/javascript;base64," + Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
+const html = await managedPage(false, undefined, "accounts").text();
+const script = html.match(/<script[^>]*>([\s\S]*?)<\/script>/)[1];
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function element(id) {
+  const listeners = new Map();
+  return { id, dataset: {}, hidden: true, value: "", setAttribute() {}, replaceChildren() {}, appendChild() {}, focus() {},
+    addEventListener(name, fn) { listeners.set(name, fn); },
+    fire(name) { return listeners.get(name)({ preventDefault() {} }); },
+  };
+}
+
+function start(controller, fetch) {
+  const nodes = new Map();
+  const get = id => {
+    if (!nodes.has(id)) nodes.set(id, element(id));
+    return nodes.get(id);
+  };
+  const form = get("push-form");
+  form.elements = { text: get("text"), channel: get("channel"), chat: get("chat") };
+  form.querySelector = () => get("push-submit");
+  const editor = get("editor-weixin");
+  editor.dataset.channel = "weixin";
+  editor.elements = Object.fromEntries(["account","senders","approvers","secret","enabled"].map(id => [id, get(id)]));
+  editor.querySelectorAll = () => Object.values(editor.elements);
+  editor.querySelector = selector => get(selector);
+  const document = {
+    body: { dataset: { authenticated: "true" } }, addEventListener() {}, getElementById: get,
+    querySelectorAll: selector => selector === "form[data-channel]" ? [editor] : [],
+    querySelector: selector => selector.includes("weixin") ? editor : null,
+    createElement: element,
+  };
+  const context = vm.createContext({
+    document, navigator: {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { pathname: "/admin" }, addEventListener() {}, setInterval() {}, clearTimeout() {}, setTimeout() {},
+    crypto, AbortController, AbortSignal, fetch,
+  });
+  vm.runInContext(script.replace("startConsole(startAccounts, startManaged);", controller + "();"), context);
+  return get;
+}
+
+test("authenticated account page loads one list, coalesces refreshes and polls the entire pool", async () => {
+  const calls = [];
+  const get = start("startAccounts", async (url, options) => {
+    calls.push({ url, headers: options.headers });
+    return Response.json({ ok: true, accounts: [], approval: {}, poll_result: { enabled: true } });
+  });
+  await tick();
+  const expected = ["/admin/accounts", "/admin/channels", "/admin/cookie"];
+  assert.deepEqual(calls.map(c => c.url).sort(), expected);
+  calls.length = 0;
+  get("check").fire("click");
+  get("check").fire("click");
+  await tick();
+  assert.deepEqual(calls.map(c => c.url).sort(), expected);
+  get("poll-approvals").fire("click");
+  await tick();
+  const poll = calls.find(c => c.url === "/admin/approvals/poll");
+  assert.ok(poll);
+  assert.equal(new Headers(poll.headers).has("X-Muse-Account"), false);
+});
+
+function managedFixture() {
+  const requests = [];
+  const get = start("startManaged", async (url, options) => {
+    if (url.endsWith("/bots")) return Response.json({ bots: [] });
+    if (url.endsWith("/status")) return Response.json({ editor_configs: {
+      weixin: { account: "wx", configured: true, allowedSenders: ["saved"] },
+    } });
+    const pending = Promise.withResolvers();
+    requests.push({ payload: JSON.parse(options.body), reply: pending.resolve });
+    return pending.promise;
+  });
+  return { get, requests };
+}
+
+test("displays the real receipt, reuses an uncertain request ID, and preserves later drafts", async () => {
+  const { get, requests } = managedFixture();
+  await tick();
+  const submit = () => get("push-form").fire("submit");
+  const receipt = { task_id: 1, channel: "weixin", chat: "alice" };
+  get("text").value = "first";
+  get("channel").value = "weixin";
+  const first = submit();
+  requests[0].reply(Response.json({ ...receipt, ok: false, delivery_state: "unknown" }, { status: 502 }));
+  await first;
+  assert.match(get("push-feedback").textContent, /#1.*待核对/);
+  const second = submit();
+  assert.equal(requests[0].payload.id, requests[1].payload.id);
+  assert.ok(requests[0].payload.id);
+  get("text").value = "new draft";
+  get("push-form").fire("input");
+  requests[1].reply(Response.json({ ...receipt, ok: true, delivery_state: "delivered" }));
+  await second;
+  assert.equal(get("text").value, "new draft");
+  assert.match(get("push-feedback").textContent, /alice.*已确认投递/);
+  assert.doesNotMatch(get("push-feedback").textContent, /undefined/);
+  const third = submit();
+  assert.notEqual(requests[2].payload.id, requests[0].payload.id);
+  requests[2].reply(Response.json({ ...receipt, ok: true, delivery_state: "pending" }));
+  await third;
+  assert.equal(get("text").value, "");
+});
+
+test("a late channel save does not replace edits made during its request", async () => {
+  const { get, requests } = managedFixture();
+  await tick();
+  const senders = get("senders");
+  senders.value = "saved";
+  senders.fire("input");
+  const save = get("editor-weixin").fire("submit");
+  senders.value = "next";
+  senders.fire("input");
+  requests[0].reply(Response.json({ ok: true }));
+  await save;
+  assert.equal(senders.value, "next");
+  assert.match(get("output").textContent, /尚未保存/);
+});

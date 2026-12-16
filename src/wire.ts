@@ -16,6 +16,10 @@ export function varint(value: number | bigint): Uint8Array {
 export function numberField(field: number, value: number | bigint): Uint8Array {
   return join(varint(field << 3), varint(value));
 }
+/** Prefix a length-delimited field without materializing a copy of its payload. */
+export function bytesPrefix(field: number, length: number): Uint8Array {
+  return join(varint((field << 3) | 2), varint(length));
+}
 export function bytesField(field: number, value: Uint8Array | string): Uint8Array {
   const data = typeof value === 'string' ? utf8.encode(value) : value;
   return join(varint((field << 3) | 2), varint(data.length), data);

@@ -91,6 +91,7 @@ class RelayGateway(Gateway):
             self.close()
             raise
         self.stream = 1
+        self._request_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._recv_lock = threading.Lock()
         self._chunks = {}
@@ -135,11 +136,22 @@ class RelayGateway(Gateway):
         return frame
 
     def request(self, method, path_params=None, body=None, query=None, timeout=30, route=None):
-        """Require an explicit end-of-body; a timed-out HTTP 200 is not a complete artifact."""
+        """One reader owns the socket through end-of-body, including skipped chat frames."""
+        deadline = time.monotonic() + timeout
+        if timeout <= 0 or not self._request_lock.acquire(timeout=timeout):
+            raise TimeoutError("RPC queue timed out before send")
+        try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("RPC queue timed out before send")
+            return self._request_until(method, path_params, body, query, route, deadline)
+        finally:
+            self._request_lock.release()
+
+    def _request_until(self, method, path_params, body, query, route, deadline):
+        """A timed-out HTTP 200 is not a complete artifact."""
         route = route or ROUTES[method]
         if route["http"] == "GET" and body is not None and query is None:
             query, body = body, None
-        deadline = time.monotonic() + timeout
         stream = self._open(method, path_params, body, query, route=route)
         status, chunks, complete = None, [], False
         while time.monotonic() < deadline:
@@ -182,6 +194,15 @@ def write_receipt(path: Path, receipt: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def input_device(event: dict) -> str | None:
+    payload = event.get("payload") or {}
+    for field, key in (("metadata", "client_device_id"), ("chat_context", "device_id")):
+        data = payload.get(field)
+        if isinstance(data, dict) and isinstance(data.get(key), str) and data[key]:
+            return data[key]
+    return None
+
+
 def wait_result(client: RelayGateway, timeout: int, receipt_path: Path) -> dict:
     """Read the bound session after a disconnect; this path never submits a task."""
     receipt = json.loads(receipt_path.read_text())
@@ -199,6 +220,9 @@ def wait_result(client: RelayGateway, timeout: int, receipt_path: Path) -> dict:
     anchor_seq = receipt.get("anchor_seq")
     if anchor_seq is not None and (type(anchor_seq) is not int or anchor_seq <= baseline):
         raise ValueError("Invalid receipt anchor")
+    boundary = receipt.get("next_input_seq")
+    if boundary is not None and (anchor_seq is None or type(boundary) is not int or boundary <= anchor_seq):
+        raise ValueError("Invalid receipt boundary")
     marker = receipt.get("completion_marker")
     if marker is not None and (not isinstance(marker, str) or not marker or len(marker) > 128
                                or any(char.isspace() for char in marker)):
@@ -206,13 +230,30 @@ def wait_result(client: RelayGateway, timeout: int, receipt_path: Path) -> dict:
     while time.monotonic() < deadline:
         history = client.call_json("chat.history", body={"session_id": session_id, "limit": 100}, timeout=15)
         events = history_events(history)
+        users = [e for e in events if e.get("event_name") == "message.user" and e["seq"] > baseline]
         if anchor_seq is None:
-            anchor_seq = next((event.get("seq") for event in events
-                               if event.get("event_name") == "message.user" and event.get("seq", 0) > baseline), None)
-            if anchor_seq is not None:
+            device = receipt.get("node_id")
+            anchor = next((e for e in users if device and input_device(e) == device), None)
+            # Older history may omit device metadata. Only the first input of
+            # this dedicated demo session is a candidate in that case.
+            if anchor is None and users and (not device or not input_device(users[0])):
+                anchor = users[0]
+            if anchor is not None:
+                anchor_seq = anchor["seq"]
                 receipt.update(submission_confirmed=True, anchor_seq=anchor_seq)
+                message_id = anchor.get("message_id") or (anchor.get("payload") or {}).get("message_id")
+                if isinstance(message_id, str) and message_id:
+                    receipt["anchor_id"] = message_id
+                write_receipt(receipt_path, receipt)
+        if anchor_seq is not None:
+            # Keep the boundary even when it later scrolls out of the history window.
+            following = next((e["seq"] for e in users if e["seq"] > anchor_seq), None)
+            if following is not None and (boundary is None or following < boundary):
+                boundary = following
+                receipt["next_input_seq"] = boundary
                 write_receipt(receipt_path, receipt)
         latest = {}
+        linked = {receipt["anchor_id"]} if receipt.get("anchor_id") else set()
         for event in events:
             if anchor_seq is None or event.get("seq", 0) <= anchor_seq:
                 continue
@@ -222,6 +263,14 @@ def wait_result(client: RelayGateway, timeout: int, receipt_path: Path) -> dict:
             identity = event.get("message_id") or payload.get("message_id") or event["seq"]
             if not isinstance(identity, (str, int)):
                 raise ValueError("Invalid assistant message identity")
+            parents = {obj.get(key) for obj in (event, payload) for key in ("reply_to_message_id", "parent_message_id")
+                       if isinstance(obj.get(key), str) and obj[key] and obj[key] != identity}
+            if parents:
+                if len(parents) != 1 or not parents <= linked:
+                    continue
+                linked.add(identity)
+            elif boundary is not None and event["seq"] >= boundary and identity not in linked:
+                continue
             latest[identity] = event
         replies = sorted(latest.values(), key=lambda event: event["seq"])
         active = any((event.get("payload") or {}).get("status") in (
@@ -281,6 +330,7 @@ def chat_once(client: RelayGateway, message: str, timeout: int, receipt_path: Pa
     history = client.call_json("chat.history", body={"session_id": session_id, "limit": 100}, timeout=15)
     baseline = max((event["seq"] for event in history_events(history)), default=0)
     receipt = {"session_id": session_id, "state": "submission_unknown", "retry_safe": False,
+               "node_id": "cf-cookie-demo-" + uuid.uuid4().hex,
                "baseline_seq": baseline, "submission_confirmed": False}
     if completion_marker is not None:
         receipt["completion_marker"] = completion_marker
@@ -288,7 +338,7 @@ def chat_once(client: RelayGateway, message: str, timeout: int, receipt_path: Pa
     # Persist uncertainty BEFORE sending. No automatic fallback, reconnect or resend.
     client._open("chat.stream", body={
         "items": [{"type": "text", "text": message}],
-        "node_id": "cf-cookie-demo", "capabilities": {}, "session_id": session_id,
+        "node_id": receipt["node_id"], "capabilities": {}, "session_id": session_id,
     })
     receipt["state"] = "awaiting_result"
     write_receipt(receipt_path, receipt)

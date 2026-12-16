@@ -15,6 +15,12 @@
 1. **零改虚机自动追踪（默认开启）**：固定从主账号 `primary-account` 的 Muse 虚机读取，不随新会话账号池切换。通过同一条 Noise 连接用 `POST /fs/stats` 检查 `workspace/<channel>-bot/state/outbox.jsonl` 大小，用 HTTP Range 读取新增完整行。合规的待发记录与新偏移在同一 SQLite 事务提交。全新来源首次从文件末尾接续。暂时断连或发现虚机变化时保留原进度。
 2. **直推接口（可选）**：定时任务或脚本也可直接调用 `POST /managed/push`（`Authorization: Bearer <DEMO_KEY>`，JSON `{"id":"可选幂等键","channel":"auto|weixin|wecom","chat":"可选白名单接收者","text":"正文"}`）秒级送达；`channel` 为 `auto` 且未指定收件人时优先最新活跃渠道；指定私聊 ID 时仅在其所属渠道内解析，若两个渠道的白名单均包含该 ID，须明确指定渠道。群聊只走企微，并须有已验证的会话。相同 `id` 严格幂等去重。
 
+管理台的 `POST /admin/managed/push` 支持独占一行的 `[[FILE:workspace/result.txt]]`，每次最多 6 个文件。必须指定目标会话 ID，且该会话当前已绑定 Muse 账号和虚机。切换新会话后要先发起对话再推送文件。普通 `/managed/push` 只按文字处理，不读取沙箱文件。管理台遇到 `delivery_state=unknown` 会提示核对，当前页面内再次提交相同目标和内容会沿用原请求编号。
+
+自动推送按最近真实入站消息选择仍获授权的收件人。发送前会再次校验授权。企微连接失败时退避 15 秒，微信队列继续投递。微信回执无法识别时保留待核对状态，只有明确业务拒收才触发发送后的跨渠道兜底。
+
+Outbox 对 206 响应检查 `Content-Range` 起止位置和长度。文件追加增长不影响已请求的区间，缺少或错位的区间会保留原偏移并显示 `range_mismatch`。主虚机归属已确认且连接存活时，最多复用 120 秒再重新确认。
+
 升级已有分离部署时，先发布凭证 Worker，再发布渠道 Worker。旧发件箱偏移只有渠道归属，升级后在 `/admin/managed/status` 显示 `legacy_offset_unverified` 并等待核对。以主账号的实际发件箱与已有投递台账确定最后已处理的完整行，再用管理员权限读取 `GET /admin/managed/outbox/adopt`，取得当前主虚机 `vm_id` 和每个渠道的 `expected_offset`、文件大小。向同一路径 POST 提交 `channel`、`expected_offset`、核对后的字节 `offset` 和 `vm_id`。已核实来自同一虚机的旧待发附件可通过 `file_task_ids` 认领，每次最多 100 条。游标认领后，使用相同的 `vm_id`，将 `expected_offset` 和 `offset` 都设为当前游标，即可补录下一批。遇到 409 重新对账，保留原通知和投递记录。未核实归属前保持该渠道补扫暂停。
 
 ### 为 Muse 账号分配渠道
@@ -28,6 +34,8 @@
 同一主动推送 `id` 在托管实例内返回原始投递回执，不随路由变化再发送；同一 ID 不能用于不同的推送内容或目标。
 
 ## 部署
+
+`scripts/deploy.py --immediate` 在非强制模式下会检查默认渠道和所有附加机器人，在提交切版请求前再次核对。已有 `submitted` 历史的对象需提供 `reset_safety.unsettled_submitted` 等于零的证据。旧对象不提供该字段时先让常规更新生效，再核对状态。两次检查期间没有暂停接收新消息，切版应安排在低流量时段。
 
 可以在一个 Worker 中同时部署 `MuseCredentials` 和 `ManagedChannels`，使用默认配置并显式启用 `MANAGED_CHANNELS_ENABLED=true`；也可复制 `wrangler.managed.example.jsonc` 为忽略的 `wrangler.managed.local.jsonc`，填写账号、独立 Worker 名、自定义域名和已有凭证 Worker 名。后一种方式共享已有凭证 DO，只运行一份 Cookie 轮换、每日续期和自动审批，不复制轮换中的 Cookie，也不重复配置 Cron。凭证 Worker 必须保留运行。
 

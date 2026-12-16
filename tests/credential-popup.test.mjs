@@ -46,3 +46,23 @@ test('a partial first refresh exposes only its successfully read sections', asyn
   assert.equal(button('btn-dl-vmid').disabled, true);
   assert.equal(button('status-badge').textContent, 'Cookie 就绪');
 });
+
+test('publishes the post-exchange Cookie even if fetching a token later fails', async () => {
+  const { context, button } = popupContext();
+  vm.runInContext(`let jar = 'before';
+    fetchMuseCookies = async () => [{name:'sample', value:jar, path:'/', domain:'muse.ai'}];
+    fetchMuseTokenResilient = async () => {
+      jar = 'rotated';
+      return { vm_id: 'sample-vm', hatch_token: 'example-token' };
+    };`, context);
+  await vm.runInContext('refreshAll()', context);
+  assert.equal(button('status-badge').textContent, '就绪');
+  assert.equal(vm.runInContext('buildAllCredentialsPayload().cookie_items[0].value', context), 'rotated');
+  await vm.runInContext(`fetchMuseTokenResilient = async () => {
+    jar = 'again'; throw new Error('session unavailable');
+  }; refreshAll()`, context);
+  assert.equal(vm.runInContext('buildCookiesPayload().cookie', context), 'sample=again');
+  await vm.runInContext(`fetchMuseCookies = async () => { throw new Error('unavailable'); }; refreshAll()`, context);
+  assert.equal(button('btn-dl-cookies').disabled, true);
+  assert.equal(vm.runInContext('buildAllCredentialsPayload().cookie_items.length', context), 0);
+});

@@ -8,7 +8,7 @@ import type { ManagedStore } from "./store";
 const MAX_OUTBOX_CHUNK = 256 * 1024;
 const CHANNELS = ["weixin", "wecom"] as const;
 type Commit = (operation: () => void) => void;
-type RouteLookup = (channel: Channel, account: string, chat?: string, group?: boolean) => Incoming | null;
+type RouteLookup = (channel: Channel, account: string, chat?: string, group?: boolean, allowed?: string[]) => Incoming | null;
 
 interface ParsedOutboxItem {
   route: Incoming;
@@ -33,6 +33,13 @@ function byteOffset(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
+/** Appends after /fs/stats may increase the total, but cannot move the requested interval. */
+function matchesRange(headers: Headers | undefined, start: number, end: number, size: number) {
+  const match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(headers?.get("content-range") ?? "");
+  return match && Number(match[1]) === start && Number(match[2]) === end
+    && byteOffset(Number(match[3])) && Number(match[3]) >= size;
+}
+
 export function outboxPath(channel: Channel) {
   return `workspace/${channel}-bot/state/outbox.jsonl`;
 }
@@ -44,6 +51,7 @@ export class OutboxRelay {
     private rpc: OwnedRpc,
     private commit: Commit,
     private latestRoute: RouteLookup,
+    private verifiedSource: () => MuseOwner | undefined = () => undefined,
   ) {}
 
   offset(channel: Channel): number | null {
@@ -109,7 +117,8 @@ export class OutboxRelay {
         if (offset > 0) {
           const tail = await client.raw("/media/raw/" + outboxPath(channel), 0, "GET",
             { range: `bytes=${offset - 1}-${offset - 1}` }, 15_000, 4096);
-          if (tail.status !== 206 || tail.body.length !== 1 || tail.body[0] !== 0x0a) return false;
+          if (tail.status !== 206 || !matchesRange(tail.headers, offset - 1, offset - 1, size)
+              || tail.body.length !== 1 || tail.body[0] !== 0x0a) return false;
         }
       }
       let adopted = false;
@@ -155,7 +164,7 @@ export class OutboxRelay {
       return await this.rpc((client, owner) => {
         if (owner.account !== PRIMARY_ACCOUNT_ID) throw new MuseOwnerUnavailable("muse_owner_mismatch");
         return this.scan(client, owner, active, configs);
-      }, { account: PRIMARY_ACCOUNT_ID });
+      }, this.verifiedSource() ?? { account: PRIMARY_ACCOUNT_ID });
     } catch (error) {
       for (const channel of active) this.recordState(channel, failureCode(error));
       return 0;
@@ -214,6 +223,10 @@ export class OutboxRelay {
       }
       if (bytes.length !== end - saved + 1) {
         this.recordState(channel, "range_incomplete");
+        continue;
+      }
+      if (result.status === 206 && !matchesRange(result.headers, saved, end, size)) {
+        this.recordState(channel, "range_mismatch");
         continue;
       }
       this.recordState(channel, "ready");
@@ -322,9 +335,9 @@ export class OutboxRelay {
       const target = rawTarget || config.allowedSenders[0];
       if (!target) continue;
 
-      const recent = this.latestRoute(channel, config.account, target, group);
+      const recent = this.latestRoute(channel, config.account, target, group, config.allowedSenders);
       if (group) {
-        if (!recent) continue;
+        if (!recent || !config.allowedSenders.includes(recent.sender)) continue;
       } else if (!config.allowedSenders.includes(target)) {
         continue;
       }
@@ -346,7 +359,7 @@ export class OutboxRelay {
           channel,
           account: config.account,
           chat: target,
-          sender: recent?.sender ?? config.allowedSenders[0],
+          sender: recent?.sender ?? target,
           group,
           text: text || "[附件]",
           context,

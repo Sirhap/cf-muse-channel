@@ -70,3 +70,27 @@ it('keeps Gadget ACK replies bound to their own streams even when two sends fini
  await expect(first.response).resolves.toEqual({message_id:'one'});
  rpc.close();
 });
+
+it("encodes nested protobuf lengths correctly when a chunk splits a UTF-8 body or a long path", async () => {
+  const { MuseRpc } = await import("../src/noise");
+  const frames: Uint8Array[] = [];
+  const socket = { send: (value: ArrayBuffer) => frames.push(new Uint8Array(value)) };
+  const rpc = new (MuseRpc as unknown as new (f: unknown, n: unknown) => MuseRpc)(
+    { socket, read: () => new Promise(() => {}), close() {} }, { encrypt: async (data: Uint8Array) => data },
+  );
+  const decode = (data: Uint8Array) => new TextDecoder("utf-8", { fatal: true }).decode(data);
+  for (const path of ["/chat/stream", "/" + "a".repeat(50000)]) {
+    frames.length = 0;
+    const body = { text: "多字节😊".repeat(20000) };
+    const id = await rpc.open(path, 3, "POST", body);
+    const envelope = fields(join(...frames.map(frame => getBytes(fields(frame), 4))));
+    expect(getNumber(envelope, 1)).toBe(3n);
+    const message = fields(getBytes(envelope, 2));
+    expect(getNumber(message, 1)).toBe(BigInt(id));
+    const request = fields(getBytes(message, 2));
+    expect(decode(getBytes(request, 2))).toBe(path);
+    expect(JSON.parse(decode(getBytes(request, 4)))).toEqual(body);
+    expect(request.get(3)).toHaveLength(2);
+  }
+  rpc.close();
+});

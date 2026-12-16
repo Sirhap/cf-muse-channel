@@ -209,33 +209,25 @@ export class NativeConversations {
     return owner;
   }
 
-  /** 查找指定渠道最近保存的合法路由（用于主动推送自动继承微信最新 context_token 与目标聊天）。 */
-  latestRoute(channel: Incoming["channel"], account: string, chat?: string, group?: boolean): Incoming | null {
-    const rows = this.store.sql.exec<{ route: string }>(
-      "SELECT route FROM native_sessions WHERE json_extract(route,'$.channel')=? AND json_extract(route,'$.account')=? ORDER BY last_checked DESC LIMIT 50",
-      channel, account).toArray();
-    for (const row of rows) {
-      try {
-        const route = JSON.parse(row.route) as Incoming;
-        if (chat !== undefined && route.chat !== chat) continue;
-        if (group !== undefined && Boolean(route.group) !== group) continue;
-        if (channel === "weixin" && !route.context) continue;
-        return route;
-      } catch { /* 跳过格式异常记录 */ }
+  /** Task IDs preserve arrival order even within a single poll and across channels.
+   * A group may have multiple senders. Only currently authorized evidence qualifies. */
+  latestInbound(channel: Incoming["channel"], account: string, chat?: string, group?: boolean, allowed?: string[]) {
+    const filters = ["r.channel=?", "r.account=?"];
+    const values: SqlStorageValue[] = [channel, account];
+    if (chat !== undefined) { filters.push("r.chat=?"); values.push(chat); }
+    if (group !== undefined) { filters.push("r.is_group=?"); values.push(Number(group)); }
+    if (allowed) {
+      filters.push("CASE WHEN r.is_group=1 THEN r.sender ELSE r.chat END IN (SELECT value FROM json_each(?))");
+      values.push(JSON.stringify(allowed));
     }
-    const taskRows = this.store.sql.exec<{ route: string }>(
-      "SELECT route FROM tasks WHERE json_extract(route,'$.channel')=? AND json_extract(route,'$.account')=? AND message_id NOT LIKE 'push:%' ORDER BY id DESC LIMIT 50",
-      channel, account).toArray();
-    for (const row of taskRows) {
-      try {
-        const route = JSON.parse(row.route) as Incoming;
-        if (chat !== undefined && route.chat !== chat) continue;
-        if (group !== undefined && Boolean(route.group) !== group) continue;
-        if (channel === "weixin" && !route.context) continue;
-        return route;
-      } catch { /* 跳过格式异常记录 */ }
-    }
-    return null;
+    const row = this.store.sql.exec<{ route: string; id: number }>(
+      `SELECT t.route,t.id FROM inbound_routes r JOIN tasks t ON t.id=r.task_id
+       WHERE ${filters.join(" AND ")} ORDER BY r.task_id DESC LIMIT 1`, ...values).toArray()[0];
+    return row ? { route: JSON.parse(row.route) as Incoming, id: row.id } : null;
+  }
+
+  latestRoute(channel: Incoming["channel"], account: string, chat?: string, group?: boolean, allowed?: string[]): Incoming | null {
+    return this.latestInbound(channel, account, chat, group, allowed)?.route ?? null;
   }
 
   private async bind(task: Task): Promise<NativeSession> {
@@ -310,8 +302,8 @@ export class NativeConversations {
     const binding = await this.bind(task);
     const owner = await this.resolveOwner(binding.session);
     const route = JSON.parse(task.route) as Incoming;
-    const streamItems = await this.stageInboundMedia(task, route, owner);
     const device = "cf-managed-" + crypto.randomUUID();
+    const streamItems = await this.stageInboundMedia(task, route, owner, binding.session, device);
     try {
       const sent = await this.rpc(async (client, _owner, transport) => {
         const claimed = this.commit(() => {
@@ -357,11 +349,12 @@ export class NativeConversations {
     return binding.session;
   }
 
-  /** 将微信/企微入站媒体下载解密后写入 Muse 沙箱；对 1.5MB 以内的图片同时附上 Muse 原生 image item 以便多模态直接识别。 */
-  private async stageInboundMedia(task: Task, route: Incoming, owner: MuseOwner): Promise<StreamItem[]> {
+  /** Always stage the files. Inline only the images that fit in one encoded chat request. */
+  private async stageInboundMedia(task: Task, route: Incoming, owner: MuseOwner, session: string, device: string): Promise<StreamItem[]> {
     if (!route.media?.length) return [{ type: "text", text: task.text }];
     const notes: string[] = [];
-    const imageItems: StreamItem[] = [];
+    const images: { mime: string; filename: string; bytes: Uint8Array }[] = [];
+    let bytesLeft = MAX_INLINE_IMAGE_BYTES;
     const mediaKey = await inboundMediaKey(route, task.message_id);
     for (let index = 0; index < route.media.length; index++) {
       const item = route.media[index];
@@ -372,18 +365,11 @@ export class NativeConversations {
         const relPath = `workspace/cf-inbound-media/${filename}`;
         await writeSandboxFile((op) => this.rpc(op, owner), relPath, bytes);
         const mime = item.kind === "image" ? imageMimeForExtension(ext) : null;
-        if (mime && bytes.length <= MAX_INLINE_IMAGE_BYTES) {
-          imageItems.push({
-            type: "image",
-            mime_type: mime,
-            filename,
-            data_base64: bytesToBase64(bytes),
-          });
-          notes.push(`[已附${label}，已内联传入并保存到沙箱路径：/home/hatch/${relPath}（${bytes.length} 字节）]`);
-        } else {
-          const oversizeHint = mime && bytes.length > MAX_INLINE_IMAGE_BYTES ? "；图片较大未内联，请直接读取沙箱路径查看" : "";
-          notes.push(`[已附${label}，已保存到沙箱路径：/home/hatch/${relPath}（${bytes.length} 字节）${oversizeHint}]`);
+        if (mime && bytes.length <= bytesLeft) {
+          images.push({ mime, filename, bytes });
+          bytesLeft -= bytes.length;
         }
+        notes.push(`[已附${label}，已保存到沙箱路径：/home/hatch/${relPath}（${bytes.length} 字节）]`);
       } catch (error) {
         if (error instanceof MuseOwnerUnavailable) throw error;
         const code = error instanceof Error ? error.message : "unknown_error";
@@ -393,11 +379,26 @@ export class NativeConversations {
         notes.push(`[用户发送的${label}未能转存到沙箱：${reason}]`);
       }
     }
-    const baseText = task.text === "[图片]" && imageItems.length > 0
+    const baseText = task.text === "[图片]" && images.length > 0
       ? "请识别并查看用户发送的图片。"
       : task.text;
     const promptText = notes.length ? `${baseText}\n\n${notes.join("\n")}` : baseText;
-    return [{ type: "text", text: promptText }, ...imageItems];
+    const items: StreamItem[] = [{ type: "text", text: promptText }];
+    if (!images.length) return items;
+    // Count escaped UTF-8 text and the larger Gadget envelope before allocating any base64 strings.
+    const encodedSize = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+    let remaining = 2 * 1024 * 1024 - encodedSize({
+      session_id: session, node_id: device, capabilities: {}, items, output_modality: "text",
+    });
+    for (const { mime, filename, bytes } of images) {
+      const image = { type: "image" as const, mime_type: mime, filename, data_base64: "" };
+      const size = 1 + encodedSize(image) + 4 * Math.ceil(bytes.length / 3);
+      if (size > remaining) continue;
+      remaining -= size;
+      image.data_base64 = bytesToBase64(bytes);
+      items.push(image);
+    }
+    return items;
   }
 
   /** Adopt any old in-flight transport receipt without resubmitting the message. */

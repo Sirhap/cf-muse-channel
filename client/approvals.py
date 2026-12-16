@@ -74,14 +74,16 @@ def evaluate(record,rules,now_ms):
     # Muse's HTTPS pre-connect approval is represented as TCP CONNECT, not an HTTP request.
     if scheme not in ('https','tls') and not(scheme=='tcp'and method=='CONNECT'and port==443):
         return False,'unsupported_scheme'
+    scoped_out=False
     for rule in rules:
         if host==rule['host']and port==rule['port']and method in rule['methods']:
             threads=rule.get('thread_ids')
             trace=record.get('runtime_request_trace')or{}
             if threads is not None and(not isinstance(trace,dict)or trace.get('thread_id')not in threads):
-                return False,'task_scope_mismatch'
+                scoped_out=True
+                continue
             return True,'exact_network_rule'
-    return False,'no_matching_rule'
+    return False,'task_scope_mismatch' if scoped_out else 'no_matching_rule'
 
 
 class ApprovalAudit:

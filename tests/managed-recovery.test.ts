@@ -157,7 +157,7 @@ it("accepts an empty iLink update checkpoint without ret while requiring explici
   const config = { enabled: false, account: "test-account", secret: "synthetic", allowedSenders: ["alice"] };
   try {
     await expect(weixinCall("getupdates", config, {})).resolves.toMatchObject({ msgs: [] });
-    await expect(weixinCall("sendmessage", config, {})).rejects.toThrow("platform_rejected");
+    await expect(weixinCall("sendmessage", config, {})).rejects.toThrow("platform_response_unknown");
   } finally { vi.unstubAllGlobals(); }
 });
 
@@ -225,7 +225,7 @@ it("accepts Tencent's omitted default success code but rejects explicit send err
     response = { ret: -2 };
     await expect(weixinCall("sendmessage", config, {})).rejects.toThrow("platform_rejected_-2");
     response = { error: "denied" };
-    await expect(weixinCall("sendmessage", config, {})).rejects.toThrow("platform_rejected");
+    await expect(weixinCall("sendmessage", config, {})).rejects.toThrow("platform_response_unknown");
   } finally { vi.unstubAllGlobals(); }
 });
 
