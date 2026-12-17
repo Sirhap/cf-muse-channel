@@ -223,6 +223,44 @@ describe("Muse side chat transport", () => {
     expect(a.call.mock.calls.some(([path]) => path === "/chat/cancel")).toBe(false);
   });
 
+  it("wakes a polled stream on a matching live event but never forwards its payload", async () => {
+    const base = simulated("live-side", "红橘");
+    let notify: ((event: unknown) => void) | undefined;
+    const rpc = { ...base, subscribe: vi.fn(async (_path: string, _body: unknown, onEvent: (event: unknown) => void) => {
+      notify = onEvent;
+    }) };
+    const waits: AbortSignal[] = [];
+    const wait = vi.fn(async (_ms: number, signal: AbortSignal) => {
+      waits.push(signal);
+      if (waits.length !== 1) return;
+      notify!({ event: "message.assistant", payload: { session_id: "unrelated", display_text: "private" } });
+      expect(signal.aborted).toBe(false);
+      notify!({ event: "unrecognized", payload: { session_id: "live-side" } });
+      expect(signal.aborted).toBe(false);
+      notify!({ event: "message.assistant", payload: { session_id: "live-side", display_text: "not validated" } });
+      expect(signal.aborted).toBe(true);
+      signal.throwIfAborted();
+    });
+    const deltas: string[] = [];
+    const external = new AbortController();
+    expect(await runMuseChat(rpc, "hello", external.signal, text => deltas.push(text), wait)).toBe("红橘");
+    expect(deltas).toEqual(["红", "橘"]);
+    expect(external.signal.aborted).toBe(false);
+    expect(rpc.subscribe).toHaveBeenCalledExactlyOnceWith("/chat/subscribe",
+      { session_id: "live-side", capabilities: ["chat_cancel", "delta_stream"] }, expect.any(Function));
+    expect(waits).toHaveLength(2);
+    expect(rpc.open).toHaveBeenCalledOnce();
+  });
+
+  it("keeps bounded polling and does not resubmit when live subscription is refused", async () => {
+    const base = simulated("old-transport", "hello");
+    const rpc = { ...base, subscribe: vi.fn(async () => { throw new Error("not supported"); }) };
+    const wait = vi.fn(async () => {});
+    expect(await runMuseChat(rpc, "hello", new AbortController().signal, vi.fn(), wait)).toBe("hello");
+    expect(wait.mock.calls).toHaveLength(2);
+    expect(rpc.open).toHaveBeenCalledOnce();
+  });
+
   it("does not retry a failed submit and cancels only its own new session", async () => {
     const rpc = simulated("only-mine", "unused");
     rpc.open.mockRejectedValueOnce(new Error("uncertain send"));

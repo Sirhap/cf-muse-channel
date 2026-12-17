@@ -225,7 +225,7 @@ export async function readChatInput(request: Request): Promise<ChatInput> {
 const DONE = new Set(["completed", "complete", "succeeded"]);
 const FAILED = new Set(["failed", "error", "cancelled", "canceled"]);
 type HistoryRow = Record<string, unknown> & { seq: number };
-type ChatRpc = Pick<MuseRpc, "call" | "open"> & Partial<Pick<MuseRpc, "raw">>;
+type ChatRpc = Pick<MuseRpc, "call" | "open"> & Partial<Pick<MuseRpc, "raw" | "subscribe">>;
 export interface MuseOutputOptions {
   inputImages?: readonly ChatInputImage[];
   outputImageByteLimit?: number;
@@ -292,6 +292,46 @@ function delay(ms: number, signal: AbortSignal) {
   });
 }
 
+const CHAT_WAKE_EVENTS = new Set(["delta.message_start", "delta.message_done", "delta.presentation",
+  "message.assistant", "sessions.updated"]);
+
+/** Live events only advance an authenticated history read; never relay event payloads to the app. */
+function chatHistoryWake(rpc: ChatRpc, session: string, signal: AbortSignal, wait: typeof delay) {
+  let budget = rpc.subscribe ? 12 : 0, pending = false, active = true, nextWake = 0;
+  let wake: (() => void) | undefined;
+  // The caller owns a dedicated RPC socket and closes it when the turn finishes.
+  void rpc.subscribe?.("/chat/subscribe", { session_id: session, capabilities: ["chat_cancel", "delta_stream"] }, event => {
+    const row = object(event), now = Date.now();
+    if (!active || signal.aborted || !budget || now < nextWake || pending
+        || object(row.payload).session_id !== session || !CHAT_WAKE_EVENTS.has(string(row.event))) return;
+    pending = true;
+    wake?.();
+  }).catch(() => { /* Older Muse transports can still use bounded history polling. */ });
+
+  return {
+    async wait(ms: number) {
+      signal.throwIfAborted();
+      if (!pending && !budget) { await wait(ms, signal); return false; }
+      if (!pending) {
+        const timer = new AbortController();
+        const abort = () => timer.abort();
+        signal.addEventListener("abort", abort, { once: true });
+        wake = abort;
+        try { await wait(ms, timer.signal); }
+        catch (error) { if (!pending) throw error; }
+        finally { wake = undefined; signal.removeEventListener("abort", abort); }
+        signal.throwIfAborted();
+      }
+      if (!pending) return false;
+      pending = false;
+      budget--;
+      nextWake = Date.now() + 500;
+      return true;
+    },
+    stop() { active = false; },
+  };
+}
+
 /** One Muse side session per request, no client-supplied session or RPC path, no replay after send. */
 export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSignal,
   onText: (text: string) => void, wait = delay, options: MuseOutputOptions = {}): Promise<string> {
@@ -311,6 +351,7 @@ export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSig
   let imageDeadline: number | undefined, videoDeadline: number | undefined;
   const awaitVideo = Boolean(options.expectsVideo && options.publishVideo);
   const node = "cf-ios-" + crypto.randomUUID();
+  const wake = chatHistoryWake(rpc, session, signal, wait);
   try {
     signal.throwIfAborted();
     sent = true;
@@ -337,7 +378,7 @@ export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSig
             videoDeadline ??= Date.now() + 55_000;
             if ((options.expectsImage && !final.images.length && Date.now() < imageDeadline)
                 || (awaitVideo && !final.videos.length && Date.now() < videoDeadline)) {
-              await wait(2_500, signal);
+              if (await wake.wait(2_500)) attempt--;
               continue;
             }
             const images = final.images.length && options.onImage ? await readMuseImages(rpc, final.images, signal, options.outputImageByteLimit) : [];
@@ -378,10 +419,11 @@ export async function runMuseChat(rpc: ChatRpc, prompt: string, signal: AbortSig
           outputId = reply.id;
         }
       }
-      await wait(attempt < 4 ? 1_000 : 3_000, signal);
+      if (await wake.wait(attempt < 4 ? 1_000 : 3_000)) attempt--;
     }
     throw new Error("chat_timeout");
   } finally {
+    wake.stop();
     if (sent && !settled) {
       // Best effort only, scoped to the side session created above. Do not retry the chat.
       await rpc.call("/chat/cancel", 0, "POST", { session_id: session }, 3_000).catch(() => {});
