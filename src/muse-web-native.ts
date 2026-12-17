@@ -93,7 +93,7 @@ function assistantText(row: Record<string, unknown>): string {
   const payload = object(row.payload);
   if (payload.role && payload.role !== "assistant") return "";
   if (!FINAL.has(string(payload.status)) || payload.display_text_ready === false) return "";
-  const text = string(payload.display_text) || string(row.display_text);
+  const text = string(payload.display_text) || string(row.display_text) || string(payload.content);
   if (!text) return "";
   const rawPreview = text.slice(0, MAX_EVENT_TEXT_UNITS * 2);
   const formatted = formatMuseAssistantText(rawPreview, payload.widgets ?? object(payload.message).widgets, true);
@@ -163,7 +163,7 @@ export class MuseWebNativeState extends DurableObject<MuseWebBindings> {
       ).toArray();
       if (after !== "9007199254740991") return response({ items, next: items.at(-1)?.seq ?? Number(after) });
       const info = this.sql.exec("SELECT state FROM bridge_intent ORDER BY intent_seq DESC LIMIT 1").toArray()[0];
-      const health = { intent: info?.state ?? "empty", bound: !!bound, baseline: !!bound && bound.cursor >= 0, cursor: !!bound && bound.cursor > 0, step: this.meta("web_step"), pending: !!this.sql.exec("SELECT 1 FROM bridge_pending LIMIT 1").toArray().length };
+      const health = { intent: info?.state ?? "empty", bound: !!bound, baseline: !!bound && bound.cursor >= 0, cursor: !!bound && bound.cursor > 0, step: this.meta("reviewed_v2") || this.meta("web_step"), pending: !!this.sql.exec("SELECT 1 FROM bridge_pending LIMIT 1").toArray().length };
       return response({ items, next: items.at(-1)?.seq ?? Number(after), health });
     }
     if (url.pathname !== "/message" || request.method !== "POST" || url.search) return error("not_found", 404);
@@ -357,6 +357,24 @@ export class MuseWebNativeState extends DurableObject<MuseWebBindings> {
     const call = async (cursor: number, limit: number) =>
       parsePage(await rpc.call(path + "&limit=" + limit + "&after_seq=" + cursor, 0, "GET", undefined, 6_000),
         binding.session, cursor, limit);
+    // Recheck a bounded pinned page for finalized edits behind the cursor. No new stream.
+    if (binding.cursor > 0 && !this.meta("reviewed_v2")) {
+      const prior = await call(0, 24);
+      const rows = prior.rows.filter(row => Number(row.seq) <= binding.cursor);
+      this.ctx.storage.transactionSync(() => {
+        for (const row of rows) if (row.event_name === "message.user") this.handleHistory(row);
+        let summary = 10;
+        for (const row of rows) {
+          if (row.event_name !== "message.assistant") continue;
+          const payload = object(row.payload);
+          const id = string(row.message_id) || string(payload.message_id);
+          const parent = explicitReplyParent(id, row);
+          summary = !ID.test(id) ? 11 : !parent ? 12 : !FINAL.has(string(payload.status)) ? 13 : !assistantText(row) ? 14 : 15;
+          this.handleHistory(row);
+        }
+        this.setMeta("reviewed_v2", summary);
+      });
+    }
     const page = await call(binding.cursor, HISTORY_PAGE);
     if (!manual && this.meta("active_until") <= Date.now()) return false;
     const pending = this.sql.exec<{ id: string; seq: number }>("SELECT id,seq FROM bridge_pending ORDER BY checked,seq LIMIT 2").toArray();

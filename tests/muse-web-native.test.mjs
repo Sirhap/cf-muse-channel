@@ -14,6 +14,16 @@ export class State extends Live {
     const mode = new URL(request.url).pathname;
     if (mode === '/tick') await super.alarm();
     if (mode === '/expire') sql.exec("UPDATE bridge_meta SET value=? WHERE key='active_until'", Date.now() - 1);
+    if (mode === '/behind') {
+      const rows = await this.ctx.storage.get('rows');
+      rows.push({seq:5,event_name:'message.assistant',message_id:'reply-behind',
+        payload:{role:'assistant',status:'completed',content:'recovered',reply_to_message_id:'user-1'}});
+      rows.push({seq:6,event_name:'message.assistant',message_id:'foreign',
+        payload:{role:'assistant',status:'completed',content:'never publish',reply_to_message_id:'other-input'}});
+      await this.ctx.storage.put('rows',rows);
+      sql.exec("UPDATE bridge_binding SET cursor=6");
+      sql.exec("DELETE FROM bridge_meta WHERE key='reviewed_v2'");
+    }
     if (mode === '/late') {
       const rows = await this.ctx.storage.get('rows');
       rows.push({seq:4,event_name:'message.assistant',message_id:'reply-late',
@@ -123,6 +133,12 @@ test('private named binding delivers scoped distinct replies without replay', as
     const warning=await read('after='+late.next);
     assert.equal(warning.items.length,1);
     assert.match(warning.items[0].text,/不.*自动重发/);
+    await fixture('/behind');
+    assert.deepEqual(await fixture('/tick'),{connects:5,sends:2});
+    const recovered=await read('after='+warning.next);
+    assert.deepEqual(recovered.items.map(x=>x.text),['recovered']);
+    assert.deepEqual(await fixture('/tick'),{connects:6,sends:2});
+    assert.deepEqual((await read('after='+recovered.next)).items,[]);
   } finally {
     await mf.dispose();
   }
