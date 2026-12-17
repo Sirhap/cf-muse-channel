@@ -163,7 +163,7 @@ export class MuseWebNativeState extends DurableObject<MuseWebBindings> {
       ).toArray();
       if (after !== "9007199254740991") return response({ items, next: items.at(-1)?.seq ?? Number(after) });
       const info = this.sql.exec("SELECT state FROM bridge_intent ORDER BY intent_seq DESC LIMIT 1").toArray()[0];
-      const health = { intent: info?.state ?? "empty", bound: !!bound, baseline: !!bound && bound.cursor >= 0, cursor: !!bound && bound.cursor > 0, step: this.meta("reviewed_v2") || this.meta("web_step"), pending: !!this.sql.exec("SELECT 1 FROM bridge_pending LIMIT 1").toArray().length };
+      const health = { intent: info?.state ?? "empty", bound: !!bound, baseline: !!bound && bound.cursor >= 0, cursor: !!bound && bound.cursor > 0, step: this.meta("reviewed_direct_v3") || this.meta("web_step"), pending: !!this.sql.exec("SELECT 1 FROM bridge_pending LIMIT 1").toArray().length };
       return response({ items, next: items.at(-1)?.seq ?? Number(after), health });
     }
     if (url.pathname !== "/message" || request.method !== "POST" || url.search) return error("not_found", 404);
@@ -337,7 +337,10 @@ export class MuseWebNativeState extends DurableObject<MuseWebBindings> {
     if (!this.meta("active_until")) return;
     this.ctx.storage.transactionSync(() => {
       const pending = this.sql.exec<Intent>(`SELECT id,text,state,node FROM bridge_intent t
-        WHERE t.state='accepted' OR NOT EXISTS(SELECT 1 FROM bridge_delivery_ids WHERE intent=t.id)
+        WHERE t.state='accepted' OR (NOT EXISTS(SELECT 1 FROM bridge_delivery_ids WHERE intent=t.id)
+          AND NOT (t.state='submitted' AND EXISTS(SELECT 1 FROM bridge_event e
+            WHERE e.created>=t.created AND e.id NOT LIKE 'cf-web-status:%'
+            AND NOT EXISTS(SELECT 1 FROM bridge_delivery_ids d WHERE d.id=e.id))))
         ORDER BY intent_seq DESC LIMIT 100`).toArray();
       for (const task of pending.reverse()) {
         const note = outage ?? (task.state === "accepted"
@@ -358,13 +361,14 @@ export class MuseWebNativeState extends DurableObject<MuseWebBindings> {
       parsePage(await rpc.call(path + "&limit=" + limit + "&after_seq=" + cursor, 0, "GET", undefined, 6_000),
         binding.session, cursor, limit);
     // Recheck a bounded pinned page for finalized edits behind the cursor. No new stream.
-    if (binding.cursor > 0 && !this.meta("reviewed_v2")) {
+    if (binding.cursor > 0 && !this.meta("reviewed_direct_v3")) {
       const prior = await call(0, 24);
       const rows = prior.rows.filter(row => Number(row.seq) <= binding.cursor);
       this.ctx.storage.transactionSync(() => {
-        for (const row of rows) if (row.event_name === "message.user") this.handleHistory(row);
+        this.setMeta("web_anchor", 0);
         let summary = 10;
         for (const row of rows) {
+          if (row.event_name === "message.user") this.handleHistory(row);
           if (row.event_name !== "message.assistant") continue;
           const payload = object(row.payload);
           const id = string(row.message_id) || string(payload.message_id);
@@ -372,7 +376,8 @@ export class MuseWebNativeState extends DurableObject<MuseWebBindings> {
           summary = !ID.test(id) ? 11 : !parent ? 12 : !FINAL.has(string(payload.status)) ? 13 : !assistantText(row) ? 14 : 15;
           this.handleHistory(row);
         }
-        this.setMeta("reviewed_v2", summary);
+        if (prior.more && prior.next < binding.cursor) this.setMeta("web_anchor", 0);
+        this.setMeta("reviewed_direct_v3", summary);
       });
     }
     const page = await call(binding.cursor, HISTORY_PAGE);
@@ -397,15 +402,32 @@ export class MuseWebNativeState extends DurableObject<MuseWebBindings> {
   private handleHistory(row: Record<string, unknown>) {
     const payload = object(row.payload);
     const id = string(row.message_id) || string(payload.message_id);
+    if (row.event_name === "message.user") this.setMeta("web_anchor", 0);
     if (!ID.test(id) || id.startsWith(STATUS_PREFIX)) return;
     if (row.event_name === "message.user") {
       const node = extractAckNode(row);
+      const own = node && this.sql.exec("SELECT 1 FROM bridge_intent WHERE node=? AND (upstream_id IS NULL OR upstream_id=?)", node, id).toArray().length;
+      this.setMeta("web_anchor", own ? Number(row.seq) : 0);
       if (node) this.sql.exec("UPDATE OR IGNORE bridge_intent SET upstream_id=?,state='submitted' WHERE node=? AND state IN ('unknown','submitted','submitting') AND (upstream_id IS NULL OR upstream_id=?)", id, node, id);
       return;
     }
     if (row.event_name !== "message.assistant") return;
     const parent = explicitReplyParent(id, row);
-    if (!parent) return;
+    if (!parent) {
+      // A dedicated Web session can have standalone bubbles. Never infer a reply parent.
+      const anchor = this.meta("web_anchor");
+      if (!anchor || Number(row.seq) <= anchor || [payload.reply_to_message_id, payload.parent_message_id,
+        row.reply_to_message_id, row.parent_message_id].some(value => value != null && value !== "")) return;
+      if (!FINAL.has(string(payload.status)) || payload.display_text_ready === false) {
+        if (!FAILED.has(string(payload.status)) && this.sql.exec("SELECT 1 FROM bridge_pending LIMIT 1 OFFSET 23").toArray().length === 0)
+          this.sql.exec("INSERT OR IGNORE INTO bridge_pending(id,seq) VALUES(?,?)", id, Number(row.seq));
+        return;
+      }
+      const bubble = assistantText(row);
+      if (bubble) this.sql.exec("INSERT OR IGNORE INTO bridge_event(id,text,created) VALUES(?,?,?)", id, bubble, Date.now());
+      this.sql.exec("DELETE FROM bridge_pending WHERE id=?", id);
+      return;
+    }
     const origin = this.sql.exec<{ intent: string }>("SELECT id AS intent FROM bridge_intent WHERE upstream_id=? UNION SELECT intent FROM bridge_delivery_ids WHERE id=? LIMIT 1", parent, parent).toArray()[0]?.intent;
     if (!origin) return;
     if (FAILED.has(string(payload.status))) {

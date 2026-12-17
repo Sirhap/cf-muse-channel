@@ -21,8 +21,14 @@ export class State extends Live {
       rows.push({seq:6,event_name:'message.assistant',message_id:'foreign',
         payload:{role:'assistant',status:'completed',content:'never publish',reply_to_message_id:'other-input'}});
       await this.ctx.storage.put('rows',rows);
-      sql.exec("UPDATE bridge_binding SET cursor=6");
-      sql.exec("DELETE FROM bridge_meta WHERE key='reviewed_v2'");
+      rows.push({seq:7,event_name:'message.assistant',message_id:'standalone',
+        payload:{role:'assistant',status:'completed',display_text:'direct'}});
+      rows.push({seq:8,event_name:'message.user',message_id:'foreign-user',payload:{}});
+      rows.push({seq:9,event_name:'message.assistant',message_id:'not-ours',
+        payload:{role:'assistant',status:'completed',display_text:'blocked'}});
+      await this.ctx.storage.put('rows',rows);
+      sql.exec("UPDATE bridge_binding SET cursor=9");
+      sql.exec("DELETE FROM bridge_meta WHERE key='reviewed_direct_v3'");
     }
     if (mode === '/late') {
       const rows = await this.ctx.storage.get('rows');
@@ -136,7 +142,7 @@ test('private named binding delivers scoped distinct replies without replay', as
     await fixture('/behind');
     assert.deepEqual(await fixture('/tick'),{connects:5,sends:2});
     const recovered=await read('after='+warning.next);
-    assert.deepEqual(recovered.items.map(x=>x.text),['recovered']);
+    assert.deepEqual(recovered.items.map(x=>x.text),['recovered','direct']);
     assert.deepEqual(await fixture('/tick'),{connects:6,sends:2});
     assert.deepEqual((await read('after='+recovered.next)).items,[]);
   } finally {
