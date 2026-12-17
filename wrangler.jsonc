@@ -20,6 +20,10 @@
       {
         "name": "MOBILE",
         "class_name": "ManagedChannels"
+      },
+      {
+        "name": "MUSE_WEB_NATIVE",
+        "class_name": "MuseWebNativeState"
       }
     ]
   },
@@ -35,6 +39,12 @@
       "new_sqlite_classes": [
         "ManagedChannels"
       ]
+    },
+    {
+      "tag": "muse-web-native-v1",
+      "new_sqlite_classes": [
+        "MuseWebNativeState"
+      ]
     }
   ],
   "triggers": {
@@ -48,6 +58,7 @@
     "AUTO_APPROVAL_EVENTS_ENABLED": "false",
     "AUTO_APPROVAL_ALLOW_ALL": "false",
     "AUTO_APPROVAL_POLICY_JSON": "{\"rules\":[]}",
-    "MANAGED_CHANNELS_ENABLED": "false"
+    "MANAGED_CHANNELS_ENABLED": "false",
+    "MUSE_WEB_NATIVE_ENABLED": "false"
   }
 }

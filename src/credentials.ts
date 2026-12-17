@@ -1,3 +1,4 @@
+import { MUSE_WEB_COOKIE_ONLY } from "./muse-web-native";
 import { initializeApprovalTotals } from "./approval-totals";
 import { DurableObject } from "cloudflare:workers";
 import { readGadgetInput, verifyGadget } from "./gadget";
@@ -341,7 +342,7 @@ export class MuseCredentials extends DurableObject<Env> {
     if (response.status === 101 && response.webSocket && (!requestedVm || response.headers.get(MUSE_VM_HEADER) === requestedVm)) {
       return response;
     }
-    if (!this.gadgets.status(accountId).configured) return response;
+    if (request.headers.get(MUSE_WEB_COOKIE_ONLY) === "1" || !this.gadgets.status(accountId).configured) return response;
 
     // A fallback connection must never substitute the VM of an existing session.
     const configuredVm = accountId === PRIMARY_ACCOUNT_ID ? this.env.MUSE_VM_ID : undefined;
