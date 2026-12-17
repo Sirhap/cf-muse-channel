@@ -37,8 +37,6 @@ const PAGE = 24;
 const HISTORY_PAGE = 12;
 const MAX_TEXT_BYTES = 16_000;
 const MAX_EVENT_TEXT_UNITS = 4_096;
-const MAX_DAILY = 5;
-const MAX_MANUAL_DAILY = 5;
 const OPEN_TIMEOUT_MS = 12_000;
 const encoder = new TextEncoder();
 
@@ -146,15 +144,11 @@ export class MuseWebNativeState extends DurableObject<MuseWebBindings> {
       // binding only; this never starts a session, sends text or arms a loop.
       const bound = this.binding();
       if (bound && bound.account !== this.env.MUSE_WEB_NATIVE_ACCOUNT) return error("muse_owner_mismatch", 409);
-      const day = Math.floor(Date.now() / 86_400_000);
-      const manualCount = this.meta("manual_day") === day ? this.meta("manual_count") : 0;
-      if (refresh === "1" && manualCount < MAX_MANUAL_DAILY && bound?.account === this.env.MUSE_WEB_NATIVE_ACCOUNT && bound && bound.cursor >= 0
+      if (refresh === "1" && bound?.account === this.env.MUSE_WEB_NATIVE_ACCOUNT && bound && bound.cursor >= 0
         && this.meta("active_until") <= Date.now() && this.meta("manual_after") <= Date.now()) {
         this.ctx.storage.transactionSync(() => {
           this.setMeta("manual_after", Date.now() + MANUAL_REFRESH_MS);
           this.setMeta("manual_pending", 1);
-          this.setMeta("manual_day", day);
-          this.setMeta("manual_count", manualCount + 1);
         });
         await this.wake(100);
       }
@@ -185,13 +179,9 @@ export class MuseWebNativeState extends DurableObject<MuseWebBindings> {
     }
     const now = Date.now();
     const queued = this.sql.exec<{ n: number }>("SELECT count(*) AS n FROM bridge_intent WHERE state='accepted'").one().n;
-    const day = Math.floor(now / 86_400_000);
-    const count = this.meta("day") === day ? this.meta("day_count") : 0;
-    if (queued >= 12 || count >= MAX_DAILY) return error("muse_web_limit", 429);
+    if (queued >= 12) return error("muse_web_limit", 429);
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("INSERT INTO bridge_intent(id,text,state,node,created) VALUES(?,?,'accepted',?,?)", id, text, "cf-web-" + crypto.randomUUID(), now);
-      this.setMeta("day", day);
-      this.setMeta("day_count", count + 1);
       this.setMeta("active_until", now + WINDOW);
     });
     await this.wake(100);

@@ -12,6 +12,7 @@ export class State extends Live {
   async fixture(request) {
     const sql = this.ctx.storage.sql;
     const mode = new URL(request.url).pathname;
+    if (mode === '/cooldown-elapsed') sql.exec("UPDATE bridge_meta SET value=0 WHERE key='manual_after'");
     if (mode === '/tick') await super.alarm();
     if (mode === '/expire') sql.exec("UPDATE bridge_meta SET value=? WHERE key='active_until'", Date.now() - 1);
     if (mode === '/behind') {
@@ -145,6 +146,16 @@ test('private named binding delivers scoped distinct replies without replay', as
     assert.deepEqual(recovered.items.map(x=>x.text),['recovered','direct']);
     assert.deepEqual(await fixture('/tick'),{connects:6,sends:2});
     assert.deepEqual((await read('after='+recovered.next)).items,[]);
+    await fixture('/expire');
+    await fixture('/tick');
+    for (let i=1; i<=6; i++) {
+      await fixture('/cooldown-elapsed');
+      await read('after=0&refresh=1');
+      assert.deepEqual(await fixture('/tick'), {connects:6+i,sends:2});
+    }
+    for (let i=1; i<=12; i++) assert.equal((await submit('batch-'+i,'text-'+i)).status,202);
+    assert.equal((await submit('batch-13','full')).status,429);
+    assert.equal((await submit('batch-6','text-6')).status,202);
   } finally {
     await mf.dispose();
   }
