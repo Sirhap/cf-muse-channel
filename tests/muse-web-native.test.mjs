@@ -95,6 +95,9 @@ test('private named binding delivers scoped distinct replies without replay', as
     assert.deepEqual(await read('after=0&refresh=1'),{items:[],next:0});
     assert.equal((await fixture('/tick')).connects,0);
     assert.deepEqual(await (await submit('first','question')).json(),{id:'first',state:'accepted'});
+    assert.deepEqual((await read('after=9007199254740991')).health, {
+      intent: 'accepted', bound: false, baseline: false, cursor: false, step: 0, pending: false,
+    });
     assert.equal((await submit('first','question')).status,202);
     assert.equal((await submit('first','different')).status,409);
     assert.deepEqual(await fixture('/tick'),{connects:1,sends:1});

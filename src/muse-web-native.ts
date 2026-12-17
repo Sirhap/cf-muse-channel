@@ -161,7 +161,10 @@ export class MuseWebNativeState extends DurableObject<MuseWebBindings> {
       const items = this.sql.exec<{ seq: number; id: string; text: string }>(
         "SELECT seq,id,text FROM bridge_event WHERE seq>? ORDER BY seq LIMIT ?", Number(after), PAGE,
       ).toArray();
-      return response({ items, next: items.at(-1)?.seq ?? Number(after) });
+      if (after !== "9007199254740991") return response({ items, next: items.at(-1)?.seq ?? Number(after) });
+      const info = this.sql.exec("SELECT state FROM bridge_intent ORDER BY intent_seq DESC LIMIT 1").toArray()[0];
+      const health = { intent: info?.state ?? "empty", bound: !!bound, baseline: !!bound && bound.cursor >= 0, cursor: !!bound && bound.cursor > 0, step: this.meta("web_step"), pending: !!this.sql.exec("SELECT 1 FROM bridge_pending LIMIT 1").toArray().length };
+      return response({ items, next: items.at(-1)?.seq ?? Number(after), health });
     }
     if (url.pathname !== "/message" || request.method !== "POST" || url.search) return error("not_found", 404);
     if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get("Content-Type") ?? "")) return error("json_required", 415);
@@ -215,6 +218,7 @@ export class MuseWebNativeState extends DurableObject<MuseWebBindings> {
     if (pinnedVm) headers.set(MUSE_VM_HEADER, pinnedVm);
     const upstream = await this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID)
       .fetch(new Request("https://internal" + MANAGED_MUSE_SOCKET, { headers, signal: AbortSignal.timeout(OPEN_TIMEOUT_MS) }));
+    this.setMeta("web_step", upstream.status);
     const vm = upstream.headers.get(MUSE_VM_HEADER) ?? "";
     if (upstream.status !== 101 || !upstream.webSocket || !vm || upstream.headers.get(MUSE_ACCOUNT_HEADER) !== account
       || (pinnedVm && vm !== pinnedVm) || upstream.headers.has(MUSE_GADGET_HEADER)) {
@@ -247,14 +251,19 @@ export class MuseWebNativeState extends DurableObject<MuseWebBindings> {
     let next = POLL_MS;
     let rpc: BridgeRpc | undefined;
     try {
+      this.setMeta("web_step", 1);
       const connected = await this.connectUpstream(account, bound?.vm);
       rpc = connected.rpc;
       if (active && !manual && this.meta("active_until") <= Date.now()) return;
+      this.setMeta("web_step", 2);
       let binding = bound ?? await this.createBinding(rpc, account, connected.vm);
+      this.setMeta("web_step", 3);
       if (binding.cursor === -1) binding = await this.baseline(rpc, binding);
       if (active && this.meta("active_until") > Date.now()) await this.submit(rpc, binding);
       if (!manual && this.meta("active_until") <= Date.now()) return;
+      this.setMeta("web_step", 4);
       const more = await this.collect(rpc, binding, manual);
+      this.setMeta("web_step", 5);
       if (more || this.sql.exec("SELECT 1 FROM bridge_intent WHERE state='accepted' LIMIT 1").toArray().length) next = 100;
     } catch {
       next = FAILURE_BACKOFF_MS;
