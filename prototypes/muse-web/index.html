@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ebefe9">
+  <title>Muse · 网页聊天原型</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside>
+      <div class="brand"><span aria-hidden="true">✦</span> Muse</div>
+      <p class="section">会话</p>
+      <div class="selected"><b>✦</b><div>Muse 助手<small>独立网页会话</small></div></div>
+      <p class="aside-note">消息会独立抵达，不必留在当前提问页面等待。</p>
+    </aside>
+    <main>
+      <header><div class="identity"><b aria-hidden="true">✦</b><div><h1>Muse 助手</h1><p id="status" role="status">连接中</p></div></div><span class="badge">本地模拟</span></header>
+      <div class="testbar"><button type="button" id="sample">演示主动消息</button><button type="button" id="connection">模拟断线</button></div>
+      <section class="timeline" id="timeline" aria-label="聊天记录" tabindex="0">
+        <div class="intro" id="intro"><span>✦</span><h2>消息会自己到达</h2><p>点「演示主动消息」，不用提问也能依次收到进度和媒体。演示途中可断线，再点重连查看补收。</p></div>
+        <ol id="messages" role="log" aria-label="新消息"></ol>
+      </section>
+      <form id="composer"><label for="draft" class="sr">输入信息</label><input id="draft" placeholder="给 Muse 发消息…" maxlength="500" autocomplete="off"><button type="submit" aria-label="发送">发送 <span aria-hidden="true">↑</span></button></form>
+      <p class="footnote" id="notice" role="status">仅使用模拟数据，未连接真实 Muse。</p>
+    </main>
+  </div>
+</body>
+</html>
