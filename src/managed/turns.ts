@@ -27,6 +27,8 @@ export class NativeTurns {
     this.store.sql.exec("CREATE INDEX IF NOT EXISTS native_turns_session_phase ON native_turns(session,phase,input_at)");
     this.store.sql.exec("CREATE INDEX IF NOT EXISTS native_turns_muse_message ON native_turns(session,muse_message)");
     this.store.sql.exec("CREATE INDEX IF NOT EXISTS native_turns_recent ON native_turns(input_at)");
+    this.store.sql.exec(`CREATE INDEX IF NOT EXISTS native_open_turns ON native_turns(input_at,session)
+      WHERE phase IN ('attempting','submitted','received')`);
     this.store.sql.exec(`CREATE TABLE IF NOT EXISTS native_reply_parents (
       session TEXT NOT NULL, muse_reply TEXT NOT NULL, parent TEXT NOT NULL, output_task_id INTEGER NOT NULL,
       PRIMARY KEY(session,muse_reply))`);
@@ -87,11 +89,13 @@ export class NativeTurns {
 
   // Never LIMIT the unacknowledged turns: a burst can exceed any fixed top-N.
   candidateInputs(session: string, includeSubmitted: boolean): Candidate[] {
+    // A parameterized OR forces a scan of every submitted turn even on an empty page.
+    const states = includeSubmitted ? "t.state IN ('unknown','submitting','submitted')" : "t.state='unknown'";
     return this.store.sql.exec<Candidate>(`SELECT t.*,COALESCE(n.device_id,json_extract(d.value,'$')) device_id
       FROM tasks t LEFT JOIN native_turns n ON n.task_id=t.id
       LEFT JOIN metadata d ON d.key='device:' || t.id AND n.task_id IS NULL
       WHERE t.session=? AND n.receipt_seq IS NULL AND (n.task_id IS NOT NULL OR d.key IS NOT NULL)
-        AND (t.state='unknown' OR (?=1 AND t.state IN ('submitting','submitted')))`, session, Number(includeSubmitted)).toArray();
+        AND ${states}`, session).toArray();
   }
 
   linkReply(session: string, reply: string, event: Record<string,unknown>, replyTaskId: number) {

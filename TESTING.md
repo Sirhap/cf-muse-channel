@@ -21,9 +21,11 @@ npm run test:all
 npm run build
 ```
 
-当前 `test:all` 依次执行类型检查、Worker 测试、Python 离线测试、管理台和 Cookie 扩展脚本测试，以及账号并发和运行时重启集成测试。最后一组直接构建本地 Worker，在临时磁盘中保存 SQL 数据并完整关闭、重建运行时；测试结束清理自己创建的进程和目录，不触碰生产 DO。
+当前 `test:all` 依次执行类型检查、Worker 测试、Python 离线测试、管理台和 Cookie 扩展脚本测试，以及账号并发、共享机器人网关、iOS 客户端兼容和运行时重启集成测试。最后一组直接构建本地 Worker，在临时磁盘中保存 SQL 数据并完整关闭、重建运行时；测试结束清理自己创建的进程和目录，不触碰生产 DO。
 
 Worker 测试使用合成凭证，出站请求由本地模拟服务处理。并发测试在独立的账号和协调器对象之间控制换证时序，验证同 ID 创建冲突和续期中删除重建。管理台脚本测试覆盖账号池轮询、请求合并、推送回执和草稿保留。本地测试不调用真实 Muse 或腾讯渠道。
+
+`tests/idle-cost.test.ts` 使用本地 workerd 的 `rowsRead` 和 `rowsWritten` 检查空闲调度开销，覆盖 1,000 个当前会话、1,000 个旧会话、长对话的空历史页和旧表升级。用量检查只统计测试指定的查询，排除建表、回填和构造测试数据的开销。
 
 安装 Bun 后可另跑 `bun test extensions/gadget-token/write-lock.test.ts`。用 `.venv/bin/python -O -m unittest discover -s tests -p 'test_live_smoke.py'` 验证 Python 优化模式下的冒烟检查。上述命令只使用本地测试数据。
 

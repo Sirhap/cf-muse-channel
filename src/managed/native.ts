@@ -54,7 +54,7 @@ type Commit = <T>(operation: () => T) => T;
 /** Native Muse owns turn scheduling. This relay persists transport receipts only. */
 export class NativeConversations {
   readonly turns: NativeTurns;
-  private quietAfter = "";
+  private quietAfter?: { checked: number; session: string };
   private resolving = new Map<string, Promise<MuseOwner>>();
   private runnerChecks = new Map<string, { at: number; running: boolean }>();
 
@@ -91,6 +91,22 @@ export class NativeConversations {
     store.sql.exec(`CREATE INDEX IF NOT EXISTS native_gadget_early_expiry ON native_gadget_early_final(observed_at)`);
     store.sql.exec("CREATE INDEX IF NOT EXISTS native_retry_due ON native_sessions(history_retry_at) WHERE history_retry_at>0");
     store.sql.exec("CREATE INDEX IF NOT EXISTS native_more ON native_sessions(session) WHERE history_more=1");
+    // Keep old generations available for explicit recovery, out of recurring idle scans.
+    // A late /session/start can also finish after /new, so fence both insertion and retirement.
+    if (!columns.some(({ name }) => name === "retired")) commit(() => {
+      store.sql.exec("ALTER TABLE native_sessions ADD COLUMN retired INTEGER NOT NULL DEFAULT 0");
+      store.sql.exec(`UPDATE native_sessions SET retired=1 WHERE NOT EXISTS (
+        SELECT 1 FROM conversations c WHERE c.id=native_sessions.conversation AND c.generation=native_sessions.generation)`);
+    });
+    store.sql.exec(`CREATE TRIGGER IF NOT EXISTS native_session_late_insert AFTER INSERT ON native_sessions
+      WHEN NOT EXISTS(SELECT 1 FROM conversations WHERE id=NEW.conversation AND generation=NEW.generation)
+      BEGIN UPDATE native_sessions SET retired=1 WHERE session=NEW.session; END`);
+    store.sql.exec(`CREATE TRIGGER IF NOT EXISTS native_session_retire AFTER UPDATE OF generation ON conversations
+      WHEN OLD.generation<>NEW.generation BEGIN
+        UPDATE native_sessions SET retired=1 WHERE conversation=OLD.id AND generation=OLD.generation;
+      END`);
+    store.sql.exec(`CREATE INDEX IF NOT EXISTS native_scan_due ON native_sessions(awaiting,last_checked,session)
+      WHERE retired=0 AND history_retry_at=0`);
     this.turns = new NativeTurns(store, commit);
     store.sql.exec("CREATE INDEX IF NOT EXISTS native_working ON native_runner_snapshot(observed_at,session) WHERE runner='working'");
   }
@@ -156,37 +172,51 @@ export class NativeConversations {
   /** Fetch only due sessions. Pending receipts and incomplete replies bypass the quiet-session cadence. */
   dueSessions(now: number): NativeSession[] {
     const urgent = this.store.sql.exec<NativeSession>(`WITH due(session) AS (
-      SELECT session FROM native_sessions WHERE history_more=1 OR (history_retry_at>0 AND history_retry_at<=?)
+      SELECT session FROM native_sessions WHERE history_more=1
+      UNION SELECT session FROM native_sessions WHERE history_retry_at>0 AND history_retry_at<=?
       UNION SELECT session FROM native_pending_assistant
       UNION SELECT session FROM native_turns WHERE input_at>=? AND phase IN ('attempting','submitted','received')
       UNION SELECT r.session FROM native_runner_snapshot r JOIN native_sessions n USING(session)
         WHERE r.runner='working' AND (r.observed_at>=? OR n.last_checked<=?)
-      UNION SELECT n.session FROM conversations c JOIN native_sessions n
-        ON n.conversation=c.id AND n.generation=c.generation
-        WHERE n.awaiting=1 AND n.last_checked<=?
     ) SELECT n.* FROM due JOIN native_sessions n USING(session)
       WHERE n.history_retry_at<=? ORDER BY n.last_checked`,
-      now, now-RECENT_TURN_MS, now-RUNNER_FRESH_MS, now-IDLE_HISTORY_MS,
-      now-IDLE_HISTORY_MS, now).toArray();
-
-    // An unreachable session may leave last_checked unchanged. Rotate even on a failed scan.
-    const quiet = this.store.sql.exec<NativeSession>(`SELECT n.* FROM conversations c JOIN native_sessions n
-      ON n.conversation=c.id AND n.generation=c.generation
-      WHERE n.awaiting=0 AND n.last_checked<=? AND n.history_retry_at=0
-      ORDER BY n.session<=?,n.session LIMIT ?`, now-SETTLED_HISTORY_MS, this.quietAfter, SETTLED_HISTORY_BATCH).toArray();
-    if (!quiet.length) return urgent;
-    this.quietAfter = quiet[quiet.length-1].session;
+      now, now-RECENT_TURN_MS, now-RUNNER_FRESH_MS, now-IDLE_HISTORY_MS, now).toArray();
     const active = new Set(urgent.map(row => row.session));
+    const waiting = this.store.sql.exec<NativeSession>(`SELECT * FROM native_sessions
+      WHERE retired=0 AND history_retry_at=0 AND awaiting=1 AND last_checked<=?
+      ORDER BY last_checked`, now-IDLE_HISTORY_MS).toArray();
+    for (const row of waiting) if (!active.has(row.session)) urgent.push(row);
+
+    // Seek from the previous batch instead of sorting every overdue row on each wake.
+    // Failed reads leave last_checked unchanged, so wrap once to avoid starving newer sessions.
+    const cutoff = now - SETTLED_HISTORY_MS;
+    const previous = this.quietAfter;
+    const page = (wrap: boolean, limit: number) => {
+      const range = previous ? `AND (last_checked,session) ${wrap ? "<=" : ">"} (?,?)` : "";
+      const bounds = previous ? [previous.checked, previous.session] : [];
+      return this.store.sql.exec<NativeSession>(`SELECT * FROM native_sessions
+        WHERE retired=0 AND history_retry_at=0 AND awaiting=0 AND last_checked<=? ${range}
+        ORDER BY last_checked,session LIMIT ?`, cutoff, ...bounds, limit).toArray();
+    };
+    const quiet = page(false, SETTLED_HISTORY_BATCH);
+    if (previous && quiet.length < SETTLED_HISTORY_BATCH) {
+      quiet.push(...page(true, SETTLED_HISTORY_BATCH - quiet.length));
+    }
+    const last = quiet.at(-1);
+    this.quietAfter = last && { checked: last.last_checked, session: last.session };
     return urgent.concat(quiet.filter(row => !active.has(row.session)));
   }
 
   /** Absolute idle deadline. Project a successful scan only for the pre-I/O recovery alarm. */
   nextIdleCheck(now: number, projected = false): number | null {
-    const { at } = this.store.sql.exec<{ at: number | null }>(`SELECT
-      MIN(MAX(n.last_checked,?) + CASE WHEN n.awaiting=1 THEN ? ELSE ? END) at
-      FROM conversations c JOIN native_sessions n ON n.conversation=c.id AND n.generation=c.generation
-      WHERE n.history_retry_at=0`, projected ? now : 0, IDLE_HISTORY_MS, SETTLED_HISTORY_MS).one();
-    return at === null ? null : Math.max(now, at);
+    // Two ordered index seeks avoid re-reading every session for a single MIN(expression).
+    const first = (awaiting: number, delay: number) => {
+      const row = this.store.sql.exec<{ last_checked: number }>(`SELECT last_checked FROM native_sessions
+        WHERE retired=0 AND history_retry_at=0 AND awaiting=? ORDER BY last_checked LIMIT 1`, awaiting).toArray()[0];
+      return row ? Math.max(row.last_checked, projected ? now : 0) + delay : Infinity;
+    };
+    const at = Math.min(first(1, IDLE_HISTORY_MS), first(0, SETTLED_HISTORY_MS));
+    return Number.isFinite(at) ? Math.max(now, at) : null;
   }
 
   needsHistoryCheck() {
