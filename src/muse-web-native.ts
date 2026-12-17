@@ -22,7 +22,7 @@ interface BridgeRpc {
   close(): void;
 }
 
-const ROUTE = "standalone-web-v1";
+const ROUTE = "standalone-web-direct-v2";
 export const MUSE_WEB_COOKIE_ONLY = "X-Muse-Internal-Web-Cookie-Only";
 const ID = /^[A-Za-z0-9._:-]{1,180}$/;
 const SECRET = /^[a-f0-9]{64}$/;

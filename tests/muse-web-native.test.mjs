@@ -59,7 +59,7 @@ export class State extends Live {
 }
 export default {fetch(request, env) {
   if (new URL(request.url).hostname !== 'fixture.test') return new Response(null,{status:404});
-  return env.MUSE_WEB_NATIVE.getByName('standalone-web-v1').fixture(request);
+  return env.MUSE_WEB_NATIVE.getByName('standalone-web-direct-v2').fixture(request);
 }};
 `;
 const consumer = String.raw`
