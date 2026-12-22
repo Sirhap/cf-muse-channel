@@ -25,7 +25,7 @@ const MAX_JSON_BYTES = 256 * 1024;
 /** 短效 access_token 内存缓存窗口，减少多连接并发或重连时的重复 auth/check RTT。 */
 const ACCESS_TOKEN_TTL_MS = 45_000;
 
-type SafeFailure = { stage: string; error: string; upstream_status?: number };
+type SafeFailure = { stage: string; error: string; upstream_status?: number; category?: string };
 export interface CredentialState {
   seed: string;
   cookies: CookieJar;
@@ -170,7 +170,8 @@ export class CookieController {
       this.cachedAccess = undefined;
     }
     state.lastCheckedAt = Date.now();
-    state.lastError = { stage: failure.stage, error: failure.code, upstream_status: failure.upstreamStatus };
+    state.lastError = { stage: failure.stage, error: failure.code, upstream_status: failure.upstreamStatus,
+      ...(failure.category && { category: failure.category }) };
     // A generic 403 can be an origin/proxy denial; do not mislabel it as expired credentials.
     state.needsLogin = state.needsLogin || (failure.stage === "/api/auth/check" && failure.upstreamStatus === 401);
     this.persist(state);
@@ -465,6 +466,7 @@ export class ProbeError extends Error {
     readonly stage: string,
     readonly code: string,
     readonly upstreamStatus?: number,
+    readonly category?: string,
   ) {
     super(code);
   }
@@ -486,6 +488,31 @@ function museRequestHeaders(cookieHeaderValue: string, extra?: HeadersInit): Hea
   return headers;
 }
 
+/** Only fixed categories can leave this boundary. Never retain arbitrary upstream text or headers. */
+async function unavailableCategory(response: Response) {
+  const type = response.headers.get("content-type") ?? "";
+  const reader = response.body?.getReader();
+  let text = "";
+  if (reader) {
+    try {
+      const { value } = await reader.read();
+      text = new TextDecoder().decode(value?.subarray(0, 4096));
+    } catch { /* Body failure must not hide the HTTP status. */ }
+    finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  }
+  if (response.headers.get("x-vercel-mitigated") === "challenge" || /security checkpoint/i.test(text)) return "checkpoint";
+  if (response.headers.has("x-vercel-error")) return "hosting_error";
+  if (/maintenance/i.test(text)) return "maintenance";
+  if (/rate.limit|too many requests/i.test(text)) return "rate_limit";
+  if (/temporarily unavailable|service unavailable/i.test(text)) return "service_unavailable";
+  if (/upstream|bad gateway/i.test(text)) return "gateway";
+  if (/timeout|timed out/i.test(text)) return "timeout";
+  if (/auth.*fail|auth.*unavailable/i.test(text)) return "auth_unavailable";
+  if (/access denied|forbidden/i.test(text)) return "denied";
+  if (/json/i.test(type)) return "json";
+  return /html/i.test(type) ? "html" : "other";
+}
+
 /** Read bounded auth JSON. Upstream payloads and exception messages never leave this boundary. */
 async function authJson(path: string, session: CookieSession, init: RequestInit = {}): Promise<Record<string, unknown>> {
   const headers = museRequestHeaders(session.header(path), init.headers);
@@ -501,6 +528,7 @@ async function authJson(path: string, session: CookieSession, init: RequestInit 
     } catch {
       throw new ProbeError(path, "network_failed");
     }
+    if (response.status === 503) throw new ProbeError(path, "upstream_http_error", 503, await unavailableCategory(response));
     if (!response.ok) {
       await response.body?.cancel();
       throw new ProbeError(path, "upstream_http_error", response.status);

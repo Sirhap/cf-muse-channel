@@ -117,3 +117,19 @@ describe("credential failure matrix and persistence", () => {
     });
   });
 });
+
+it.each([
+  ["application/json", '{"error":"Maintenance","details":"private"}', "maintenance"],
+  ["application/json", '{"error":"private"}', "json"],
+  ["text/html", "<title>Vercel Security Checkpoint</title>private", "checkpoint"],
+  ["text/plain", "private", "other"],
+])("classifies 503 without storing bodies or changing credentials (%s)", async (type, body, category) => {
+  const store = memory();
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 503, headers: {
+    "Content-Type": type, "Set-Cookie": "hatch_sess=private", "X-Vercel-Id": "private",
+  } })));
+  const result = await new CookieController(bindings, store).refresh();
+  expect(result.last_error).toMatchObject({ upstream_status: 503, category });
+  expect(result.needs_login).toBe(false);
+  expect(JSON.stringify([result, store.load()])).not.toContain("private");
+});

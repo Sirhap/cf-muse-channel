@@ -96,7 +96,7 @@ export async function verifyGadget(credentials: GadgetCredentials): Promise<Gadg
 }
 
 export type GadgetSocket = { kind: "ready"; socket: Response }
-  | { kind: "temporary" | "unavailable" | "access_rejected" };
+  | { kind: "temporary" | "unavailable" | "access_rejected"; upstream_status?: number };
 
 /** Use the VM token for the gateway upgrade. A pinned session requires that exact VM. */
 export async function openGadgetSocket(accessToken: string,
@@ -126,7 +126,10 @@ export async function openGadgetSocket(accessToken: string,
         headers: { [MUSE_VM_HEADER]: vm.id, [MUSE_GADGET_HEADER]: "1" } }) };
     } catch (error) {
       // Refresh the edge's VM token once. This is independent of rotating the device credential.
-      if (!(error instanceof ProbeError) || ![401, 403].includes(error.upstreamStatus ?? 0)) return { kind: "temporary" };
+      if (!(error instanceof ProbeError) || !error.upstreamStatus) return { kind: "temporary" };
+      if (attempt || ![401, 403].includes(error.upstreamStatus)) {
+        return { kind: "temporary", upstream_status: error.upstreamStatus };
+      }
     }
   }
   return { kind: "temporary" };

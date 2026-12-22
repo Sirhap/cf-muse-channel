@@ -77,7 +77,7 @@ export class GadgetStore {
     try {
       const { accessToken } = JSON.parse(row.value) as GadgetCredentials;
       const result = await openGadgetSocket(accessToken, undefined, () => { stage = "websocket"; });
-      if (result.kind !== "ready") return { ok: false, stage, error: result.kind };
+      if (result.kind !== "ready") return { ok: false, stage, error: result.kind, upstream_status: result.upstream_status };
       stage = "noise";
       rpc = await MuseRpc.connect(result.socket.webSocket!);
       stage = "subscription";
