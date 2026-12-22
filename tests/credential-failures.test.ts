@@ -155,3 +155,22 @@ it("checks session availability only on an explicit 503 probe, retaining rotatio
   expect(store.load()?.lastError).toMatchObject({ upstream_status: 503, category: "session_refresh" });
   expect(store.load()?.cookies.hatch_sess.value).toBe("rotated");
 });
+
+it.each([401, 503])("reports the independent session HTTP %i without marking the auth 503 as expired", async status => {
+  await runInDurableObject(env.CREDENTIALS.getByName("auth-unavailable-" + status), async instance => {
+    const upstream = vi.fn(async (input: RequestInfo | URL) => String(input).endsWith("/api/auth/check")
+      ? Response.json({ type: "admission", detail: "private" }, { status: 503 })
+      : Response.json({ error: "private" }, { status }));
+    vi.stubGlobal("fetch", upstream);
+    const response = await instance.fetch(new Request("https://internal/admin/probe-rpc", { method: "POST" }));
+    expect(response.status).toBe(502);
+    const result = await response.json();
+    expect(result).toMatchObject({ ok: false, session_status: status, session_error: "upstream_http_error" });
+    const snapshot = await (await instance.fetch(new Request("https://internal/admin/cookie"))).json();
+    expect(snapshot).toMatchObject({ needs_login: false, last_error: {
+      stage: "/api/auth/check", upstream_status: 503, category: "admission",
+    } });
+    expect(JSON.stringify([snapshot, result])).not.toContain("private");
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+});

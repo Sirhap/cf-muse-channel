@@ -1433,7 +1433,9 @@ export const adminScript = String.raw`
       if (acc.vm_id) subParts.push("VM " + acc.vm_id.slice(0, 8) + "…");
       if (hasGadget) subParts.push(acc.gadget_refresh_error === "refresh_token_rejected"
         ? "Gadget 需重新配对" : acc.gadget_refresh_error ? "Gadget 续期异常" : "Gadget 已配置");
-      if (acc.last_error && !isVmSleeping) subParts.push("异常: " + acc.last_error.stage + "/" + acc.last_error.error);
+      if (acc.last_error?.stage === "/api/auth/check" && acc.last_error.upstream_status === 503) {
+        subParts.push("Muse 认证返回 503，请点“测活”检查会话");
+      } else if (acc.last_error && !isVmSleeping) subParts.push("异常: " + acc.last_error.stage + "/" + acc.last_error.error);
       if (subParts.length > 0) {
         const subRow = document.createElement("div");
         subRow.className = "account-cell-sub mono";
@@ -1523,7 +1525,13 @@ export const adminScript = String.raw`
             (d, ok) => ({
               text: ok
                 ? "[" + acc.label + "] 测活正常（RPC 耗时 " + (d.latency_ms ?? "—") + " ms）。"
-                : "[" + acc.label + "] RPC 测活失败（若为休眠账号，首次对话将唤醒）。",
+                : "[" + acc.label + "] " + (d.session_status === 401
+                  ? "认证返回 503，当前会话返回 401。请在 muse.ai 确认登录后，重新导入此账号的 Cookie。"
+                  : d.session_status === 200
+                    ? "认证返回 503，会话接口仍可访问。请稍后重试。"
+                    : d.session_error
+                      ? "认证返回 503，暂时无法验证会话。请稍后重试。"
+                      : "RPC 测活失败，请检查账号状态和上游连接。"),
               tone: ok ? "good" : "warning",
             }),
             acc.id,
