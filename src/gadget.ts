@@ -62,11 +62,13 @@ type GadgetVerification = { ok: true } | {
 };
 
 async function discoverGadgetVms(accessToken: string): Promise<{ ok: true; vms: unknown[] } | Exclude<GadgetVerification, { ok: true }>> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
   try {
     const response = await fetch(GADGET_API + "/fetch_vms", {
       headers: { ...GADGET_HEADERS, Authorization: `Bearer ${accessToken}` },
       redirect: "manual",
-      signal: AbortSignal.timeout(15_000),
+      signal: controller.signal,
     });
     if (!response.ok) {
       await response.body?.cancel();
@@ -79,7 +81,7 @@ async function discoverGadgetVms(accessToken: string): Promise<{ ok: true; vms: 
     return { ok: true, vms };
   } catch {
     return { ok: false, error: "gadget_api_unavailable" };
-  }
+  } finally { clearTimeout(timeout); }
 }
 
 /** Verify the supplied access token through read-only VM discovery, with no token rotation. */
@@ -136,30 +138,32 @@ export type GadgetRefreshError = "refresh_token_rejected" | "gadget_api_unavaila
 export async function refreshGadget(credentials: GadgetCredentials): Promise<
   { ok: true; credentials: GadgetCredentials } | { ok: false; error: GadgetRefreshError }
 > {
-  let response: Response;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
   try {
-    const refreshToken = credentials.refreshToken.split(":").at(-1);
-    if (!refreshToken) return { ok: false, error: "refresh_token_rejected" };
-    response = await fetch(GADGET_API + "/device_token/refresh", {
+    const current = credentials.refreshToken.split(":").at(-1);
+    if (!current) return { ok: false, error: "refresh_token_rejected" };
+    const response = await fetch(GADGET_API + "/device_token/refresh", {
       method: "POST",
-      headers: { ...GADGET_HEADERS, Authorization: `Bearer hatch_refresh:${refreshToken}`, "Content-Type": "application/json" },
+      headers: { ...GADGET_HEADERS, Authorization: `Bearer hatch_refresh:${current}`, "Content-Type": "application/json" },
       body: JSON.stringify({ device_id: credentials.deviceId, sdk_token: credentials.sdkToken }),
       redirect: "manual",
-      signal: AbortSignal.timeout(15_000),
+      signal: controller.signal,
     });
-  } catch {
-    return { ok: false, error: "gadget_api_unavailable" };
-  }
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    return { ok: false, error: response.status === 401 ? "refresh_token_rejected" : "gadget_api_unavailable" };
-  }
-  try {
-    const data = object(JSON.parse(await readBoundedBody(response, 32_768, "gadget_response_too_large")));
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return { ok: false, error: response.status === 401 ? "refresh_token_rejected" : "gadget_api_unavailable" };
+    }
+    let data;
+    try {
+      data = object(JSON.parse(await readBoundedBody(response, 32_768, "gadget_response_too_large")));
+    } catch { return { ok: false, error: "invalid_refresh_response" }; }
     const payload = object(data?.payload ?? data);
     const accessToken = token(payload?.access_token, BEARER_TOKEN);
     const refreshToken = token(payload?.refresh_token, BEARER_TOKEN);
     if (accessToken && refreshToken) return { ok: true, credentials: { ...credentials, accessToken, refreshToken } };
-  } catch { /* Invalid responses must leave the saved pair intact. */ }
-  return { ok: false, error: "invalid_refresh_response" };
+    return { ok: false, error: "invalid_refresh_response" };
+  } catch {
+    return { ok: false, error: "gadget_api_unavailable" };
+  } finally { clearTimeout(timeout); }
 }
