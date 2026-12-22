@@ -1,18 +1,27 @@
 import { expect, it } from 'vitest';
 import fixture from './fixtures/noise-python.json';
+import { x25519 } from '@noble/curves/ed25519';
 import { NoiseXX } from '../src/noise';
 import { fields, getBytes, getNumber, join, bytesField, numberField } from '../src/wire';
 const unhex = (value: string) => Uint8Array.from(value.match(/../g)!, (pair) => parseInt(pair, 16));
 const hex = (value: Uint8Array) => Array.from(value, (byte) => byte.toString(16).padStart(2, '0')).join('');
+async function fixturePair(value: number) {
+ const raw = new Uint8Array(32).fill(value);
+ const pub = x25519.getPublicKey(raw);
+ const encode = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/, '');
+ const privateKey = await crypto.subtle.importKey('jwk', {kty:'OKP', crv:'X25519', x:encode(pub), d:encode(raw)}, 'X25519', false, ['deriveBits']);
+ const publicKey = await crypto.subtle.importKey('raw', pub, 'X25519', true, []);
+ return {privateKey, publicKey};
+}
 it('interoperates with Python Noise XX handshake and both directional transport keys', async () => {
- const noise = new NoiseXX(new Uint8Array(32).fill(1), new Uint8Array(32).fill(2));
+ const noise = new NoiseXX(await fixturePair(1), await fixturePair(2));
  expect(hex(await noise.first())).toBe(fixture.first);
  expect(hex(await noise.third(unhex(fixture.second)))).toBe(fixture.third);
  expect(hex(await noise.encrypt(new TextEncoder().encode('worker-rpc')))).toBe(fixture.encrypted_request);
  expect(new TextDecoder().decode(await noise.decrypt(unhex(fixture.encrypted_response)))).toBe('muse-response');
 });
 it('rejects altered handshake ciphertext', async () => {
- const noise = new NoiseXX(new Uint8Array(32).fill(1), new Uint8Array(32).fill(2));
+ const noise = new NoiseXX(await fixturePair(1), await fixturePair(2));
  await noise.first();const second=unhex(fixture.second);second[40]^=1;
  await expect(noise.third(second)).rejects.toThrow();
 });

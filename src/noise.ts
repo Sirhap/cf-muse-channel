@@ -1,4 +1,3 @@
-import { x25519 } from '@noble/curves/ed25519';
 import { bytesField as b, bytesPrefix, numberField as n, fields, getBytes, getNumber, join, utf8 } from './wire';
 
 const EMPTY: Uint8Array = new Uint8Array();
@@ -54,10 +53,12 @@ export class NoiseXX {
   private cipher = new Cipher();
   private send = new Cipher();
   private receive = new Cipher();
-  private ephemeral: Uint8Array;
-  private staticKey: Uint8Array;
-  constructor(ephemeral = crypto.getRandomValues(new Uint8Array(32)), staticKey = crypto.getRandomValues(new Uint8Array(32))) {
-    this.ephemeral = ephemeral; this.staticKey = staticKey;
+  constructor(private ephemeral?: CryptoKeyPair, private staticKey?: CryptoKeyPair) {}
+
+  private async agreement(key: CryptoKeyPair, remote: Uint8Array) {
+    const peer = await crypto.subtle.importKey('raw', owned(remote), 'X25519', false, []);
+    const algorithm = { name: 'X25519', public: peer };
+    return new Uint8Array(await crypto.subtle.deriveBits(algorithm, key.privateKey, 256));
   }
   private async mixHash(data: Uint8Array) { this.transcript = await hash(join(this.transcript, data)); }
   private async mixKey(data: Uint8Array) {
@@ -74,18 +75,21 @@ export class NoiseXX {
     this.transcript = name.length <= 32 ? join(name, new Uint8Array(32 - name.length)) : await hash(name);
     this.chaining = this.transcript;
     await this.mixHash(EMPTY); // Empty prologue is still hashed by the Noise protocol.
-    const publicKey = x25519.getPublicKey(this.ephemeral); await this.mixHash(publicKey);
+    this.ephemeral ??= await crypto.subtle.generateKey('X25519', false, ['deriveBits']) as CryptoKeyPair;
+    const publicKey = new Uint8Array(await crypto.subtle.exportKey('raw', this.ephemeral.publicKey) as ArrayBuffer);
+    await this.mixHash(publicKey);
     return join(publicKey, await this.encryptHandshake(EMPTY));
   }
   async third(second: Uint8Array): Promise<Uint8Array> {
-    if (second.length < 96) throw new Error('noise_invalid_handshake');
+    if (!this.ephemeral || second.length < 96) throw new Error('noise_invalid_handshake');
     const remoteEphemeral = second.slice(0, 32); await this.mixHash(remoteEphemeral);
-    await this.mixKey(x25519.getSharedSecret(this.ephemeral, remoteEphemeral));
+    await this.mixKey(await this.agreement(this.ephemeral, remoteEphemeral));
     const remoteStatic = await this.decryptHandshake(second.slice(32, 80));
-    await this.mixKey(x25519.getSharedSecret(this.ephemeral, remoteStatic));
+    await this.mixKey(await this.agreement(this.ephemeral, remoteStatic));
     await this.decryptHandshake(second.slice(80));
-    const encryptedStatic = await this.encryptHandshake(x25519.getPublicKey(this.staticKey));
-    await this.mixKey(x25519.getSharedSecret(this.staticKey, remoteEphemeral));
+    this.staticKey ??= await crypto.subtle.generateKey('X25519', false, ['deriveBits']) as CryptoKeyPair;
+    const encryptedStatic = await this.encryptHandshake(new Uint8Array(await crypto.subtle.exportKey('raw', this.staticKey.publicKey) as ArrayBuffer));
+    await this.mixKey(await this.agreement(this.staticKey, remoteEphemeral));
     const final = join(encryptedStatic, await this.encryptHandshake(EMPTY));
     const [send, receive] = await hkdf(this.chaining, EMPTY);
     await this.send.initialize(send); await this.receive.initialize(receive);
