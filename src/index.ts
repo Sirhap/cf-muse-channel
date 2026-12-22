@@ -4,11 +4,13 @@ import type { AdminSessions } from "./admin-session";
 import { authorized, json, relayKeyForHost, type RelayKeyBindings } from "./http";
 import { OPENCHAT_MEDIA_CONTENT, OPENCHAT_MEDIA_PAGE, openChatVideoPage, verifyVideoAccess, videoAccessToken, videoUnavailable } from "./openchat-media-links";
 import { CHAT_COMPLETIONS, CHAT_MODELS, chatKey, routeOpenAiChat } from "./openai-chat";
+import { MUSE_WEB_COOKIE_ONLY } from "./muse-web-native";
 export { ManagedChannels } from "./managed/runtime";
 export { MuseCredentials } from "./credentials";
+export { MuseWebNative, MuseWebNativeState } from "./muse-web-native";
 
 const INTERNAL_HEADERS = [
-  BOT_SCOPE_HEADER, "X-Muse-Internal-Isolated", "X-Muse-Internal-Account", "X-Muse-Internal-Generation",
+  BOT_SCOPE_HEADER, MUSE_WEB_COOKIE_ONLY, "X-Muse-Internal-Isolated", "X-Muse-Internal-Account", "X-Muse-Internal-Generation",
 ];
 
 const MUSE_ORIGIN = "https://muse.ai";
