@@ -159,17 +159,21 @@ export async function scheduledReceiver(env: Env) {
   const stop = new AbortController();
   let begin!: (value: Start | null) => void;
   const start = new Promise<Start | null>(resolve => { begin = resolve; });
+  let disconnected!: () => void;
+  const closed = new Promise<void>(resolve => { disconnected = resolve; });
   const finish = () => { stop.abort(); begin(null); };
-  control.addEventListener("close", finish);
-  control.addEventListener("error", finish);
+  const disconnect = () => { finish(); disconnected(); };
+  control.addEventListener("close", disconnect);
+  control.addEventListener("error", disconnect);
   control.addEventListener("message", event => {
     try { begin(JSON.parse(String(event.data))); } catch { finish(); }
   });
   control.accept();
   const timer = setTimeout(finish, 220_000);
+  let subscription: Promise<void> | undefined;
   try {
     if (env.AUTO_APPROVAL_ENABLED === "true" && env.AUTO_APPROVAL_EVENTS_ENABLED === "true") {
-      void follow(env, id, stop.signal).catch(() => {});
+      subscription = follow(env, id, stop.signal).catch(() => {});
     }
     const input = await start;
     if (!input || stop.signal.aborted) return;
@@ -181,6 +185,12 @@ export async function scheduledReceiver(env: Env) {
   } finally {
     clearTimeout(timer);
     finish();
-    try { control.close(1000, "poll finished"); } catch { /* already closed */ }
+    try { control.close(1000, "poll finished"); } catch { disconnected(); }
+    // Let the close handshake and pending approval notification finish before
+    // the scheduled event releases its subrequests. Never delay the next poll.
+    let timeout: ReturnType<typeof setTimeout> | null = null;
+    const deadline = new Promise<void>(resolve => { timeout = setTimeout(resolve, 5_000); });
+    try { await Promise.race([Promise.all([closed, subscription]), deadline]); }
+    finally { clearTimeout(timeout); }
   }
 }

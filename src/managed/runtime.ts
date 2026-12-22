@@ -405,7 +405,7 @@ export class ManagedChannels extends DurableObject<Env> {
         ...(request.headers.get(ADMIN_EDITOR_HEADER) === "1" ? {
           editor_configs: { weixin: editorConfig(configurations.weixin), wecom: editorConfig(configurations.wecom) },
         } : { reset_safety: resetSafety(this.ctx.storage.sql) }),
-        runtime_version: "managed-20261222-receiver",
+        runtime_version: "managed-20261222-receiver2",
         mode: "native",
         last_alarm_at: this.lastAlarmAt ?? this.store.get("last_alarm_at"),
         next_alarm_at: await this.ctx.storage.getAlarm(),
@@ -1114,8 +1114,9 @@ export class ManagedChannels extends DurableObject<Env> {
   webSocketMessage(ws: WebSocket) { this.webSocketClose(ws); }
 
   receiverSnapshot(id: string, vm?: string) {
+    const covered = this.receivers?.readyVm();
     if (!this.receivers?.snapshot(id, vm)) return false;
-    if (!vm) this.resumeIfUncovered();
+    if (!vm || (covered && covered !== vm)) this.resumeIfUncovered();
     else this.releaseIdleMuse();
     return true;
   }
