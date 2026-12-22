@@ -46,6 +46,10 @@ export function outboxPath(channel: Channel) {
 
 /** 仅通过 CF 侧 Noise RPC（/fs/stats + HTTP Range 206）增量消费 VM 定时任务写入的 outbox.jsonl，支持文字与文件，并在微信缺少 context_token 时自动回退企微。 */
 export class OutboxRelay {
+  private deniedUntil = 0;
+
+  resetRetry() { this.deniedUntil = 0; }
+
   constructor(
     private store: ManagedStore,
     private rpc: OwnedRpc,
@@ -158,12 +162,19 @@ export class OutboxRelay {
 
   async sync(configs: Partial<Record<Channel, ChannelConfig | null>>): Promise<number> {
     const active = CHANNELS.filter((channel) => Boolean(configs[channel]?.enabled));
-    if (!active.length) return 0;
+    if (!active.length || Date.now() < this.deniedUntil) return 0;
 
     try {
-      return await this.rpc((client, owner) => {
+      return await this.rpc(async (client, owner, transport) => {
         if (owner.account !== PRIMARY_ACCOUNT_ID) throw new MuseOwnerUnavailable("muse_owner_mismatch");
-        return this.scan(client, owner, active, configs);
+        // A Gadget may support chat but lack filesystem access. Retry at the
+        // next primary verification instead of reopening it on each channel tick.
+        const stats = await client.call("/fs/stats", 0, "POST", { paths: active.map(outboxPath) }, 10_000)
+          .catch(error => {
+            if (transport === "gadget" && failureCode(error) === "rpc_http_403") this.deniedUntil = Date.now() + 120_000;
+            throw error;
+          });
+        return this.scan(client, owner, active, configs, stats);
       }, this.verifiedSource() ?? { account: PRIMARY_ACCOUNT_ID });
     } catch (error) {
       for (const channel of active) this.recordState(channel, failureCode(error));
@@ -171,8 +182,7 @@ export class OutboxRelay {
     }
   }
 
-  private async scan(client: MuseRpc, owner: MuseOwner, active: Channel[], configs: Partial<Record<Channel, ChannelConfig | null>>) {
-    const stats = await client.call("/fs/stats", 0, "POST", { paths: active.map(outboxPath) }, 10_000);
+  private async scan(client: MuseRpc, owner: MuseOwner, active: Channel[], configs: Partial<Record<Channel, ChannelConfig | null>>, stats: unknown) {
     const batches: { channel: Channel; start: OutboxPosition; nextOffset: number; items: ParsedOutboxItem[] }[] = [];
     const weixinMissingContext: MissingWeixinContextItem[] = [];
     const wecomFingerprints = new Set<string>();

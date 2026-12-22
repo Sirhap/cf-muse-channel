@@ -149,3 +149,37 @@ it("resumes the primary outbox in a new channel runtime and records both gateway
     await state.storage.deleteAlarm();
   });
 });
+
+it("limits repeated Gadget file denials without moving the cursor or delaying a reconnected Cookie", async () => {
+  await runInDurableObject(env.MOBILE.getByName("outbox-gadget-denied"), async (_, state) => {
+    const store = new ManagedStore(state.storage.sql);
+    const cfg = { weixin: { enabled: true, account: "bot", allowedSenders: ["alice"], secret: "test" } };
+    const owner = { account: "primary-account", vm: "vm" };
+    let now = Date.now(), denied = false;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const call = vi.fn(async () => {
+      if (denied) throw new Error("rpc_http_403");
+      return { entries: [{ path: outboxPath("weixin"), kind: "file", size: 42 }] };
+    });
+    const relay = new OutboxRelay(store, op => op({ call } as unknown as MuseRpc, owner, denied ? "gadget" : "cookie"),
+      op => state.storage.transactionSync(op), () => null);
+    try {
+      await relay.sync(cfg);
+      denied = true;
+      for (let i = 0; i < 8; i++) {
+        await relay.sync(cfg);
+        now += 15_000;
+      }
+      expect(call).toHaveBeenCalledTimes(2);
+      expect(relay.offset("weixin")).toBe(42);
+      expect(relay.status("weixin")).toBe("rpc_http_403");
+      await relay.sync(cfg);
+      expect(call).toHaveBeenCalledTimes(3);
+      denied = false;
+      relay.resetRetry();
+      await relay.sync(cfg);
+      expect(relay.status("weixin")).toBe("ready");
+      expect(relay.offset("weixin")).toBe(42);
+    } finally { clock.mockRestore(); }
+  });
+});

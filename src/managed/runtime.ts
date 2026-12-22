@@ -65,6 +65,7 @@ export class ManagedChannels extends DurableObject<Env> {
   private pendingFullScan = false;
   private lastWecomPing = 0;
   private lastOutboxSync = 0;
+  private readonly socketRequests = { since: Date.now(), pool: 0, account: 0, pinned: 0, watch: 0, gadgetRetry: 0 };
   private outboxSource?: { connection: MuseConnection; expires: number };
   private eventRevision = 0;
   private pumping?: Promise<void>;
@@ -385,7 +386,7 @@ export class ManagedChannels extends DurableObject<Env> {
         ...(request.headers.get(ADMIN_EDITOR_HEADER) === "1" ? {
           editor_configs: { weixin: editorConfig(configurations.weixin), wecom: editorConfig(configurations.wecom) },
         } : { reset_safety: resetSafety(this.ctx.storage.sql) }),
-        runtime_version: "managed-20261216-free",
+        runtime_version: "managed-20261222-gadget",
         mode: "native",
         last_alarm_at: this.lastAlarmAt ?? this.store.get("last_alarm_at"),
         next_alarm_at: await this.ctx.storage.getAlarm(),
@@ -423,6 +424,7 @@ export class ManagedChannels extends DurableObject<Env> {
           ORDER BY json_extract(value,'$.at') DESC LIMIT 1`).toArray().map(({ value }) => JSON.parse(value))[0] ?? null,
         outbox_offsets: { weixin: this.outbox.offset("weixin"), wecom: this.outbox.offset("wecom") },
         outbox_sync: { weixin: this.outbox.status("weixin"), wecom: this.outbox.status("wecom") },
+        socket_requests: this.socketRequests,
         primary_approval_subscription_ready: this.primaryApprovalSubscriptionReady(),
         scope: "text+media",
       });
@@ -724,6 +726,8 @@ export class ManagedChannels extends DurableObject<Env> {
                             excluded: Set<string>,
                             gadgetOnly: boolean, channel?: Channel): Promise<Response> {
     const headers = new Headers({ Upgrade: "websocket" });
+    const source = gadgetOnly ? "gadgetRetry" : !warm ? "watch" : !target ? "pool" : "vm" in target ? "pinned" : "account";
+    this.socketRequests[source]++;
     if (warm) headers.set(APPROVAL_EVENTS_HEADER, "1");
     if (target) headers.set(MUSE_ACCOUNT_HEADER, target.account);
     if (target && "vm" in target) headers.set(MUSE_VM_HEADER, target.vm);
@@ -806,6 +810,7 @@ export class ManagedChannels extends DurableObject<Env> {
 
   private closeMuse() {
     this.museEpoch++;
+    this.outbox.resetRetry();
     this.outboxSource = undefined;
     const sockets = new Set([...this.muse.values()].map(({ client }) => client));
     for (const sub of this.subscriptions.values()) sockets.add(sub);
