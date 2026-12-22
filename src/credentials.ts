@@ -1600,6 +1600,23 @@ export class MuseCredentials extends DurableObject<Env> {
     }
   }
 
+  /** Only back off a complete automatic outage. A fresh alert or an uncovered healthy
+   * account still needs the normal cadence. Persist with the existing poll snapshot. */
+  private approvalSchedule(source: string, polled: number, succeeded: number, deadline: number) {
+    if (source !== "durable_object_alarm") return {};
+    const override = (this.env as Env & { AUTO_APPROVAL_POLL_MS?: string }).AUTO_APPROVAL_POLL_MS;
+    let interval = this.approvalPollIntervalMs();
+    if (!override && !polled) interval = 120_000;
+    let streak = 0;
+    if (!override && polled && !succeeded && !this.hasAlertRetries()) {
+      const prior = this.event<{ failure_streak?: number }>("approval_poll");
+      streak = Math.min(3, (prior?.failure_streak ?? 0) + 1);
+      interval *= 2 ** (streak - 1);
+    }
+    this.nextApprovalCheck = Math.min(deadline, Date.now() + interval);
+    return streak ? { failure_streak: streak } : {};
+  }
+
   async poll(source = "manual") {
     if (this.env.AUTO_APPROVAL_ENABLED !== "true") return { ok: true, enabled: false };
     if (this.isIsolated()) return this.pollLocal(source);
@@ -1638,7 +1655,8 @@ export class MuseCredentials extends DurableObject<Env> {
     const primaryViaEvents = covered.includes(PRIMARY_ACCOUNT_ID);
     if (enabledAccounts.length === 1 && accountsToPoll[0]?.id === PRIMARY_ACCOUNT_ID) {
       const local = await this.pollLocal(source, undefined, undefined, false);
-      const status = { ...local, accounts_polled: 1, accounts_ok: local.ok ? 1 : 0 };
+      const status = { ...local, accounts_polled: 1, accounts_ok: local.ok ? 1 : 0,
+        ...this.approvalSchedule(source, 1, local.ok ? 1 : 0, deadline) };
       this.record("approval_poll", status);
       return status;
     }
@@ -1679,12 +1697,6 @@ export class MuseCredentials extends DurableObject<Env> {
       }),
     );
 
-    if (automatic) {
-      // Even in mixed pools, never schedule past the earliest five-minute reconciliation.
-      const override = (this.env as Env & { AUTO_APPROVAL_POLL_MS?: string }).AUTO_APPROVAL_POLL_MS;
-      const interval = !accountsToPoll.length && !override ? 120_000 : this.approvalPollIntervalMs();
-      this.nextApprovalCheck = Math.min(deadline, Date.now() + interval);
-    }
     const accountsOk = perAccount.filter((a) => a.ok).length;
     const summary = {
       ok: !unavailable.length && accountsOk === perAccount.length,
@@ -1698,6 +1710,7 @@ export class MuseCredentials extends DurableObject<Env> {
       unknown: perAccount.reduce((sum, a) => sum + a.unknown, 0),
       accounts_polled: perAccount.length,
       accounts_ok: accountsOk,
+      ...this.approvalSchedule(source, perAccount.length, accountsOk, deadline),
       total_accepted: perAccount.reduce((sum, a) => sum + a.accepted_total, accepted),
       ...(covered.length ? { event_accounts: covered } : {}),
       ...(unavailable.length ? { unavailable_accounts: unavailable } : {}),

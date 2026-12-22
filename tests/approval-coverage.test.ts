@@ -167,3 +167,48 @@ it("advertises only the selected secondary account's matching VM for approval hi
     }
   });
 });
+
+it("slows repeated total outages across restarts but preserves fast recovery and alert retries", async () => {
+  await runInDurableObject(env.CREDENTIALS.getByName("approval-outage"), async (_, state) => {
+    let now = Date.now() + 60_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const tick = async (expected: number, fail = true) => {
+      const { credentials, call, ready } = fixture(state, PRIMARY_ACCOUNT_ID);
+      ready.mockResolvedValue([]);
+      if (fail) call.mockRejectedValue(new Error("offline"));
+      await state.storage.deleteAlarm();
+      await credentials.alarm();
+      expect(await state.storage.getAlarm()).toBe(now + expected);
+      now += expected;
+      return credentials;
+    };
+    await tick(30_000);
+    await tick(60_000);
+    const credentials = await tick(120_000);
+    now -= 120_000;
+    await credentials.resumeApprovalPolling(PRIMARY_ACCOUNT_ID);
+    expect(await state.storage.getAlarm()).toBe(now + 10_000);
+    now += 10_000;
+    await tick(30_000, false);
+    await tick(30_000);
+    state.storage.sql.exec("INSERT INTO alert_retries VALUES ('alert','fixture',?,NULL)", now);
+    await tick(30_000);
+    await state.storage.deleteAlarm();
+  });
+});
+
+it("does not delay a working account when the other one fails", async () => {
+  await runInDurableObject(env.CREDENTIALS.getByName("approval-mixed-outage"), async (_, state) => {
+    const now = Date.now() + 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const { credentials, fetch, ready } = fixture(state);
+    state.storage.sql.exec("UPDATE muse_accounts SET enabled=1");
+    ready.mockResolvedValue([]);
+    fetch.mockRejectedValue(new Error("offline"));
+    for (let i = 0; i < 4; i++) {
+      await credentials.alarm();
+      expect(await state.storage.getAlarm()).toBe(now + 30_000);
+      await state.storage.deleteAlarm();
+    }
+  });
+});
