@@ -133,3 +133,25 @@ it.each([
   expect(result.needs_login).toBe(false);
   expect(JSON.stringify([result, store.load()])).not.toContain("private");
 });
+
+it("checks session availability only on an explicit 503 probe, retaining rotations and original failure", async () => {
+  const store = memory();
+  const controller = new CookieController(bindings, store);
+  const upstream = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/api/auth/check")) {
+      expect(init?.method).toBe("POST");
+      expect(init?.body).toBeUndefined();
+      expect(new Headers(init?.headers).has("Content-Type")).toBe(false);
+      return Response.json({ error: "Session refresh failed" }, { status: 503 });
+    }
+    expect(String(input)).toBe("https://muse.ai/api/session");
+    return Response.json({ vm_id: "private" }, { headers: { "Set-Cookie": "hatch_sess=rotated; Path=/" } });
+  });
+  vi.stubGlobal("fetch", upstream);
+  expect(await controller.probeSessionAfterFailure()).toBeUndefined();
+  await controller.refresh();
+  expect(upstream).toHaveBeenCalledOnce();
+  expect(await controller.probeSessionAfterFailure()).toEqual({ session_status: 200, vm_available: true });
+  expect(store.load()?.lastError).toMatchObject({ upstream_status: 503, category: "session_refresh" });
+  expect(store.load()?.cookies.hatch_sess.value).toBe("rotated");
+});

@@ -313,7 +313,8 @@ export class MuseCredentials extends DurableObject<Env> {
         await this.controller.useRpc((rpc) => rpc.call("/api/session/list", 0));
         return json({ ok: true, stage: "worker_owned_noise_rpc", latency_ms: Date.now() - started });
       } catch {
-        return json({ ok: false, error: "worker_rpc_failed", latency_ms: Date.now() - started }, 502);
+        const session = await this.controller.probeSessionAfterFailure().catch(() => undefined);
+        return json({ ok: false, error: "worker_rpc_failed", latency_ms: Date.now() - started, ...session }, 502);
       }
     }
     if (path === "/approvals/status" || path === "/renewal/scheduled-status") return json(await this.serviceStatus(path));
@@ -1584,7 +1585,8 @@ export class MuseCredentials extends DurableObject<Env> {
       };
       if (saveStatus) this.record(statusKey, status);
       return status;
-    } catch {
+    } catch (error) {
+      const rpcStatus = error instanceof Error ? /^rpc_http_([45]\d\d)$/.exec(error.message) : null;
       await this.checkCookieExpiryAlert(accountLabel);
       const status = {
         ok: false,
@@ -1593,6 +1595,7 @@ export class MuseCredentials extends DurableObject<Env> {
         started_at: started,
         completed_at: Date.now(),
         error: "approval_poll_failed",
+        ...(rpcStatus && { rpc_status: Number(rpcStatus[1]) }),
         accepted_total: this.localAcceptedCount(),
       };
       if (saveStatus) this.record(statusKey, status);
@@ -1680,6 +1683,7 @@ export class MuseCredentials extends DurableObject<Env> {
             unknown: Number(payload.unknown ?? 0),
             accepted_total: Number(payload.accepted_total ?? 0),
             ...(payload.error ? { error: String(payload.error) } : {}),
+            ...(typeof payload.rpc_status === "number" && { rpc_status: payload.rpc_status }),
           };
         } catch {
           return {

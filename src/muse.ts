@@ -237,7 +237,7 @@ export class CookieController {
       hatch = {};
     }
     if (!accessToken) {
-      const auth = await authJson("/api/auth/check", session, { method: "POST", body: "" });
+      const auth = await authJson("/api/auth/check", session, { method: "POST", cache: "no-store" });
       accessToken = requiredString(auth, "access_token", "/api/auth/check");
       session.verified();
       try {
@@ -316,6 +316,24 @@ export class CookieController {
     });
   }
 
+  /** One read-only cross-check on an explicit admin probe. Never run from an alarm. */
+  probeSessionAfterFailure() {
+    return this.exclusive(async () => {
+      const state = await this.state();
+      if (state.needsLogin || state.lastError?.stage !== "/api/auth/check"
+          || state.lastError.upstream_status !== 503) return;
+      try {
+        const result = await authJson("/api/session", this.session(state));
+        let vm = false;
+        try { vm = Boolean(extractVmId(result)); } catch { /* No usable VM in the response. */ }
+        return { session_status: 200, vm_available: vm };
+      } catch (error) {
+        const failure = this.failure(error);
+        return { session_status: failure.upstreamStatus, session_error: failure.code, category: failure.category };
+      }
+    });
+  }
+
   /** Public metadata only. Read the current record without initializing or renewing it. */
   async publicCookieState() {
     const { cookie, seed } = await this.seedConfig();
@@ -346,7 +364,7 @@ export class CookieController {
         state = await this.state();
         if (state.needsLogin) return this.status(state);
         const session = this.session(state);
-        const result = await authJson("/api/auth/check", session, { method: "POST", body: "" });
+        const result = await authJson("/api/auth/check", session, { method: "POST", cache: "no-store" });
         const accessToken = requiredString(result, "access_token", "/api/auth/check");
         session.verified();
         this.cachedAccess = { seed: state.seed, token: accessToken, expiresAt: Date.now() + ACCESS_TOKEN_TTL_MS };
@@ -509,13 +527,26 @@ async function unavailableCategory(response: Response) {
   if (/timeout|timed out/i.test(text)) return "timeout";
   if (/auth.*fail|auth.*unavailable/i.test(text)) return "auth_unavailable";
   if (/access denied|forbidden/i.test(text)) return "denied";
-  if (/json/i.test(type)) return "json";
+  if (/json/i.test(type)) {
+    if (/refresh/i.test(text)) return "session_refresh";
+    if (/admission/i.test(text)) return "admission";
+    if (/entitlement/i.test(text)) return "entitlement";
+    if (/session/i.test(text)) return "session";
+    if (/checkpoint/i.test(text)) return "checkpoint";
+    if (/temporar|try.again|retry/i.test(text)) return "retry_later";
+    if (/internal/i.test(text)) return "internal";
+    if (/login|sign.in/i.test(text)) return "login";
+    if (/invalid|expired/i.test(text)) return "invalid";
+    if (/unavailable/i.test(text)) return "unavailable";
+    return "json";
+  }
   return /html/i.test(type) ? "html" : "other";
 }
 
 /** Read bounded auth JSON. Upstream payloads and exception messages never leave this boundary. */
 async function authJson(path: string, session: CookieSession, init: RequestInit = {}): Promise<Record<string, unknown>> {
   const headers = museRequestHeaders(session.header(path), init.headers);
+  if (path === "/api/auth/check") headers.delete("Content-Type");
   const controller = new AbortController();
   // Keep the deadline through the body read and release it when the request is done.
   const timeout = setTimeout(() => controller.abort(), 20_000);
