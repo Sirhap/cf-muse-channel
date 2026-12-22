@@ -1,3 +1,4 @@
+import { approvalSnapshot, receiverEnabled, ReceiverPool, RECEIVER_PATH } from "./idle";
 import { BotHub } from "./bot-hub";
 import { receiveWeixin, WecomLink, type Health } from "./gateway";
 import { RECENT_TURN_MS } from "./turns";
@@ -5,8 +6,8 @@ import { ADMIN_EDITOR_HEADER, botSlotChannel, BOT_SCOPE_HEADER, type ManagedBot 
 import { WeixinPairing, WEIXIN_PAIRING_PATH } from "./weixin-pairing";
 import { DurableObject } from "cloudflare:workers";
 import { json } from "../http";
-import { APPROVAL_AFTER_HEADER, APPROVAL_BATCH_SIZE, APPROVAL_COMMAND, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_LIST,
-  unwrapRecord, validApprovalId, type HeldApproval } from "../approval-policy";
+import { APPROVAL_AFTER_HEADER, APPROVAL_COMMAND, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_LIST,
+  validApprovalId, type HeldApproval } from "../approval-policy";
 import { MuseRpc } from "../noise";
 import { initializeManagedTotals, managedTotals, resetSafety } from "./totals";
 import { conversationId, ManagedStore, type Task, type Outbound } from "./store";
@@ -70,6 +71,8 @@ export class ManagedChannels extends DurableObject<Env> {
   private eventRevision = 0;
   private pumping?: Promise<void>;
   private delivering?: Promise<void>;
+  private readonly receivers?: ReceiverPool;
+  private rpcInFlight = 0;
   private polling?: Promise<void>;
   private weixinPollAbort?: AbortController;
   private weixinPairing = new WeixinPairing();
@@ -85,6 +88,12 @@ export class ManagedChannels extends DurableObject<Env> {
     initializeManagedTotals(ctx.storage);
     this.slot = this.store.get<string>("managed-bot-scope") ?? null;
     if (env.MOBILE?.idFromName && ctx.id.equals(env.MOBILE.idFromName("channels"))) {
+      if (receiverEnabled(env)) {
+        this.receivers = new ReceiverPool(ctx, () => this.config("weixin"),
+          () => this.store.get<string>("weixin_cursor") ?? "", () => ctx.waitUntil(this.wakeWithin(50)));
+        const last = this.receivers.lastOk();
+        if (last) this.health.weixin = { connected: true, last_ok: last, error: null };
+      }
       this.hub = new BotHub(this.store, env.MOBILE, () => this.listManagedBots(),
         work => ctx.waitUntil(work), delay => this.wakeWithin(delay));
     }
@@ -237,6 +246,9 @@ export class ManagedChannels extends DurableObject<Env> {
   }
 
   private async configChanged() {
+    const wasReady = this.receivers?.readyVm();
+    this.receivers?.reset();
+    if (wasReady) this.resumeIfUncovered();
     if (this.slot) {
       this.slotSynced = false;
       this.store.set("bot-gateway-revision", this.gatewayRevision() + 1);
@@ -262,6 +274,13 @@ export class ManagedChannels extends DurableObject<Env> {
     const scoped = request.headers.get(BOT_SCOPE_HEADER);
     if (scoped !== null && !this.setManagedBotScope(scoped)) return json({ error: "invalid_bot_slot" }, 409);
     const path = new URL(request.url).pathname;
+    if (path === RECEIVER_PATH && this.receivers && new URL(request.url).hostname === "internal"
+        && request.method === "GET" && request.headers.get("Upgrade") === "websocket") {
+      if (!this.canDelegate()) return new Response(null, { status: 204 });
+      const response = this.receivers.attach();
+      if (response.webSocket) this.weixinPollAbort?.abort();
+      return response;
+    }
     if (["/channel-health", "/admin/channels", "/admin/managed/status", "/managed/push", "/admin/managed/push"].includes(path)) {
       await this.ensureAlarm();
     }
@@ -386,7 +405,7 @@ export class ManagedChannels extends DurableObject<Env> {
         ...(request.headers.get(ADMIN_EDITOR_HEADER) === "1" ? {
           editor_configs: { weixin: editorConfig(configurations.weixin), wecom: editorConfig(configurations.wecom) },
         } : { reset_safety: resetSafety(this.ctx.storage.sql) }),
-        runtime_version: "managed-20261222-gadget",
+        runtime_version: "managed-20261222-receiver",
         mode: "native",
         last_alarm_at: this.lastAlarmAt ?? this.store.get("last_alarm_at"),
         next_alarm_at: await this.ctx.storage.getAlarm(),
@@ -424,13 +443,18 @@ export class ManagedChannels extends DurableObject<Env> {
           ORDER BY json_extract(value,'$.at') DESC LIMIT 1`).toArray().map(({ value }) => JSON.parse(value))[0] ?? null,
         outbox_offsets: { weixin: this.outbox.offset("weixin"), wecom: this.outbox.offset("wecom") },
         outbox_sync: { weixin: this.outbox.status("weixin"), wecom: this.outbox.status("wecom") },
+        weixin_receiver: this.receivers?.active() ? "worker" : "object",
+        worker_approval_ready: Boolean(this.receivers?.readyVm()),
         socket_requests: this.socketRequests,
         primary_approval_subscription_ready: this.primaryApprovalSubscriptionReady(),
         scope: "text+media",
       });
     }
     if (request.method === "POST" && path === "/admin/managed/reconnect-muse") {
+      this.receivers?.reset();
       this.closeMuse();
+      if (this.receivers) this.resumeIfUncovered();
+      await this.wakeWithin(100);
       return json({ ok: true });
     }
     if (request.method === "POST" && path === "/admin/managed/wake") {
@@ -808,9 +832,9 @@ export class ManagedChannels extends DurableObject<Env> {
     }
   }
 
-  private closeMuse() {
+  private closeMuse(idle = false) {
     this.museEpoch++;
-    this.outbox.resetRetry();
+    if (!idle) this.outbox.resetRetry();
     this.outboxSource = undefined;
     const sockets = new Set([...this.muse.values()].map(({ client }) => client));
     for (const sub of this.subscriptions.values()) sockets.add(sub);
@@ -857,7 +881,13 @@ export class ManagedChannels extends DurableObject<Env> {
     for (const [account, subscription] of this.approvalSubscriptions) {
       if (typeof subscription.pendingIds === "string" && live.get(account) === subscription.socket) ready.push(account);
     }
+    const vm = this.receivers?.readyVm();
+    if (vm && !ready.includes(PRIMARY_ACCOUNT_ID) && this.matchesPrimary(vm)) ready.push(PRIMARY_ACCOUNT_ID);
     return ready;
+  }
+
+  private matchesPrimary(vm: string) {
+    return ![...this.muse.values()].some(c => c.client.alive && c.owner.account === PRIMARY_ACCOUNT_ID && c.owner.vm !== vm);
   }
 
   primaryApprovalSubscriptionReady(): boolean {
@@ -869,6 +899,7 @@ export class ManagedChannels extends DurableObject<Env> {
     if (!subscription || subscription.pendingIds === null) return;
     subscription.pendingIds = null;
     // A missing or old coordinator still performs its periodic reconciliation.
+    if (account === PRIMARY_ACCOUNT_ID && this.receivers?.readyVm() && this.primaryApprovalSubscriptionReady()) return;
     const wake = this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).resumeApprovalPolling?.(account);
     if (wake) this.ctx.waitUntil(wake.catch(() => {}));
   }
@@ -889,23 +920,12 @@ export class ManagedChannels extends DurableObject<Env> {
     const current = () => this.approvalSubscriptions.get(account) === subscription;
     this.ctx.waitUntil(client.subscribe("/chat/subscribe", {}, (event) => {
       if (!current()) return;
-      const record = object(event);
-      if (record.event !== "approvals.snapshot") return;
-      const pending = object(record.payload).pending_approvals;
-      // More than one Sentinel batch cannot be reconciled by a single event check.
-      if (!Array.isArray(pending) || pending.length > APPROVAL_BATCH_SIZE) {
-        this.invalidateApprovalSnapshot(account);
-        return;
-      }
-      const ids = pending.map((entry) => string(unwrapRecord(entry).approval_id));
-      if (ids.some((id) => !validApprovalId(id))) {
-        this.invalidateApprovalSnapshot(account);
-        return;
-      }
-      const pendingIds = JSON.stringify([...new Set(ids)].sort());
+      const pendingIds = approvalSnapshot(event);
+      if (pendingIds === undefined) return;
+      if (pendingIds === null) return this.invalidateApprovalSnapshot(account);
       if (subscription.pendingIds === pendingIds) return;
       subscription.pendingIds = pendingIds;
-      if (!ids.length) return;
+      if (pendingIds === "[]") return;
       this.ctx.waitUntil(this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).checkApprovalEvent(account).catch(() => {
         if (current() && subscription.pendingIds === pendingIds) this.invalidateApprovalSnapshot(account);
       }));
@@ -967,6 +987,7 @@ export class ManagedChannels extends DurableObject<Env> {
     if (target && "vm" in target && target.vm !== owner.vm) throw new MuseOwnerUnavailable("muse_owner_mismatch");
     const key = museOwnerKey(owner);
     if (this.muse.get(key) !== conn) throw new MuseOwnerUnavailable("muse_connection_replaced");
+    this.rpcInFlight++;
     try { return await operation(client, owner, conn.transport); }
     catch (error) {
       if (!client.alive) {
@@ -975,7 +996,7 @@ export class ManagedChannels extends DurableObject<Env> {
         client.close();
       }
       throw error;
-    }
+    } finally { this.rpcInFlight--; }
   }
 
   private healthResult(channel: Channel, error?: string) {
@@ -1031,7 +1052,13 @@ export class ManagedChannels extends DurableObject<Env> {
       return;
     }
     // Start the WeChat long poll before any WeCom handshake or heartbeat can block it.
-    if (weixin?.enabled) {
+    if (this.receivers) {
+      const wasReady = this.receivers.readyVm();
+      if (!this.canDelegate()) this.receivers.reset();
+      else this.receivers.check();
+      if (wasReady && !this.receivers.readyVm()) this.resumeIfUncovered();
+    }
+    if (weixin?.enabled && !this.receivers?.active()) {
       if (!this.polling) {
         const controller = new AbortController();
         this.weixinPollAbort = controller;
@@ -1052,6 +1079,55 @@ export class ManagedChannels extends DurableObject<Env> {
       } catch (error) { this.closeWecom(); this.deferWecom(failureCode(error)); }
     }
     await this.pump(true);
+    this.releaseIdleMuse();
+  }
+
+  private canDelegate() {
+    return this.config("weixin")?.enabled && !this.config("wecom")?.enabled && !this.hub?.needsAlarm();
+  }
+
+  private releaseIdleMuse() {
+    if (!this.receivers?.active() || this.rpcInFlight || this.pumping || this.delivering || this.museConnecting.size
+        || this.active() || this.pendingDelivery()) return;
+    const vm = this.receivers.readyVm();
+    if (this.env.AUTO_APPROVAL_ENABLED === "true" && this.env.AUTO_APPROVAL_EVENTS_ENABLED === "true"
+        && (!vm || !this.matchesPrimary(vm))) return;
+    if ([...this.muse.values()].some(conn => conn.owner.account !== PRIMARY_ACCOUNT_ID)) return;
+    this.closeMuse(true);
+  }
+
+  private resumeIfUncovered() {
+    if (this.env.AUTO_APPROVAL_ENABLED === "true" && !this.primaryApprovalSubscriptionReady()) {
+      this.ctx.waitUntil(this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).resumeApprovalPolling(PRIMARY_ACCOUNT_ID).catch(() => {}));
+      this.ctx.waitUntil(this.wakeWithin(100));
+    }
+  }
+
+  webSocketClose(ws: WebSocket) {
+    if (!this.receivers) return;
+    const wasReady = ws.deserializeAttachment()?.vm;
+    this.receivers.retire(ws);
+    if (wasReady) this.resumeIfUncovered();
+  }
+
+  webSocketError(ws: WebSocket) { this.webSocketClose(ws); }
+  webSocketMessage(ws: WebSocket) { this.webSocketClose(ws); }
+
+  receiverSnapshot(id: string, vm?: string) {
+    if (!this.receivers?.snapshot(id, vm)) return false;
+    if (!vm) this.resumeIfUncovered();
+    else this.releaseIdleMuse();
+    return true;
+  }
+
+  commitReceiverBatch(id: string, messages: Incoming[], previous: string, next: string) {
+    const config = this.config("weixin");
+    if (!config?.enabled || !this.receivers || messages.some(m => m.channel !== "weixin"
+        || m.account !== config.account || !config.allowedSenders.includes(m.sender) || m.group)) return false;
+    const wasReady = this.receivers.readyVm();
+    const keep = this.receivers.accept(id, previous, () => this.applyWeixinBatch(messages, previous, next));
+    if (wasReady && !this.receivers.readyVm()) this.resumeIfUncovered();
+    return keep;
   }
 
   private active() {
@@ -1094,6 +1170,15 @@ export class ManagedChannels extends DurableObject<Env> {
     if (Number.isFinite(next)) await this.wakeWithin(next <= after ? 15_000 : next - after);
   }
 
+  private applyWeixinBatch(messages: Incoming[], previous: string, next: string) {
+    if (messages.length || next !== previous) this.ctx.storage.transactionSync(() => {
+      for (const message of messages) this.ingest(message);
+      if (next !== previous) this.store.set("weixin_cursor", next);
+    });
+    this.healthResult("weixin");
+    if (messages.length) this.ctx.waitUntil(this.pump(false));
+  }
+
   private async pollWeixin(config: ChannelConfig, signal: AbortSignal) {
     let failed = false;
     try {
@@ -1101,12 +1186,8 @@ export class ManagedChannels extends DurableObject<Env> {
         const current = this.config("weixin");
         if (!current?.enabled || current.account !== config.account || current.secret !== config.secret
             || (current.weixinApiOrigin ?? WEIXIN_ORIGIN) !== (config.weixinApiOrigin ?? WEIXIN_ORIGIN)) return false;
-        if (messages.length || next !== previous) this.ctx.storage.transactionSync(() => {
-          for (const message of messages) this.ingest(message);
-          if (next !== previous) this.store.set("weixin_cursor", next);
-        });
-        this.healthResult("weixin");
-        if (messages.length) this.ctx.waitUntil(this.pump(false));
+        if (signal.aborted || this.receivers?.active()) return false;
+        this.applyWeixinBatch(messages, previous, next);
         return true;
       });
     } catch (error) {

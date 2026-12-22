@@ -1,3 +1,4 @@
+import { RECEIVER_CRON, scheduledReceiver } from "./managed/idle";
 import { BOT_SCOPE_HEADER, MANAGED_BOTS_PATH, managedBotRoute } from "./managed/bots";
 import { handleAdminRoute, isAdminRoute } from "./admin-route";
 import type { AdminSessions } from "./admin-session";
@@ -119,6 +120,10 @@ export default {
     }, coordinator);
   },
   async scheduled(event: ScheduledController, env: Env): Promise<void> {
+    if (event.cron === RECEIVER_CRON) {
+      await scheduledReceiver(env);
+      return;
+    }
     const restoreChannelAlarm = async () => {
       if (env.MANAGED_CHANNELS_ENABLED !== "true" || !env.MOBILE) return;
       const primary = env.MOBILE.getByName("channels");
