@@ -120,10 +120,8 @@ export default {
     }, coordinator);
   },
   async scheduled(event: ScheduledController, env: Env): Promise<void> {
-    if (event.cron === RECEIVER_CRON) {
-      await scheduledReceiver(env);
-      return;
-    }
+    const receiving = event.cron === RECEIVER_CRON;
+    if (receiving && Math.floor(event.scheduledTime / 60_000) % 5 !== 0) return scheduledReceiver(env);
     const restoreChannelAlarm = async () => {
       if (env.MANAGED_CHANNELS_ENABLED !== "true" || !env.MOBILE) return;
       const primary = env.MOBILE.getByName("channels");
@@ -140,10 +138,11 @@ export default {
         }
       }, "managed_bot_list_watchdog_failed");
     };
-    if (event.cron === ALARM_WATCHDOG_CRON) {
+    if (receiving || event.cron === ALARM_WATCHDOG_CRON) {
       const credentials = env.CREDENTIALS.getByName("primary-account");
       await Promise.all([
         restoreChannelAlarm(),
+        receiving && scheduledReceiver(env),
         (async () => {
           let combined = false;
           try { combined = await credentials.renewDueGadgets(); }

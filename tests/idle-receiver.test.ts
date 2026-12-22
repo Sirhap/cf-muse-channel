@@ -84,3 +84,22 @@ it("the scheduled subscriber signals new snapshots once and never claims an inva
   peer.close();
   await run;
 });
+
+it("shares one minute trigger with the five-minute watchdog without renewing Cookies", async () => {
+  const { default: worker } = await import("../src/index");
+  const fetch = vi.fn(async () => new Response(null, { status: 204 }));
+  const list = vi.fn(async () => []);
+  const renewDueGadgets = vi.fn(async () => true);
+  const scheduledRenewal = vi.fn();
+  const bindings = { ...options,
+    MOBILE: { getByName: () => ({ fetch, ensurePrimaryAlarmAndListBots: list }) },
+    CREDENTIALS: { getByName: () => ({ renewDueGadgets, scheduledRenewal }) },
+  } as unknown as Env;
+  for (let minute = 1; minute <= 10; minute++) {
+    await worker.scheduled({ cron: "* * * * *", scheduledTime: minute * 60_000 } as ScheduledController, bindings);
+  }
+  expect(fetch).toHaveBeenCalledTimes(10);
+  expect(list).toHaveBeenCalledTimes(2);
+  expect(renewDueGadgets).toHaveBeenCalledTimes(2);
+  expect(scheduledRenewal).not.toHaveBeenCalled();
+});
