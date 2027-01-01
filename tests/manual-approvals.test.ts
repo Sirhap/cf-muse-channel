@@ -216,5 +216,7 @@ it("only dispatches typed approvals from designated private-chat operators", asy
     expect(outputs[3].result).toContain(`/approve ${PRIMARY_ACCOUNT_ID} ${targetId}`);
     expect(outputs[3].result).toContain(`/approvals ${PRIMARY_ACCOUNT_ID} last-on-first-page`);
     expect(outputs[5].result).toContain("Muse 已接受");
+    expect(outputs[5].result).toContain(targetId.slice(0, 8));
+    expect(outputs[5].result).toContain("仅本条请求有效");
   });
 });
