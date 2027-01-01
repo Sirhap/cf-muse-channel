@@ -421,6 +421,11 @@ describe("Worker Cookie management", () => {
     await runInDurableObject(env.CREDENTIALS.getByName("multi-pool-sec-isolated"), async (_s, secState) => {
       let authFail = false;
       const secAlerts: Array<Record<string, unknown>> = [];
+      const coordinator = env.CREDENTIALS.getByName("primary-account");
+      const setMode = await coordinator.fetch(new Request("https://internal/admin/approvals/mode", {
+        method: "POST", headers: { "X-Muse-Approval-Mode": "allow_always" },
+      }));
+      expect(setMode.ok).toBe(true);
       const secEnv = {
         ...env,
         MUSE_ADMIN_KEY: adminKey,
@@ -496,6 +501,7 @@ describe("Worker Cookie management", () => {
       });
       const pollPayload = await (await secDo.fetch(pollSec)).json<{ ok: boolean; approved: number; accepted_total: number }>();
       expect(pollPayload).toMatchObject({ ok: true, approved: 1, accepted_total: 1 });
+      expect(secState.storage.sql.exec("SELECT id FROM permanent_approvals").one().id).toBe("sec-req-1");
       expect(await secState.storage.getAlarm()).toBeNull();
 
       authFail = true;

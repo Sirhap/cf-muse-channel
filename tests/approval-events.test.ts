@@ -1,6 +1,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, expect, it, vi } from "vitest";
 import { APPROVAL_EVENTS_HEADER } from "../src/approval-policy";
+import { handleRequest } from "../src/index";
 import { MuseCredentials } from "../src/credentials";
 import { MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_VM_HEADER, PRIMARY_ACCOUNT_ID } from "../src/managed/muse-owner";
 import { ManagedChannels } from "../src/managed/runtime";
@@ -238,13 +239,24 @@ it("continues a partial snapshot on the next alarm and verifies the private sess
 
 it("allows all live network targets once without managed channels or matching rules", async () => {
   await runInDurableObject(env.CREDENTIALS.getByName("approval-all"), async (_instance, state) => {
-    const credentials = new MuseCredentials(state, {
+    const bindings = {
       ...env,
       MANAGED_CHANNELS_ENABLED: "false",
       AUTO_APPROVAL_ENABLED: "true",
       AUTO_APPROVAL_ALLOW_ALL: "true",
       AUTO_APPROVAL_POLICY_JSON: '{"rules":[]}',
-    });
+      MUSE_ADMIN_KEY: "approval-mode-test-key",
+    } as Env;
+    const credentials = new MuseCredentials(state, bindings);
+    const url = "https://admin.example/admin/approvals/mode";
+    const settings = (mode?: string, origin = "https://admin.example") => handleRequest(new Request(url, {
+      method: mode ? "POST" : "GET", headers: { Authorization: "Bearer " + bindings.MUSE_ADMIN_KEY, Origin: origin,
+        ...(mode && { "X-Muse-Approval-Mode": mode }) },
+    }), bindings, request => credentials.fetch(request));
+    expect((await handleRequest(new Request(url), bindings, request => credentials.fetch(request))).status).toBe(401);
+    expect((await settings("allow_always", "https://other.example")).status).toBe(403);
+    expect((await settings("invalid")).status).toBe(400);
+    expect(await (await settings()).json()).toMatchObject({ mode: "allow_once", enabled: true, all: true });
     vi.stubGlobal("fetch", vi.fn(async (request: string | URL) => new URL(request).pathname === "/v1/noise"
       ? upstreamNoiseResponse() : Response.json({ access_token: "test-token", token: "test-hatch" })));
     const rows = [
@@ -267,10 +279,19 @@ it("allows all live network targets once without managed channels or matching ru
       return { call, close: () => socket.close() } as unknown as MuseRpc;
     });
     expect(await credentials.poll("manual")).toMatchObject({ approved: 2, held: 4 });
+    expect((await settings("allow_always")).ok).toBe(true);
+    expect(new MuseCredentials(state, bindings).automaticApprovalMode()).toBe("allow_always");
+    rows.push({ approval_id: "persistent" });
+    expect(await credentials.poll("durable_object_alarm")).toMatchObject({ approved: 1 });
+    expect((await settings("allow_once")).ok).toBe(true);
+    rows.push({ approval_id: "once-again" });
+    expect(await credentials.poll("manual")).toMatchObject({ approved: 1 });
     expect(await credentials.poll("manual")).toMatchObject({ approved: 0 });
     expect(call.mock.calls.filter(([path]) => path.endsWith("/decide"))).toEqual([
       ["/approvals/http/decide", 1, "POST", { decision: "allow_once" }],
       ["/approvals/tcp/decide", 1, "POST", { decision: "allow_once" }],
+      ["/approvals/persistent/decide", 1, "POST", { decision: "allow_always" }],
+      ["/approvals/once-again/decide", 1, "POST", { decision: "allow_once" }],
     ]);
   });
 });

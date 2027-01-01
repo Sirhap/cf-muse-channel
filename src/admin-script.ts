@@ -60,7 +60,7 @@ export const adminScript = String.raw`
     label("renewal-time", "—");
     label("renewal-note", "登录后查看最近续期记录");
     label("approval-state", "待查询");
-    label("approval-note", "仅自动处理符合白名单规则的请求");
+    label("approval-note", "审批范围以 Worker 配置为准");
     label("feedback", "");
     setModalFeedback("");
   }
@@ -247,7 +247,7 @@ export const adminScript = String.raw`
     const accountScope = typeof polledCount === "number" && polledCount > 1
       ? (" · 覆盖 " + polledCount + " 个账号")
       : "";
-    label("approval-note", approval?.enabled && hasTime(observedAt) ? ("最近轮询 " + stamp(observedAt) + accountScope) : "仅自动处理符合白名单规则的请求");
+    label("approval-note", approval?.enabled && hasTime(observedAt) ? ("最近轮询 " + stamp(observedAt) + accountScope) : "审批范围以 Worker 配置为准");
 
     const statsEl = byId("approval-stats");
     if (statsEl) {
@@ -1108,7 +1108,7 @@ export const adminScript = String.raw`
   form?.addEventListener("submit", (event) => { event.preventDefault(); void run(true); });
   function refreshOverview() {
     if (overviewRequest) return overviewRequest;
-    overviewRequest = Promise.all([loadAccounts(), run(false)]).finally(() => { overviewRequest = null; });
+    overviewRequest = Promise.all([loadAccounts(), run(false), syncApprovalMode()]).finally(() => { overviewRequest = null; });
     return overviewRequest;
   }
   byId("check")?.addEventListener("click", () => void refreshOverview());
@@ -1137,6 +1137,47 @@ export const adminScript = String.raw`
       };
     },
   ));
+
+  const modePicker = byId("automatic-approval-mode");
+  let savedMode = "";
+  let approvalScope = "";
+  let syncingMode = false;
+  async function syncApprovalMode(mode) {
+    if (!modePicker || syncingMode) return;
+    syncingMode = true;
+    modePicker.disabled = true;
+    try {
+      const response = await fetch("/admin/approvals/mode", {
+        method: mode ? "POST" : "GET", headers: mode ? { "X-Muse-Approval-Mode": mode } : {},
+        cache: "no-store", credentials: "same-origin", redirect: "error",
+      });
+      if (response.status === 401) { location.assign("/admin/login"); return; }
+      if (!response.ok) throw new Error("approval_mode_unavailable");
+      const data = await response.json();
+      if (!["allow_once", "allow_always"].includes(data.mode) || (mode && mode !== data.mode)) throw new Error("invalid_mode");
+      modePicker.value = savedMode = data.mode;
+      approvalScope = data.all ? "所有参与审批账号的全部有效网络请求，包括内网和未知来源。" : "所有参与审批账号中符合现有规则的网络请求。";
+      const note = (mode ? "已保存。" : "") + (data.enabled ? "" : "自动审批未启用，设置将在启用后生效。") +
+        "适用于" + approvalScope + (savedMode === "allow_always" ? "切回单次不会撤销已有授权。" : "");
+      label("approval-mode-note", note, savedMode === "allow_always" ? "warning" : "");
+    } catch {
+      modePicker.value = savedMode = "";
+      label("approval-mode-note", "无法确认当前审批方式，请刷新页面核对。", "warning");
+    } finally {
+      syncingMode = false;
+      modePicker.disabled = !savedMode;
+    }
+  }
+  modePicker?.addEventListener("change", () => {
+    const mode = modePicker.value;
+    if (!mode || mode === savedMode) return;
+    if (mode === "allow_always" && !confirm("确认将自动审批切换为永久放行？\n适用于" + approvalScope +
+      "\nMuse 将保存后续授权，匹配的请求可能不再询问。切回单次不会撤销已有授权。")) {
+      modePicker.value = savedMode;
+      return;
+    }
+    void syncApprovalMode(mode);
+  });
 
   const approvalAccount = byId("manual-approval-account");
   const approvalLoad = byId("manual-approvals-load");

@@ -4,7 +4,7 @@ import { WEIXIN_PAIRING_PATH } from "./managed/weixin-pairing";
 import { AdminInputError, readAdminLogin } from "./admin-input";
 import { adminLoginPage, adminPage } from "./admin-page";
 import { adminSessionHash, adminSessionRedirect, adminSessionToken, newAdminSessionToken, type AdminSessions } from "./admin-session";
-import { MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST } from "./approval-policy";
+import { APPROVAL_MODE_PATH, MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST } from "./approval-policy";
 import { managedPage } from "./managed/page";
 import { chatKey } from "./openai-chat";
 import { OPENCHAT_KEY_PATH, OPENCHAT_KEY_REVEAL_PATH } from "./openchat-keys";
@@ -74,6 +74,7 @@ export async function handleAdminRoute(request: Request, env: Env & RelayKeyBind
   const allowed = (request.method === "GET" && path === MANAGED_BOTS_PATH)
     || (bot !== null && botActionAllowed(request.method, bot.channel, bot.action))
     || (request.method === "GET" && ["/admin/managed/status", "/admin/managed/probe", "/admin/managed/probe-native"].includes(path))
+    || (["GET", "POST"].includes(request.method) && path === APPROVAL_MODE_PATH)
     || (request.method === "GET" && path === MANUAL_APPROVAL_LIST)
     || (request.method === "POST" && MANUAL_APPROVAL_ALLOW.test(path))
     || (request.method === "POST" && ["/admin/managed/probe", "/admin/managed/probe-native"].includes(path))

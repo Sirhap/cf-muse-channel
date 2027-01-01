@@ -50,16 +50,24 @@ test("authenticated account page loads one list, coalesces refreshes and polls t
   const calls = [];
   const get = start("startAccounts", async (url, options) => {
     calls.push({ url, headers: options.headers });
+    if (url.endsWith("/mode")) return Response.json({ mode: options.headers["X-Muse-Approval-Mode"] || "allow_always", enabled: true });
     return Response.json({ ok: true, accounts: [], approval: {}, poll_result: { enabled: true } });
   });
   await tick();
-  const expected = ["/admin/accounts", "/admin/channels", "/admin/cookie"];
+  const expected = ["/admin/accounts", "/admin/approvals/mode", "/admin/channels", "/admin/cookie"];
   assert.deepEqual(calls.map(c => c.url).sort(), expected);
   calls.length = 0;
   get("check").fire("click");
   get("check").fire("click");
   await tick();
   assert.deepEqual(calls.map(c => c.url).sort(), expected);
+  const mode = get("automatic-approval-mode");
+  assert.equal(mode.value, "allow_always");
+  mode.value = "allow_once";
+  mode.fire("change");
+  await tick();
+  assert.equal(calls.at(-1).headers["X-Muse-Approval-Mode"], "allow_once");
+  assert.equal(mode.disabled, false);
   get("poll-approvals").fire("click");
   await tick();
   const poll = calls.find(c => c.url === "/admin/approvals/poll");

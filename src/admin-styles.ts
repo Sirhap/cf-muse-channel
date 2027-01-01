@@ -137,6 +137,7 @@ export const adminStyles = `
   .chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 6px; background: #edf3f4; font-size: 12px; font-weight: 600; }
 
   /* 账号池工具栏与开关（参考 muse2api） */
+  .approval-mode { padding-bottom: 18px; margin-bottom: 18px; border-bottom: 1px solid var(--edge); }
   #manual-approval-rows button + button { margin-left: 8px; color: var(--warning); }
   .pool-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 18px; }
   .pool-title-group { min-width: 260px; flex: 1 1 395px; }

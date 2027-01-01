@@ -1,10 +1,16 @@
 # 自动审批（Worker 自主运行）
 
-生产审批由 Worker 自己完成：专用 Durable Object alarm 定时唤醒，经 Noise 读取 Muse 审批，再按精确规则提交 `allow_once`。优先使用 Cookie，连接失败时尝试同账号的 Gadget。不依赖本机 Python 监听器、虚机 approval-relay、SSH 或 CF 管理令牌。首次启用后由一次已鉴权请求或 Cron 安排 alarm，初始约10秒、每轮结束后约30秒再次检查；平台调度可能延迟。
+生产审批由 Worker 自己完成：专用 Durable Object alarm 定时唤醒，经 Noise 读取 Muse 审批，再按配置提交审批决定。优先使用 Cookie，连接失败时尝试同账号的 Gadget。不依赖本机 Python 监听器、虚机 approval-relay、SSH 或 CF 管理令牌。首次启用后由一次已鉴权请求或 Cron 安排 alarm，初始约10秒、每轮结束后约30秒再次检查；平台调度可能延迟。
+
+### 自动审批方式
+
+在管理台「审批」页选择「放行一次」（默认，`allow_once`）或「永久放行」（`allow_always`）。切换后自动保存，所有参与审批的账号在提交新决定前读取同一设置。此设置不改变自动审批开关、匹配范围或微信和企微的 `/approve` 单次命令。
+
+永久授权由 Muse 保存，后续匹配的访问可能不再触发审批。切回单次、收紧匹配规则或关闭自动审批都不会撤销已有授权。开启全部网络请求自动放行时，永久授权也可能覆盖内网和未知来源，请先核对范围。
 
 ### 全部网络请求自动放行
 
-凭证 Worker 同时设置 `AUTO_APPROVAL_ENABLED="true"` 和 `AUTO_APPROVAL_ALLOW_ALL="true"` 后，对所有参与审批的账号跳过域名、端口、协议、方法和会话来源限制。群聊、后台进程、来源不明的请求和内网地址也在范围内。每条有效网络审批仍只提交一次 `allow_once`，保留详情、有效期和重复提交检查。此开关不影响独立 Python 客户端或非网络操作。将 `AUTO_APPROVAL_ALLOW_ALL` 改回 `"false"` 并重新部署即可恢复原规则。
+凭证 Worker 同时设置 `AUTO_APPROVAL_ENABLED="true"` 和 `AUTO_APPROVAL_ALLOW_ALL="true"` 后，对所有参与审批的账号跳过域名、端口、协议、方法和会话来源限制。群聊、后台进程、来源不明的请求和内网地址也在范围内。每条有效网络审批仍只提交一次决定，保留详情、有效期和重复提交检查。此开关不影响独立 Python 客户端或非网络操作。将 `AUTO_APPROVAL_ALLOW_ALL` 改回 `"false"` 并重新部署即可恢复原规则。
 
 ### 按规则放行（默认模式）
 

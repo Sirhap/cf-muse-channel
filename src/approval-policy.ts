@@ -1,5 +1,6 @@
 export const APPROVAL_EVENTS_HEADER = "X-Muse-Approval-Events";
 export const APPROVAL_BATCH_SIZE = 10;
+export const APPROVAL_MODE_PATH = "/admin/approvals/mode";
 export const MANUAL_APPROVAL_LIST = "/admin/approvals/pending";
 export const APPROVAL_AFTER_HEADER = "X-Muse-Approval-After";
 export const APPROVAL_LIMIT_HEADER = "X-Muse-Approval-Limit";
@@ -64,6 +65,7 @@ export type ApprovalMode = 'allow_once' | 'allow_always';
 export interface DecisionAudit {
   claim(id: string, host: string, port: number, mode: ApprovalMode): boolean;
   accepted(id: string): void;
+  automaticMode?(): ApprovalMode | Promise<ApprovalMode>;
   advance?(next: number): void;
   incomplete?(): void;
   ownsThread?(thread: string, device?: string): Promise<boolean>;
@@ -151,7 +153,9 @@ export async function pollApprovals(rpc: ApprovalRpc, rules: ApprovalRule[] | "a
       if (held?.id === id) audit.held?.(held);
       continue;
     }
-    const state = await submitApproval(rpc, { id, host: String(detail.host), port: Number(detail.port) }, audit);
+    const mode = await audit.automaticMode?.() ?? 'allow_once';
+    if (Number(detail.request_expires_at_ms) <= Date.now()) { outcome.held++; continue; }
+    const state = await submitApproval(rpc, { id, host: String(detail.host), port: Number(detail.port) }, audit, mode);
     if (state === 'rpc_accepted') outcome.approved++;
     else if (state === 'decision_unknown') outcome.unknown++;
     else outcome.held++;

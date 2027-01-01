@@ -130,7 +130,7 @@ function accountMarkup(local: boolean, signedIn: boolean) {
           <button class="secondary btn-sm" id="poll-approvals" type="button" ${signedIn ? "" : "disabled"}>立即轮询</button>
         </div>
         <div class="metric-value approval-metric-val">${icon("play")}<span id="approval-state">待查询</span></div>
-        <div class="metric-note" id="approval-note">仅自动处理符合白名单规则的请求</div>
+        <div class="metric-note" id="approval-note">审批范围以 Worker 配置为准</div>
         <div class="chip-row" id="approval-stats" hidden></div>
       </article>
     </section>
@@ -184,6 +184,19 @@ function accountMarkup(local: boolean, signedIn: boolean) {
     </section>
 
     ${signedIn ? `<section class="panel overview section-block" aria-labelledby="manual-approvals-title">
+      <div class="pool-toolbar approval-mode">
+        <div class="pool-title-group">
+          <h2 id="approval-mode-title">自动审批方式</h2>
+          <p id="approval-mode-note" role="status">正在读取账号池设置…</p>
+        </div>
+        <div class="strategy-picker">
+          <select id="automatic-approval-mode" aria-labelledby="approval-mode-title" aria-describedby="approval-mode-note" disabled>
+            <option value="" hidden>未读取</option>
+            <option value="allow_once">放行一次</option>
+            <option value="allow_always">永久放行</option>
+          </select>
+        </div>
+      </div>
       <div class="pool-toolbar">
         <h2 id="manual-approvals-title">待人工审批</h2>
         <div class="pool-controls">

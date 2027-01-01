@@ -5,7 +5,7 @@ import { readGadgetInput, verifyGadget } from "./gadget";
 import { GadgetStore } from "./gadget-store";
 import { AdminInputError, readCookieInput } from "./admin-input";
 import { ADMIN_SESSION_SECONDS } from "./admin-session";
-import { APPROVAL_AFTER_HEADER, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST, submitApproval, parsePolicy,
+import { APPROVAL_MODE_PATH, APPROVAL_AFTER_HEADER, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST, submitApproval, parsePolicy,
   pendingApproval, pendingApprovalRows, pollApprovals, unwrapRecord, validApprovalId,
   type ApprovalMode, type ApprovalDecisionState, type DecisionAudit, type HeldApproval } from "./approval-policy";
 import { inspectChannels, publishedChannelStates, unknownChannels, type ChannelHealthReport } from "./channel-health";
@@ -557,6 +557,16 @@ export class MuseCredentials extends DurableObject<Env> {
     }
     if (request.headers.get("X-Muse-Internal-Isolated") === "1") {
       return this.isolatedRequest(request, path);
+    }
+
+    if (path === APPROVAL_MODE_PATH) {
+      if (request.method === "POST") {
+        const mode = request.headers.get("X-Muse-Approval-Mode");
+        if (mode !== "allow_once" && mode !== "allow_always") return json({ error: "invalid_approval_mode" }, 400);
+        this.record("automatic_approval_mode", mode);
+      } else if (request.method !== "GET") return json({ error: "not_found" }, 404);
+      return json({ mode: this.automaticApprovalMode(), enabled: this.env.AUTO_APPROVAL_ENABLED === "true",
+        all: this.env.AUTO_APPROVAL_ALLOW_ALL === "true" });
     }
 
     if (path === "/admin/accounts") {
@@ -1284,6 +1294,11 @@ export class MuseCredentials extends DurableObject<Env> {
     return summaryResult;
   }
 
+  /** Only the coordinator stores the pool-wide setting. Read it at decision time, including on isolated accounts. */
+  automaticApprovalMode(): ApprovalMode {
+    return this.event<string>("automatic_approval_mode") === "allow_always" ? "allow_always" : "allow_once";
+  }
+
   private localAcceptedCount(): number {
     const row = this.ctx.storage.sql.exec<{ count: number }>(
       "SELECT count FROM approval_totals WHERE state='rpc_accepted'",
@@ -1537,6 +1552,9 @@ export class MuseCredentials extends DurableObject<Env> {
       const result = await this.useApprovalRpc(async (rpc, vm) => {
         const result = await pollApprovals(rpc, rules, {
           ...this.decisionAudit(),
+          automaticMode: () => isolated
+            ? this.env.CREDENTIALS.getByName(PRIMARY_ACCOUNT_ID).automaticApprovalMode()
+            : this.automaticApprovalMode(),
           incomplete: () => { incomplete = true; },
           advance: (next) => {
             scanned++;
