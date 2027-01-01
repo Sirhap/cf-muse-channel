@@ -130,7 +130,7 @@ export async function pendingApprovalRows(rpc: ApprovalRpc, incomplete?: () => v
   return rows;
 }
 /** Only trusted Sentinel trace fields can link an approval to a managed private chat. */
-async function canApprove(detail: Record<string, unknown>, rules: ApprovalRule[] | "all", audit: DecisionAudit) {
+async function approvalEligibility(detail: Record<string, unknown>, rules: ApprovalRule[] | "all", audit: DecisionAudit) {
   // All targets still require a live network approval with a valid ID, host and port.
   if (rules === "all") return pendingApproval(detail) !== null;
   if (approvalMatch(detail, rules)) return true;
@@ -144,8 +144,9 @@ async function canApprove(detail: Record<string, unknown>, rules: ApprovalRule[]
   const host = item.host.toLowerCase().replace(/\.$/, '');
   if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/.test(host)) return false;
   const privateRule: ApprovalRule = { host, port: 443, methods: ['GET', 'HEAD', 'CONNECT', 'POST'] };
-  return approvalMatch(detail, [privateRule]) && await audit.ownsThread(thread, device ?? undefined)
-    && item.expiresAt > Date.now();
+  if (!approvalMatch(detail, [privateRule]) || !await audit.ownsThread(thread, device ?? undefined)
+    || item.expiresAt <= Date.now()) return false;
+  return device ? true : 'session_only';
 }
 
 /** Fresh detail, configured policy, durable unknown-before-send. There is deliberately no replay branch. */
@@ -162,14 +163,15 @@ export async function pollApprovals(rpc: ApprovalRpc, rules: ApprovalRule[] | "a
     if (!validApprovalId(id)) { audit.incomplete?.(); outcome.held++; continue; }
     const detail = unwrapRecord(await rpc.call(`/approvals/${encodeURIComponent(id)}`, 1));
     if (detail.approval_id !== id) { audit.incomplete?.(); outcome.held++; continue; }
-    if (!await canApprove(detail, rules, audit)) {
+    const eligible = await approvalEligibility(detail, rules, audit);
+    const mode = eligible ? await audit.automaticMode?.() ?? 'allow_once' : null;
+    if (!mode || (eligible === 'session_only' && mode === 'allow_always')) {
       outcome.held++;
       // The notification may be used for manual approval, so display the same validated target as the admin page.
       const held = pendingApproval(detail);
       if (held?.id === id) audit.held?.(held);
       continue;
     }
-    const mode = await audit.automaticMode?.() ?? 'allow_once';
     if (Number(detail.request_expires_at_ms) <= Date.now()) { outcome.held++; continue; }
     const state = await submitApproval(rpc, { id, host: String(detail.host), port: Number(detail.port) }, audit, mode);
     if (state === 'rpc_accepted') outcome.approved++;

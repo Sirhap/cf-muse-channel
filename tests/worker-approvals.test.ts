@@ -113,3 +113,19 @@ it('confirms a bare permanent acknowledgement by reading the same approval witho
     .toMatchObject({approved: 1, unknown: 0});
   expect(call.mock.calls.map(([path]) => path)).toEqual(['/approvals','/approvals/request-1','/approvals/request-1/decide','/approvals/request-1']);
 });
+
+it('holds session-only private requests in permanent mode without changing explicit policies', async () => {
+  const detail = record();
+  const audit = {claim: vi.fn(() => true), accepted: vi.fn(), held: vi.fn(),
+    ownsThread: vi.fn(async () => true), automaticMode: () => 'allow_always' as const};
+  const call = vi.fn(async (path: string) => path === '/approvals' ? {pending: [detail]}
+    : path.endsWith('/decide') ? record({status: 'approved', decision: 'allow_always'}) : detail);
+  expect(await pollApprovals({call}, [], audit)).toMatchObject({held: 1, approved: 0});
+  expect(audit.held).toHaveBeenCalledOnce();
+  expect(audit.claim).not.toHaveBeenCalled();
+  expect((await pollApprovals({call}, rules, audit)).approved).toBe(1);
+  expect((await pollApprovals({call}, 'all', audit)).approved).toBe(1);
+  Object.assign(detail.runtime_request_trace, {device_id: 'cf-managed-test'});
+  expect((await pollApprovals({call}, [], audit)).approved).toBe(1);
+  expect(audit.ownsThread).toHaveBeenLastCalledWith('authorized-task', 'cf-managed-test');
+});
