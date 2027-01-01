@@ -1207,25 +1207,30 @@ export const adminScript = String.raw`
       action.textContent = approval.decision === "rpc_accepted" ? "Muse 已接受放行" : "放行结果待确认";
       return;
     }
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "secondary btn-sm";
-    button.textContent = "放行一次";
-    button.addEventListener("click", () => void allowManualApproval(account, approval.id, target, button));
-    action.appendChild(button);
+    for (const permanent of [false, true]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary btn-sm";
+      button.textContent = permanent ? "永久放行" : "放行一次";
+      button.addEventListener("click", () => void allowManualApproval(account, approval.id, target, action, permanent));
+      action.appendChild(button);
+    }
   }
 
-  async function allowManualApproval(account, id, target, button) {
-    if (!confirm("允许 Muse 访问 " + target + " 一次？")) return;
-    button.disabled = true;
+  async function allowManualApproval(account, id, target, action, permanent) {
+    const mode = permanent ? "永久放行" : "放行一次";
+    if (!confirm("账号 " + account + " · " + target + "\n确认" + mode + "？" +
+      (permanent ? "\nMuse 会保存授权，今后匹配的请求可能不再询问。切换自动审批方式不会撤销此授权。" : ""))) return;
+    for (const button of action.querySelectorAll("button")) button.disabled = true;
     label("manual-approval-feedback", "正在提交 " + target + " 的放行决定…");
     try {
-      const response = await fetch("/admin/approvals/" + id + "/allow", {
+      const response = await fetch("/admin/approvals/" + id + (permanent ? "/allow-always" : "/allow"), {
         method: "POST", headers: { "X-Muse-Account": account }, cache: "no-store", credentials: "same-origin", redirect: "error",
       });
       if (response.status === 401) { location.assign("/admin/login"); return; }
       const data = await response.json();
-      if (data.state === "rpc_accepted") label("manual-approval-feedback", "Muse 已接受 " + target + " 的本次放行。", "good");
+      if (data.state === "rpc_accepted") label("manual-approval-feedback", "Muse 已接受 " + target + " 的决定（" + mode + "）。", "good");
+      else if (data.state === "different_mode") label("manual-approval-feedback", "该请求已按其他方式提交，未重复放行。请到 Muse 核对。", "warning");
       else if (data.state === "decision_unknown") label("manual-approval-feedback", "放行结果待确认，请到 Muse 查看该请求。", "warning");
       else if (data.state === "not_pending") label("manual-approval-feedback", "该请求已处理、已过期或不存在。", "warning");
       else throw new Error("approval_unavailable");

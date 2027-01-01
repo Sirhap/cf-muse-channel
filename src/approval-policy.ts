@@ -5,7 +5,7 @@ export const APPROVAL_AFTER_HEADER = "X-Muse-Approval-After";
 export const APPROVAL_LIMIT_HEADER = "X-Muse-Approval-Limit";
 const APPROVAL_ID_PATTERN = '[A-Za-z0-9_.:-]{1,160}';
 const APPROVAL_ID = new RegExp(`^${APPROVAL_ID_PATTERN}$`);
-export const MANUAL_APPROVAL_ALLOW = new RegExp(`^/admin/approvals/(${APPROVAL_ID_PATTERN})/allow$`);
+export const MANUAL_APPROVAL_ALLOW = new RegExp(`^/admin/approvals/(${APPROVAL_ID_PATTERN})/(allow|allow-always)$`);
 export const APPROVAL_COMMAND = /^\/(?:approve|approvals)(?:\s|$)/;
 
 export function validApprovalId(id: unknown): id is string {
@@ -60,8 +60,9 @@ export interface HeldApproval {
   scheme: string;
   expiresAt: number;
 }
+export type ApprovalMode = 'allow_once' | 'allow_always';
 export interface DecisionAudit {
-  claim(id: string, host: string, port: number): boolean;
+  claim(id: string, host: string, port: number, mode: ApprovalMode): boolean;
   accepted(id: string): void;
   advance?(next: number): void;
   incomplete?(): void;
@@ -87,12 +88,12 @@ export function pendingApproval(record: Record<string, unknown>): HeldApproval |
 }
 
 /** Reuse the same per-account, durable claim for automated and manual decisions. */
-export async function approveOnce(rpc: ApprovalRpc,
+export async function submitApproval(rpc: ApprovalRpc,
                                   approval: Pick<HeldApproval, 'id' | 'host' | 'port'>,
-                                  audit: DecisionAudit): Promise<ApprovalDecisionState | 'already_attempted'> {
-  if (!audit.claim(approval.id, approval.host, approval.port)) return 'already_attempted';
+                                  audit: DecisionAudit, mode: ApprovalMode = 'allow_once'): Promise<ApprovalDecisionState | 'already_attempted'> {
+  if (!audit.claim(approval.id, approval.host, approval.port, mode)) return 'already_attempted';
   try {
-    const result = await rpc.call(`/approvals/${encodeURIComponent(approval.id)}/decide`, 1, 'POST', { decision: 'allow_once' });
+    const result = await rpc.call(`/approvals/${encodeURIComponent(approval.id)}/decide`, 1, 'POST', { decision: mode });
     if (!result || typeof result !== 'object' || Array.isArray(result) || (result as { ok?: boolean }).ok === false) throw new Error('unconfirmed_approval');
     audit.accepted(approval.id);
     return 'rpc_accepted';
@@ -150,7 +151,7 @@ export async function pollApprovals(rpc: ApprovalRpc, rules: ApprovalRule[] | "a
       if (held?.id === id) audit.held?.(held);
       continue;
     }
-    const state = await approveOnce(rpc, { id, host: String(detail.host), port: Number(detail.port) }, audit);
+    const state = await submitApproval(rpc, { id, host: String(detail.host), port: Number(detail.port) }, audit);
     if (state === 'rpc_accepted') outcome.approved++;
     else if (state === 'decision_unknown') outcome.unknown++;
     else outcome.held++;

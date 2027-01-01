@@ -28,11 +28,12 @@ it("lets an authenticated same-origin administrator approve the displayed port-8
     const finish = Promise.withResolvers<void>();
     const call = vi.fn(async (path: string) => {
       if (path === "/approvals") return { pending_approvals: pending };
+      if (path === "/approvals/permanent") return { ...detail, approval_id: "permanent" };
       if (path === "/approvals/expired") return expires;
       if (path === "/approvals/missing") throw new Error("rpc_http_404");
       if (path === "/approvals/" + encodeURIComponent(targetId)) return { approval: detail };
       if (path.endsWith("/decide")) {
-        expect(state.storage.sql.exec<{ state: string }>("SELECT state FROM approval_decisions WHERE id=?", targetId).one().state).toBe("decision_unknown");
+        expect(state.storage.sql.exec<{ state: string }>("SELECT state FROM approval_decisions WHERE id=?", decodeURIComponent(path.split("/")[2])).one().state).toBe("decision_unknown");
         await finish.promise;
         return { ok: true };
       }
@@ -83,6 +84,14 @@ it("lets an authenticated same-origin administrator approve the displayed port-8
       ["/approvals/request%3Agold/decide", 1, "POST", { decision: "allow_once" }],
     ]);
 
+    expect(await (await respond(post(allowPath + "-always"))).json()).toEqual({ state: "different_mode" });
+    const always = "/admin/approvals/permanent/allow-always";
+    expect((await respond(post(always, "https://other.example"))).status).toBe(403);
+    expect((await respond(post(always))).status).toBe(200);
+    expect((await respond(post(always))).status).toBe(200);
+    expect(call.mock.calls.filter(([path]) => path === "/approvals/permanent/decide")).toEqual([
+      ["/approvals/permanent/decide", 1, "POST", { decision: "allow_always" }],
+    ]);
     pending = Array.from({ length: 24 }, (_, index) => ({ ...detail, approval_id: `pending-${String(index + 1).padStart(2, "0")}` }));
     const page = async (cursor?: string) => (await respond(new Request(adminOrigin + listPath, { headers: {
       Authorization: "Bearer " + adminKey, ...(cursor ? { [APPROVAL_AFTER_HEADER]: cursor } : {}),

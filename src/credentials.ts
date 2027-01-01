@@ -5,9 +5,9 @@ import { readGadgetInput, verifyGadget } from "./gadget";
 import { GadgetStore } from "./gadget-store";
 import { AdminInputError, readCookieInput } from "./admin-input";
 import { ADMIN_SESSION_SECONDS } from "./admin-session";
-import { APPROVAL_AFTER_HEADER, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST, approveOnce, parsePolicy,
+import { APPROVAL_AFTER_HEADER, APPROVAL_EVENTS_HEADER, APPROVAL_LIMIT_HEADER, MANUAL_APPROVAL_ALLOW, MANUAL_APPROVAL_LIST, submitApproval, parsePolicy,
   pendingApproval, pendingApprovalRows, pollApprovals, unwrapRecord, validApprovalId,
-  type ApprovalDecisionState, type DecisionAudit, type HeldApproval } from "./approval-policy";
+  type ApprovalMode, type ApprovalDecisionState, type DecisionAudit, type HeldApproval } from "./approval-policy";
 import { inspectChannels, publishedChannelStates, unknownChannels, type ChannelHealthReport } from "./channel-health";
 import { authorized, json } from "./http";
 import { APPROVAL_GADGET_SOCKET, MANAGED_MUSE_SOCKET, MUSE_ACCOUNT_HEADER, MUSE_COOKIE_EXPIRED_HEADER,
@@ -93,6 +93,7 @@ export class MuseCredentials extends DurableObject<Env> {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS credential_state (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS approval_decisions (id TEXT PRIMARY KEY, state TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL, started INTEGER NOT NULL, finished INTEGER)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS permanent_approvals (id TEXT PRIMARY KEY)");
     initializeApprovalTotals(ctx.storage);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS approval_notifications (id TEXT PRIMARY KEY, notified_at INTEGER NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS alert_retries (id TEXT PRIMARY KEY, text TEXT NOT NULL, due INTEGER NOT NULL, expires INTEGER)");
@@ -171,7 +172,7 @@ export class MuseCredentials extends DurableObject<Env> {
       try {
         await Promise.allSettled(this.isolatedRequests);
         await this.controller.resetAccount(() => this.ctx.storage.transactionSync(() => {
-          for (const table of ["credential_state", "approval_decisions", "approval_notifications", "alert_retries", "service_events"]) {
+          for (const table of ["credential_state", "approval_decisions", "permanent_approvals", "approval_notifications", "alert_retries", "service_events"]) {
             this.ctx.storage.sql.exec(`DELETE FROM ${table}`);
           }
           this.record("isolated_account", { isolated: true, account, generation, deleted: wipe });
@@ -278,8 +279,8 @@ export class MuseCredentials extends DurableObject<Env> {
     if (path === "/admin/current-cookie" && request.method === "POST") return this.controller.showCurrentCookie();
     await this.ensureAlarm();
     if (request.method === "GET" && path === MANUAL_APPROVAL_LIST) return this.manualPendingApprovals(request);
-    const approvalId = MANUAL_APPROVAL_ALLOW.exec(path)?.[1];
-    if (request.method === "POST" && approvalId) return this.manuallyApprove(approvalId);
+    const approval = MANUAL_APPROVAL_ALLOW.exec(path);
+    if (request.method === "POST" && approval) return this.manuallyApprove(approval[1], approval[2] === "allow-always" ? "allow_always" : "allow_once");
     if (path === "/admin/channels" && request.method === "GET") return json(await this.channels());
     if (path === "/admin/cookie") {
       if (request.method === "GET") return this.dashboard(await this.controller.adminStatus());
@@ -1299,9 +1300,13 @@ export class MuseCredentials extends DurableObject<Env> {
   private decisionAudit(): DecisionAudit {
     const sql = this.ctx.storage.sql;
     return {
-      claim: (id, host, port) => sql.exec(
-        "INSERT OR IGNORE INTO approval_decisions VALUES (?,'decision_unknown',?,?,?,NULL) RETURNING id", id, host, port, Date.now(),
-      ).toArray().length === 1,
+      claim: (id, host, port, mode) => this.ctx.storage.transactionSync(() => {
+        const claimed = sql.exec(
+          "INSERT OR IGNORE INTO approval_decisions VALUES (?,'decision_unknown',?,?,?,NULL) RETURNING id", id, host, port, Date.now(),
+        ).toArray().length === 1;
+        if (claimed && mode === "allow_always") sql.exec("INSERT INTO permanent_approvals VALUES (?)", id);
+        return claimed;
+      }),
       accepted: (id) => { sql.exec("UPDATE approval_decisions SET state='rpc_accepted',finished=? WHERE id=?", Date.now(), id); },
     };
   }
@@ -1375,9 +1380,16 @@ export class MuseCredentials extends DurableObject<Env> {
     }
   }
 
-  private async manuallyApprove(id: string): Promise<Response> {
-    const previous = this.approvalDecision(id);
-    if (previous) return json({ state: previous }, previous === "rpc_accepted" ? 200 : 409);
+  private async manuallyApprove(id: string, mode: ApprovalMode): Promise<Response> {
+    const outcome = () => {
+      const state = this.approvalDecision(id);
+      if (!state) return null;
+      const permanent = this.ctx.storage.sql.exec("SELECT 1 FROM permanent_approvals WHERE id=?", id).toArray().length > 0;
+      if (permanent !== (mode === "allow_always")) return json({ state: "different_mode" }, 409);
+      return json({ state }, state === "rpc_accepted" ? 200 : 409);
+    };
+    const previous = outcome();
+    if (previous) return previous;
     try {
       const state = await this.useApprovalRpc(async (rpc) => {
         const response = await rpc.call(`/approvals/${encodeURIComponent(id)}`, 1).catch((error: unknown) => {
@@ -1391,15 +1403,12 @@ export class MuseCredentials extends DurableObject<Env> {
           const rows = await pendingApprovalRows(rpc);
           if (!rows.some((row) => unwrapRecord(row).approval_id === id) || approval.expiresAt <= Date.now()) return "not_pending";
         }
-        const result = await approveOnce(rpc, approval, this.decisionAudit());
-        return result === "already_attempted" ? this.approvalDecision(id) ?? "decision_unknown" : result;
+        return submitApproval(rpc, approval, this.decisionAudit(), mode);
       });
-      return json({ state }, state === "rpc_accepted" ? 200 : 409);
+      return outcome() ?? json({ state }, 409);
     } catch {
       // A failure during transport teardown can occur after the decision has been attempted.
-      const state = this.approvalDecision(id);
-      if (state) return json({ state }, state === "rpc_accepted" ? 200 : 409);
-      return json({ error: "approval_unavailable" }, 502);
+      return outcome() ?? json({ error: "approval_unavailable" }, 502);
     }
   }
 
