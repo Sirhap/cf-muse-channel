@@ -269,6 +269,7 @@ it("allows all live network targets once without managed channels or matching ru
     ];
     const call = vi.fn(async (path: string) => {
       if (path === "/approvals") return { pending: rows };
+      if (path === "/approvals/persistent/decide") return { approval_id: "persistent", status: "approved", decision: "allow_always" };
       if (path.endsWith("/decide")) return { ok: true };
       const row = rows.find(item => path.endsWith("/" + item.approval_id));
       return { host: "other.example", port: 443, status: "pending", request_expires_at_ms: Date.now() + 60000,

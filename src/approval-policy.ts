@@ -89,14 +89,30 @@ export function pendingApproval(record: Record<string, unknown>): HeldApproval |
   return { id, host, port, method, scheme, expiresAt };
 }
 
+function confirmedDecision(result: unknown, id: string, mode: ApprovalMode): boolean {
+  const envelope = result as Record<string, unknown>;
+  const detail = unwrapRecord(result);
+  for (const row of [envelope, detail]) {
+    if (!row || typeof row !== 'object' || Array.isArray(row) || row.error || row.ok === false
+      || (row.approval_id !== undefined && row.approval_id !== id)
+      || (row.decision !== undefined && row.decision !== mode)
+      || (row.status !== undefined && row.status !== 'approved')) throw new Error('conflicting_approval');
+  }
+  return (detail.approval_id === id && detail.decision === mode && detail.status === 'approved')
+    || (mode === 'allow_once' && envelope.ok === true);
+}
+
 /** Reuse the same per-account, durable claim for automated and manual decisions. */
 export async function submitApproval(rpc: ApprovalRpc,
                                   approval: Pick<HeldApproval, 'id' | 'host' | 'port'>,
                                   audit: DecisionAudit, mode: ApprovalMode = 'allow_once'): Promise<ApprovalDecisionState | 'already_attempted'> {
   if (!audit.claim(approval.id, approval.host, approval.port, mode)) return 'already_attempted';
   try {
-    const result = await rpc.call(`/approvals/${encodeURIComponent(approval.id)}/decide`, 1, 'POST', { decision: mode });
-    if (!result || typeof result !== 'object' || Array.isArray(result) || (result as { ok?: boolean }).ok === false) throw new Error('unconfirmed_approval');
+    const path = '/approvals/' + encodeURIComponent(approval.id);
+    const result = await rpc.call(path + '/decide', 1, 'POST', { decision: mode });
+    // A generic acknowledgement does not prove a permanent grant. Never repeat the POST.
+    if (!confirmedDecision(result, approval.id, mode)
+      && !confirmedDecision(await rpc.call(path, 1), approval.id, mode)) return 'decision_unknown';
     audit.accepted(approval.id);
     return 'rpc_accepted';
   } catch {

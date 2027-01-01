@@ -85,3 +85,31 @@ it('permits a verified private task on another HTTPS host and rechecks expiry af
  } finally { now.mockRestore(); }
  expect(claim).toHaveBeenCalledTimes(1);
 });
+
+it.each([
+  { decision: 'allow_once', status: 'approved' },
+  { approval: { approval_id: 'other', decision: 'allow_always', status: 'approved' } },
+  { record: { approval_id: 'request-1', decision: 'allow_always', status: 'denied' } },
+  { ok: false, approval: { approval_id: 'request-1', decision: 'allow_always', status: 'approved' } },
+  {},
+])('never reports an unconfirmed permanent decision as successful: %j', async response => {
+  const accepted = vi.fn();
+  const call = vi.fn(async (path: string) => path === '/approvals' ? { pending: [record()] }
+    : path.endsWith('/decide') ? response : record());
+  expect(await pollApprovals({call}, rules, {claim: () => true, accepted, automaticMode: () => 'allow_always'}))
+    .toMatchObject({approved: 0, unknown: 1});
+  expect(accepted).not.toHaveBeenCalled();
+  expect(call.mock.calls.filter(([path]) => path.endsWith('/decide'))).toHaveLength(1);
+});
+
+it('confirms a bare permanent acknowledgement by reading the same approval without replay', async () => {
+  let sent = false;
+  const call = vi.fn(async (path: string) => {
+    if (path === '/approvals') return {pending: [record()]};
+    if (path.endsWith('/decide')) { sent = true; return {ok: true}; }
+    return {approval: sent ? record({status: 'approved', decision: 'allow_always'}) : record()};
+  });
+  expect(await pollApprovals({call}, rules, {claim: () => true, accepted: vi.fn(), automaticMode: () => 'allow_always'}))
+    .toMatchObject({approved: 1, unknown: 0});
+  expect(call.mock.calls.map(([path]) => path)).toEqual(['/approvals','/approvals/request-1','/approvals/request-1/decide','/approvals/request-1']);
+});

@@ -32,6 +32,7 @@ it("lets an authenticated same-origin administrator approve the displayed port-8
       if (path === "/approvals/expired") return expires;
       if (path === "/approvals/missing") throw new Error("rpc_http_404");
       if (path === "/approvals/" + encodeURIComponent(targetId)) return { approval: detail };
+      if (path === "/approvals/permanent/decide") return { approval_id: "permanent", status: "approved", decision: "allow_always" };
       if (path.endsWith("/decide")) {
         expect(state.storage.sql.exec<{ state: string }>("SELECT state FROM approval_decisions WHERE id=?", decodeURIComponent(path.split("/")[2])).one().state).toBe("decision_unknown");
         await finish.promise;

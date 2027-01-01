@@ -469,6 +469,7 @@ describe("Worker Cookie management", () => {
         return {
           call: vi.fn(async (rpcPath: string) => {
             if (rpcPath === "/approvals") return { pending_approvals: [{ approval_id: "sec-req-1" }] };
+            if (rpcPath === "/approvals/sec-req-1/decide") return { approval_id: "sec-req-1", status: "approved", decision: "allow_always" };
             if (rpcPath.endsWith("/decide")) return { ok: true };
             return {
               approval: {
