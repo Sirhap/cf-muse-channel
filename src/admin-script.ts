@@ -1197,6 +1197,7 @@ export const adminScript = String.raw`
   const approvalMore = byId("manual-approvals-more");
   const approvalRows = byId("manual-approval-rows");
   let approvalListRequest = 0;
+  let approvalAction = 0;
   let nextApprovalCursor = null;
 
   function refreshApprovalAccounts() {
@@ -1276,27 +1277,33 @@ export const adminScript = String.raw`
     if (!confirm("账号 " + account + " · " + target + "\n确认" + mode + "？" +
       (permanent ? "\nMuse 会保存授权，今后匹配的请求可能不再询问。切换自动审批方式不会撤销此授权。" : ""))) return;
     for (const button of action.querySelectorAll("button")) button.disabled = true;
-    label("manual-approval-feedback", "正在提交 " + target + " 的放行决定…");
+    const actionId = ++approvalAction;
+    const current = () => actionId === approvalAction && approvalAccount.value === account;
+    const feedback = (message, tone) => {
+      if (current()) label("manual-approval-feedback", account + " · " + id + " · " + message, tone);
+    };
+    feedback("正在提交 " + target + " 的放行决定…");
     try {
       const response = await fetch("/admin/approvals/" + id + (permanent ? "/allow-always" : "/allow"), {
         method: "POST", headers: { "X-Muse-Account": account }, cache: "no-store", credentials: "same-origin", redirect: "error",
       });
       if (response.status === 401) { location.assign("/admin/login"); return; }
       const data = await response.json();
-      if (data.state === "rpc_accepted") label("manual-approval-feedback", "Muse 已接受 " + target + " 的决定（" + mode + "）。", "good");
-      else if (data.state === "different_mode") label("manual-approval-feedback", "该请求已按其他方式提交，未重复放行。请到 Muse 核对。", "warning");
-      else if (data.state === "decision_unknown") label("manual-approval-feedback", "放行结果待确认，请到 Muse 查看该请求。", "warning");
-      else if (data.state === "not_pending") label("manual-approval-feedback", "该请求已处理、已过期或不存在。", "warning");
+      if (data.state === "rpc_accepted") feedback("Muse 已接受 " + target + " 的决定（" + mode + "）。", "good");
+      else if (data.state === "different_mode") feedback("该请求已按其他方式提交，未重复放行。请到 Muse 核对。", "warning");
+      else if (data.state === "decision_unknown") feedback("放行结果待确认，请到 Muse 查看该请求。", "warning");
+      else if (data.state === "not_pending") feedback("该请求已处理、已过期或不存在。", "warning");
       else throw new Error("approval_unavailable");
-      if (approvalAccount.value === account) await loadManualApprovals();
+      if (current()) await loadManualApprovals();
     } catch {
-      label("manual-approval-feedback", "暂时无法确认放行结果，请刷新待审批列表或到 Muse 核对。", "warning");
+      feedback("暂时无法确认放行结果，请刷新待审批列表或到 Muse 核对。", "warning");
     }
   }
 
   approvalLoad?.addEventListener("click", () => void loadManualApprovals());
   approvalMore?.addEventListener("click", () => void loadManualApprovals(nextApprovalCursor));
   approvalAccount?.addEventListener("change", () => {
+    approvalAction++;
     label("manual-approval-feedback", "");
     void loadManualApprovals();
   });

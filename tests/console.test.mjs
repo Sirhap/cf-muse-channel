@@ -40,7 +40,7 @@ function start(controller, fetch) {
   const context = vm.createContext({
     document, navigator: {}, matchMedia: () => ({ matches: false, addEventListener() {} }),
     location: { pathname: "/admin", origin: "https://console.test" }, addEventListener() {}, setInterval() {}, clearTimeout() {}, setTimeout() {},
-    crypto, AbortController, AbortSignal, fetch,
+    crypto, AbortController, AbortSignal, fetch, confirm: () => true,
   });
   vm.runInContext(script.replace("startConsole(startAccounts, startManaged);", controller + "();"), context);
   return get;
@@ -161,3 +161,35 @@ test("poll and mode changes exclude each other, including a failed save", async 
   await tick();
   assert.equal(mode.disabled, false);
 });
+
+for (const failure of [false, true]) {
+  test("late approval feedback stays with its account, failure=" + failure, async () => {
+    const pending = Promise.withResolvers();
+    const get = start("startAccounts", async url => {
+      if (url.endsWith("/allow-always")) return pending.promise;
+      if (url.endsWith("/pending")) return Response.json({ approvals: [
+        { id: "test-id", method: "POST", host: "example.com", port: 443, scheme: "https" },
+      ] });
+      return Response.json({accounts: []});
+    });
+    const buttons = [];
+    const rows = get("manual-approval-rows");
+    rows.rows = [];
+    rows.insertRow = () => ({ insertCell: () => ({
+      appendChild(node) { if (node.id === "button") buttons.push(node); },
+      querySelectorAll: () => buttons,
+    }) });
+    const account = get("manual-approval-account");
+    account.value = "alice";
+    account.fire("change");
+    await tick();
+    buttons[1].fire("click");
+    account.value = "bob";
+    account.fire("change");
+    await tick();
+    if (failure) pending.reject(new Error("offline"));
+    else pending.resolve(Response.json({state: "rpc_accepted"}));
+    await tick();
+    assert.equal(get("manual-approval-feedback").textContent, "");
+  });
+}
