@@ -224,6 +224,30 @@ it("leaves a legacy session unbound until every candidate returns a definitive r
   });
 });
 
+it("links a follow-up network request to the exact recent private input after a reply", async () => {
+  await runInDurableObject(env.MOBILE.getByName("private-approval-follow-up"), async (instance, state) => {
+    const f = fixture(state);
+    const owner = { account: "primary-account", vm: "fixture-vm" };
+    const sql = state.storage.sql;
+    sql.exec("INSERT INTO config VALUES (?,?)", "weixin", JSON.stringify({ enabled: true, account: "bot", allowedSenders: ["alice"] }));
+    const task = f.store.ingest(incoming("bili"))!;
+    await f.native.forward(task);
+    const device = f.store.get<string>("device:" + task.id)!;
+    const owns = (id?: string) => instance.hasPrivateApprovalTurn("session-1", owner, id);
+    expect(owns("cf-managed-" + crypto.randomUUID())).toBe(false);
+    sql.exec("UPDATE native_sessions SET awaiting=0");
+    expect(owns(device)).toBe(false);
+    f.native.turns.receive(f.store.task(task.id), device, 1, "input-1");
+    sql.exec("UPDATE native_turns SET phase='settled',terminal_at=?", Date.now());
+    expect(owns(device)).toBe(true);
+    expect(instance.hasPrivateApprovalTurn("session-1", { ...owner, vm: "other" }, device)).toBe(false);
+    expect(owns()).toBe(false);
+    expect(owns("cf-managed-" + crypto.randomUUID())).toBe(false);
+    sql.exec("UPDATE native_turns SET input_at=?", Date.now() - 21 * 60_000);
+    expect(owns(device)).toBe(false);
+  });
+});
+
 it.each(["weixin", "wecom"] as const)("checks current %s private sender, active generation, account and VM for approvals", async (channel) => {
   await runInDurableObject(env.MOBILE.getByName("private-approval-" + channel), async (instance, state) => {
     const f = fixture(state);

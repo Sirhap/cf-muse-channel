@@ -77,7 +77,7 @@ it('permits a verified private task on another HTTPS host and rechecks expiry af
   : path.endsWith('/decide') ? {ok: true} : detail;
  const poll = () => pollApprovals({call}, rules, {claim, accepted: vi.fn(), ownsThread: verify});
  expect((await poll()).approved).toBe(1);
- expect(verify).toHaveBeenCalledWith('authorized-task');
+ expect(verify).toHaveBeenCalledWith('authorized-task', undefined);
  const now = vi.spyOn(Date, 'now');
  try {
   verify.mockImplementationOnce(async () => { now.mockReturnValue(detail.request_expires_at_ms); return true; });

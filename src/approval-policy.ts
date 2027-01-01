@@ -65,7 +65,7 @@ export interface DecisionAudit {
   accepted(id: string): void;
   advance?(next: number): void;
   incomplete?(): void;
-  ownsThread?(thread: string): Promise<boolean>;
+  ownsThread?(thread: string, device?: string): Promise<boolean>;
   held?(approval: HeldApproval): void;
 }
 export type ApprovalDecisionState = 'rpc_accepted' | 'decision_unknown';
@@ -115,15 +115,17 @@ async function canApprove(detail: Record<string, unknown>, rules: ApprovalRule[]
   // All targets still require a live network approval with a valid ID, host and port.
   if (rules === "all") return pendingApproval(detail) !== null;
   if (approvalMatch(detail, rules)) return true;
-  const trace = detail.runtime_request_trace as { thread_id?: unknown; session_id?: unknown } | undefined;
+  const trace = detail.runtime_request_trace as { thread_id?: unknown; session_id?: unknown; device_id?: unknown } | undefined;
   const thread = trace?.thread_id ?? trace?.session_id;
+  const device = trace?.device_id;
+  if (device != null && !validApprovalId(device)) return false;
   const item = pendingApproval(detail);
   if (!audit.ownsThread || !item || !validApprovalId(thread)
     || (trace?.session_id !== undefined && trace.session_id !== thread)) return false;
   const host = item.host.toLowerCase().replace(/\.$/, '');
   if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/.test(host)) return false;
   const privateRule: ApprovalRule = { host, port: 443, methods: ['GET', 'HEAD', 'CONNECT', 'POST'] };
-  return approvalMatch(detail, [privateRule]) && await audit.ownsThread(thread)
+  return approvalMatch(detail, [privateRule]) && await audit.ownsThread(thread, device ?? undefined)
     && item.expiresAt > Date.now();
 }
 

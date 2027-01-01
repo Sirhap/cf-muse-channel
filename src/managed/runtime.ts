@@ -846,15 +846,19 @@ export class ManagedChannels extends DurableObject<Env> {
     this.watching.clear();
   }
 
-  /** Resolve the Sentinel thread against a current, active channel turn. Never trust prompt text. */
-  hasPrivateApprovalTurn(thread: string, owner: MuseOwner): boolean {
+  /** Muse can request network access after a reply. Only a matching per-input device and receipt can outlive awaiting. */
+  hasPrivateApprovalTurn(thread: string, owner: MuseOwner, device?: string): boolean {
     const row = this.store.sql.exec<{ route: string }>(`SELECT t.route FROM native_sessions s
       JOIN conversations c ON c.id=s.conversation AND c.generation=s.generation AND c.session=s.session
       JOIN native_turns n ON n.session=s.session
       JOIN tasks t ON t.id=n.task_id AND t.session=s.session AND t.conversation=c.id AND t.generation=c.generation
-      WHERE s.session=? AND s.muse_account=? AND s.muse_vm=? AND s.awaiting=1
-        AND n.phase IN ('submitted','received') AND n.input_at>=? AND t.state IN ('submitted','running')
-      ORDER BY n.task_id DESC LIMIT 1`, thread, owner.account, owner.vm, Date.now() - RECENT_TURN_MS).toArray()[0];
+      WHERE s.session=? AND s.muse_account=? AND s.muse_vm=? AND n.input_at>=?
+        AND (? IS NULL OR n.device_id=?)
+        AND ((s.awaiting=1 AND n.phase IN ('submitted','received'))
+          OR (? IS NOT NULL AND n.phase IN ('received','settled') AND n.receipt_seq IS NOT NULL))
+        AND t.state IN ('submitted','running')
+      ORDER BY n.task_id DESC LIMIT 1`, thread, owner.account, owner.vm, Date.now() - RECENT_TURN_MS,
+      device ?? null, device ?? null, device ?? null).toArray()[0];
     if (!row) return false;
     const route = JSON.parse(row.route) as Incoming;
     if (route.group !== false || (route.channel !== "weixin" && route.channel !== "wecom")) return false;
@@ -863,10 +867,10 @@ export class ManagedChannels extends DurableObject<Env> {
   }
 
   /** Additional bots keep their task ledgers in separate Durable Objects. */
-  async ownsPrivateApproval(thread: string, owner: MuseOwner): Promise<boolean> {
-    if (this.hasPrivateApprovalTurn(thread, owner)) return true;
+  async ownsPrivateApproval(thread: string, owner: MuseOwner, device?: string): Promise<boolean> {
+    if (this.hasPrivateApprovalTurn(thread, owner, device)) return true;
     const matches = await Promise.all(this.listManagedBots().map(({ slot }) =>
-      this.env.MOBILE.getByName(slot).hasPrivateApprovalTurn(thread, owner)));
+      this.env.MOBILE.getByName(slot).hasPrivateApprovalTurn(thread, owner, device)));
     return matches.some(Boolean);
   }
 

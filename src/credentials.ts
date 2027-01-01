@@ -1533,11 +1533,11 @@ export class MuseCredentials extends DurableObject<Env> {
             scanned++;
             this.record("approval_cursor", next);
           },
-          ownsThread: async (thread) => {
+          ownsThread: async (thread, device) => {
             if (!mobile) return false;
             if (!account || !vm) { incomplete = true; return false; }
             try {
-              const verified = await mobile.getByName("channels").ownsPrivateApproval(thread, { account, vm });
+              const verified = await mobile.getByName("channels").ownsPrivateApproval(thread, { account, vm }, device);
               // A snapshot can arrive before the channel finishes recording the submitted turn.
               if (!verified) incomplete = true;
               return verified;

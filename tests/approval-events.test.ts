@@ -219,7 +219,7 @@ it("continues a partial snapshot on the next alarm and verifies the private sess
       return {
         approval_id: path.split("/").pop(), status: "pending", method: "POST", scheme: "https", port: 443,
         host: "private.example", request_expires_at_ms: Date.now() + 60_000,
-        runtime_request_trace: path.endsWith("/req-10") ? { thread_id: "managed-session" } : undefined,
+        runtime_request_trace: path.endsWith("/req-10") ? { thread_id: "managed-session", device_id: "cf-managed-test" } : undefined,
       };
     });
     vi.spyOn(MuseRpc, "connect").mockImplementation(async (socket) => {
@@ -229,7 +229,7 @@ it("continues a partial snapshot on the next alarm and verifies the private sess
     await credentials.checkApprovalEvent();
     expect(ownsPrivateApproval).not.toHaveBeenCalled();
     expect(await credentials.poll("durable_object_alarm")).toMatchObject({ approved: 1 });
-    expect(ownsPrivateApproval).toHaveBeenCalledWith("managed-session", { account: PRIMARY_ACCOUNT_ID, vm: "vm-test" });
+    expect(ownsPrivateApproval).toHaveBeenCalledWith("managed-session", { account: PRIMARY_ACCOUNT_ID, vm: "vm-test" }, "cf-managed-test");
     expect(call.mock.calls.filter(([path]) => path.endsWith("/decide"))).toEqual([
       ["/approvals/req-10/decide", 1, "POST", { decision: "allow_once" }],
     ]);
