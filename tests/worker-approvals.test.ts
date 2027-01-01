@@ -129,3 +129,44 @@ it('holds session-only private requests in permanent mode without changing expli
   expect((await pollApprovals({call}, [], audit)).approved).toBe(1);
   expect(audit.ownsThread).toHaveBeenLastCalledWith('authorized-task', 'cf-managed-test');
 });
+
+it.each(['timeout', 'stale_pending', 'different_id', 'different_mode'] as const)(
+  'does not replay a permanent grant after %s on readback, even if the default changes',
+  async failure => {
+    const accepted = vi.fn();
+    const held = vi.fn();
+    const claimed = new Set<string>();
+    const claim = (id: string) => {
+      if (claimed.has(id)) return false;
+      claimed.add(id);
+      return true;
+    };
+    let submissions = 0;
+    let readback = false;
+    const call = async (path: string) => {
+      if (path === '/approvals') return {pending: [record()]};
+      if (path.endsWith('/decide')) {
+        submissions++;
+        readback = true;
+        return {ok: true};
+      }
+      if (!readback) return record();
+      readback = false;
+      if (failure === 'timeout') throw new Error('rpc_timeout');
+      return {approval: record({
+        approval_id: failure === 'different_id' ? 'another-request' : 'request-1',
+        status: failure === 'stale_pending' ? 'pending' : 'approved',
+        decision: failure === 'different_mode' ? 'allow_once' : 'allow_always',
+      })};
+    };
+    const audit = {claim, accepted, held};
+    expect(await pollApprovals({call}, rules, {...audit, automaticMode: () => 'allow_always'}))
+      .toMatchObject({approved: 0, unknown: 1});
+    expect(await pollApprovals({call}, rules, {...audit, automaticMode: () => 'allow_once'}))
+      .toMatchObject({approved: 0, held: 1});
+    expect(readback).toBe(false);
+    expect(submissions).toBe(1);
+    expect(accepted).not.toHaveBeenCalled();
+    expect(held).not.toHaveBeenCalled();
+  },
+);

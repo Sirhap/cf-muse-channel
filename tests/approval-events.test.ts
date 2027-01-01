@@ -296,3 +296,66 @@ it("allows all live network targets once without managed channels or matching ru
     ]);
   });
 });
+
+// Replay the observed Sentinel snapshots. Only the real-service check can establish
+// whether a new HTTP request matches a previously stored Muse grant.
+it("keeps permanent approvals silent across empty snapshots, stale events and a reset to once", async () => {
+  await runInDurableObject(env.CREDENTIALS.getByName("approval-permanent-replay"), async (_, state) => {
+    const push = vi.fn(async () => Response.json({ ok: true }));
+    const bindings = {
+      ...env, AUTO_APPROVAL_ENABLED: "true", AUTO_APPROVAL_ALLOW_ALL: "true",
+      AUTO_APPROVAL_EVENTS_ENABLED: "true", MANAGED_CHANNELS_ENABLED: "true",
+      MOBILE: { getByName: () => ({ fetch: push }) },
+    } as unknown as Env;
+    let credentials = new MuseCredentials(state, bindings);
+    const setMode = async (mode: string) => {
+      const response = await credentials.fetch(new Request("https://internal/admin/approvals/mode", {
+        method: "POST", headers: { "X-Muse-Approval-Mode": mode },
+      }));
+      expect(await response.json()).toMatchObject({ mode, all: true, enabled: true });
+    };
+    vi.stubGlobal("fetch", vi.fn(async (request: string | URL) => new URL(request).pathname === "/v1/noise"
+      ? upstreamNoiseResponse() : Response.json({ access_token: "fixture", token: "fixture" })));
+    const request = (approval_id: string, host = "repeat.example") => ({
+      approval_id, host, scheme: "https", port: 443, method: "POST",
+      status: "pending", request_expires_at_ms: Date.now() + 60_000,
+    });
+    const first = request("grant");
+    let pending = [first];
+    const decisions: unknown[] = [];
+    const call = async (path: string, _service: number, method: string, body: unknown) => {
+      if (path === "/approvals") return { pending_approvals: pending };
+      const item = pending.find(row => path.split("/")[2] === row.approval_id);
+      if (!item) throw new Error("unexpected approval lookup");
+      if (!path.endsWith("/decide")) return { approval: item };
+      decisions.push([item.approval_id, method, body]);
+      return { approval: { ...item, status: "approved", decision: item === first ? "allow_always" : "allow_once" } };
+    };
+    vi.spyOn(MuseRpc, "connect").mockImplementation(async socket => {
+      socket.accept();
+      return { call, close: () => socket.close() } as unknown as MuseRpc;
+    });
+
+    await setMode("allow_always");
+    await credentials.checkApprovalEvent();
+    expect(decisions).toEqual([["grant", "POST", { decision: "allow_always" }]]);
+    pending = [];
+    expect(await credentials.poll("manual")).toMatchObject({ pending: 0, approved: 0, accepted_total: 1 });
+    await setMode("allow_once");
+    credentials = new MuseCredentials(state, bindings);
+    expect(credentials.automaticApprovalMode()).toBe("allow_once");
+    expect(await credentials.poll("manual")).toMatchObject({ pending: 0, approved: 0, accepted_total: 1 });
+
+    // After restart a stale ID cannot be submitted again. A genuinely new ID
+    // must still be processed, even when its host matches the earlier grant.
+    pending = [first, request("other", "control.example"), request("new-id")];
+    await credentials.checkApprovalEvent();
+    expect(decisions).toEqual([
+      ["grant", "POST", { decision: "allow_always" }],
+      ["other", "POST", { decision: "allow_once" }],
+      ["new-id", "POST", { decision: "allow_once" }],
+    ]);
+    expect(state.storage.sql.exec("SELECT id FROM permanent_approvals").toArray()).toEqual([{ id: "grant" }]);
+    expect(push).not.toHaveBeenCalled();
+  });
+});
