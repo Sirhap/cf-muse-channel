@@ -1074,8 +1074,12 @@ export const adminScript = String.raw`
     if (targetAccId) {
       selectedAccount = targetAccId;
     }
-    const pollBtn = byId("poll-approvals");
-    if (pollBtn) pollBtn.disabled = true;
+    const polling = endpoint === "/admin/approvals/poll";
+    if (polling) {
+      if (pollInFlight || syncingMode || !savedMode) return;
+      pollInFlight = true;
+      updateApprovalControls();
+    }
     label("feedback", progressText);
     try {
       // No account header means an explicit pool-wide poll, independent of the last edited row.
@@ -1101,7 +1105,10 @@ export const adminScript = String.raw`
     } catch {
       label("feedback", "请求超时或网络异常，请稍后重试。", "warning");
     } finally {
-      if (pollBtn) pollBtn.disabled = false;
+      if (polling) {
+        pollInFlight = false;
+        updateApprovalControls();
+      }
     }
   }
 
@@ -1142,10 +1149,16 @@ export const adminScript = String.raw`
   let savedMode = "";
   let approvalScope = "";
   let syncingMode = false;
+  let pollInFlight = false;
+  function updateApprovalControls() {
+    const disabled = syncingMode || pollInFlight || !savedMode;
+    modePicker.disabled = disabled;
+    byId("poll-approvals").disabled = disabled;
+  }
   async function syncApprovalMode(mode) {
     if (!modePicker || syncingMode) return;
     syncingMode = true;
-    modePicker.disabled = true;
+    updateApprovalControls();
     try {
       const response = await fetch("/admin/approvals/mode", {
         method: mode ? "POST" : "GET", headers: mode ? { "X-Muse-Approval-Mode": mode } : {},
@@ -1165,12 +1178,12 @@ export const adminScript = String.raw`
       label("approval-mode-note", "无法确认当前审批方式，请刷新页面核对。", "warning");
     } finally {
       syncingMode = false;
-      modePicker.disabled = !savedMode;
+      updateApprovalControls();
     }
   }
   modePicker?.addEventListener("change", () => {
     const mode = modePicker.value;
-    if (!mode || mode === savedMode) return;
+    if (modePicker.disabled || !mode || mode === savedMode) return;
     if (mode === "allow_always" && !confirm("确认将自动审批切换为永久放行？\n适用于" + approvalScope +
       "\nMuse 将保存后续授权，匹配的请求可能不再询问。切回单次不会撤销已有授权。")) {
       modePicker.value = savedMode;

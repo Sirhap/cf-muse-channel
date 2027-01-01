@@ -131,3 +131,33 @@ test("a late channel save does not replace edits made during its request", async
   assert.equal(senders.value, "next");
   assert.match(get("output").textContent, /尚未保存/);
 });
+
+test("poll and mode changes exclude each other, including a failed save", async () => {
+  const save = Promise.withResolvers();
+  const poll = Promise.withResolvers();
+  let polls = 0;
+  const get = start("startAccounts", async (url, options) => {
+    if (url.endsWith("/mode")) return options.method === "GET" ? Response.json({ mode: "allow_always" }) : save.promise;
+    if (url.endsWith("/poll")) { polls++; return poll.promise; }
+    return Response.json({ accounts: [] });
+  });
+  const mode = get("automatic-approval-mode");
+  const button = get("poll-approvals");
+  await tick();
+  mode.value = "allow_once";
+  mode.fire("change");
+  assert.equal(button.disabled, true);
+  button.fire("click");
+  assert.equal(polls, 0);
+  save.resolve(new Response(null, { status: 503 }));
+  await tick();
+  assert.equal(button.disabled, true);
+  get("check").fire("click");
+  await tick();
+  assert.equal(button.disabled, false);
+  button.fire("click");
+  assert.equal(mode.disabled, true);
+  poll.resolve(Response.json({ poll_result: { enabled: true } }));
+  await tick();
+  assert.equal(mode.disabled, false);
+});
