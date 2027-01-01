@@ -1268,7 +1268,10 @@ export class ManagedChannels extends DurableObject<Env> {
     })).catch(() => null);
     const data = await response?.json<{
       approvals?: (HeldApproval & { decision: string | null })[]; partial?: boolean; next_cursor?: string | null; state?: string; error?: string;
+      mode?: string; outcome?: string;
     }>().catch(() => null);
+    const permanent = command === "/approve" && data?.state === "different_mode" && data.mode === "allow_always";
+    const accepted = permanent && data?.outcome === "rpc_accepted";
     let reply: string;
     if (data?.error === "account_not_found") reply = "找不到 Muse 账号 " + account + "。";
     else if (response?.ok && list && data?.approvals) {
@@ -1277,13 +1280,17 @@ export class ManagedChannels extends DurableObject<Env> {
       if (data.partial) lines.push("部分详情暂时无法读取，可以重新查询本页。");
       if (validApprovalId(data.next_cursor)) lines.push(`下一页：/approvals ${account} ${data.next_cursor}`);
       reply = lines.length ? lines.join("\n\n") : "本页没有可放行的待审批请求。";
+    } else if (permanent && id) {
+      reply = accepted
+        ? `Muse 已接受永久放行（审批 ID 前 8 位：${id.slice(0, 8)}），未重复提交。`
+        : `永久放行已提交，结果待确认（审批 ID 前 8 位：${id.slice(0, 8)}）。请到 Muse 核对。`;
     } else if (id && data?.state === "rpc_accepted") {
       reply = `Muse 已接受本次放行（审批 ID 前 8 位：${id.slice(0, 8)}）。仅本条请求有效，同一网站的新请求可能需要再次审批。`;
     } else if (data?.state === "decision_unknown") reply = "放行结果待确认，请到 Muse 查看这条请求的状态。";
     else if (data?.state === "not_pending") reply = "该请求已处理、已过期或不存在。";
     else if (command === "/approve") reply = "暂时无法确认放行结果，请到管理界面或 Muse 核对。";
     else reply = "暂时无法读取待审批请求，请稍后再试。";
-    this.store.complete(task, reply, response?.ok ? "succeeded" : "failed");
+    this.store.complete(task, reply, response?.ok || accepted ? "succeeded" : "failed");
   }
 
   private async watch(session: string, owner: MuseOwner, gadgetClient?: MuseRpc) {

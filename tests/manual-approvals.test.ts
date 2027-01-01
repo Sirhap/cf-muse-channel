@@ -77,6 +77,9 @@ it("lets an authenticated same-origin administrator approve the displayed port-8
     await vi.waitFor(() => expect(call.mock.calls.filter(([path]) => path.endsWith("/decide"))).toHaveLength(1));
     const duplicate = await respond(post(allowPath));
     expect(duplicate.status).toBe(409);
+    expect(await (await respond(post(allowPath + "-always"))).json()).toEqual({
+      state: "different_mode", mode: "allow_once", outcome: "decision_unknown",
+    });
     expect(await duplicate.json()).toEqual({ state: "decision_unknown" });
     finish.resolve();
     expect(await (await first).json()).toEqual({ state: "rpc_accepted" });
@@ -85,7 +88,7 @@ it("lets an authenticated same-origin administrator approve the displayed port-8
       ["/approvals/request%3Agold/decide", 1, "POST", { decision: "allow_once" }],
     ]);
 
-    expect(await (await respond(post(allowPath + "-always"))).json()).toEqual({ state: "different_mode" });
+    expect(await (await respond(post(allowPath + "-always"))).json()).toEqual({ state: "different_mode", mode: "allow_once", outcome: "rpc_accepted" });
     const always = "/admin/approvals/permanent/allow-always";
     expect((await respond(post(always, "https://other.example"))).status).toBe(403);
     expect((await respond(post(always))).status).toBe(200);
@@ -228,5 +231,14 @@ it("only dispatches typed approvals from designated private-chat operators", asy
     expect(outputs[5].result).toContain("Muse 已接受");
     expect(outputs[5].result).toContain(targetId.slice(0, 8));
     expect(outputs[5].result).toContain("仅本条请求有效");
+    for (const outcome of ["rpc_accepted", "decision_unknown"]) {
+      fetch.mockResolvedValueOnce(Response.json({ state: "different_mode", mode: "allow_always", outcome }, {status: 409}));
+      local.ingest(wx(outcome, "operator", command));
+      await local.pump();
+      const row = state.storage.sql.exec<{result: string; state: string}>("SELECT result,state FROM tasks ORDER BY id DESC LIMIT 1").one();
+      expect(row.result).toContain("永久放行");
+      expect(row.result).toContain(outcome === "rpc_accepted" ? "已接受" : "待确认");
+      expect(row.state).toBe(outcome === "rpc_accepted" ? "succeeded" : "failed");
+    }
   });
 });

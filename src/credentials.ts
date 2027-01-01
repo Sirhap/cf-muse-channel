@@ -1400,7 +1400,8 @@ export class MuseCredentials extends DurableObject<Env> {
       const state = this.approvalDecision(id);
       if (!state) return null;
       const permanent = this.ctx.storage.sql.exec("SELECT 1 FROM permanent_approvals WHERE id=?", id).toArray().length > 0;
-      if (permanent !== (mode === "allow_always")) return json({ state: "different_mode" }, 409);
+      const attempted = permanent ? "allow_always" : "allow_once";
+      if (attempted !== mode) return json({ state: "different_mode", mode: attempted, outcome: state }, 409);
       return json({ state }, state === "rpc_accepted" ? 200 : 409);
     };
     const previous = outcome();
